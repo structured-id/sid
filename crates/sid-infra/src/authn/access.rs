@@ -20,10 +20,12 @@ use std::task::{Context, Poll};
 
 use futures::future::BoxFuture;
 use prost_reflect::{DescriptorPool, Value};
+use sid_authn::browser_session::BrowserCookie;
 use sid_authn::caller::{
     BrowserCaller, BrowserSessionRefusal, CallerError, CurrentToken, TokenKind, TokenSource,
     Verified, authenticate_browser_session, authenticate_token,
 };
+use sid_authn::issuer::AddressedIssuer;
 use sid_authn::jwt::TokenVerifier;
 use sid_authn::resource_token::{OwnTokenError, ResourceTokenVerifier};
 use sid_authn::revocation_cache::RevocationCache;
@@ -391,13 +393,27 @@ pub trait AdmittedOrigins: Send + Sync {
     async fn admits(&self, origin: &str) -> bool;
 }
 
-/// The installation's own browser session as an OWN_SESSION credential: its
-/// session cookie, from a page on an admitted origin, echoing the session's
-/// CSRF token on every call that changes something.
+/// The installation's own browser session as an OWN_SESSION credential: the
+/// session cookie of the issuer the call is addressed to, from a page on an
+/// admitted origin, echoing the session's CSRF token on every call that
+/// changes something.
 #[derive(Clone)]
 pub struct BrowserSessions {
-    pub cookie: sid_authn::browser_session::BrowserCookie,
+    /// The base issuer's session cookie, read for a call addressed to the
+    /// root; a call addressed to an issuer reads that issuer's own.
+    pub cookie: BrowserCookie,
     pub origins: Arc<dyn AdmittedOrigins>,
+}
+
+impl BrowserSessions {
+    /// The session cookie of the issuer the call with `extensions` is
+    /// addressed to.
+    fn addressed_cookie(&self, extensions: &http::Extensions) -> BrowserCookie {
+        extensions.get::<AddressedIssuer>().map_or_else(
+            || self.cookie.clone(),
+            |addressed| BrowserCookie::for_issuer(&addressed.0.handle),
+        )
+    }
 }
 
 /// What the guard verifies credentials with.
@@ -480,9 +496,9 @@ impl Access {
                 .filter_map(|v| v.to_str().ok())
                 .collect::<Vec<_>>()
         };
-        let secret = browser
-            .cookie
-            .secret(values("cookie"))
+        let presented = browser
+            .addressed_cookie(extensions)
+            .presented_session(values("cookie"))
             .ok_or_else(unauthenticated)?;
         // Only the installation's own pages act with its session: one exact
         // Origin (RFC 6454 §7), never `null` or another page of the site.
@@ -506,7 +522,7 @@ impl Access {
         // already keeps other pages from reading its answer.
         let csrf = values(sid_authn::browser_session::CSRF_HEADER);
         let csrf = (!self.rules.changes_nothing(path)).then_some(csrf);
-        match authenticate_browser_session(self.storage.as_ref(), &secret, csrf).await {
+        match authenticate_browser_session(self.storage.as_ref(), &presented, csrf).await {
             Ok(caller) => {
                 extensions.insert(Arc::new(caller));
                 Ok(())
@@ -569,7 +585,7 @@ impl Access {
         extensions: &mut http::Extensions,
     ) -> Result<(), Status> {
         if let Some(step) = self.rules.rule(path).and_then(AccessRule::sign_in_step)
-            && self.presents_sign_in(step, headers).await?
+            && self.presents_sign_in(step, headers, extensions).await?
         {
             if let Some(projection) = &self.maintenance
                 && !MaintenancePurpose::SignIn.admitted_at(projection.level())
@@ -593,6 +609,7 @@ impl Access {
         &self,
         step: SignInStep,
         headers: &http::HeaderMap,
+        extensions: &http::Extensions,
     ) -> Result<bool, Status> {
         use sid_authn::caller::{FactorToken, authenticate_factor_token};
         let presented = headers
@@ -617,13 +634,14 @@ impl Access {
             .iter()
             .filter_map(|v| v.to_str().ok())
             .collect::<Vec<_>>();
-        if browser.cookie.secret(cookies).is_none() {
+        let cookie = browser.addressed_cookie(extensions);
+        if cookie.secret(cookies).is_none() {
             return Ok(false);
         }
         use crate::authn::second_factor::{BrowserFactor, browser_factor};
         let metadata = tonic::metadata::MetadataMap::from_headers(headers.clone());
         Ok(
-            match browser_factor(&metadata, &browser.cookie, self.storage.as_ref()).await? {
+            match browser_factor(&metadata, &cookie, self.storage.as_ref()).await? {
                 BrowserFactor::Pending(_) => true,
                 BrowserFactor::Completed(_) => step == SignInStep::Completes,
                 // A cookie a completion may have installed, with that

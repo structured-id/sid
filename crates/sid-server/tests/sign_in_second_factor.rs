@@ -14,7 +14,6 @@ use async_trait::async_trait;
 use common::mock_storage::MockStorage;
 use common::opaque_client::{bearer, register, start_login};
 use common::{SIGN_IN_ORIGIN, TestServices};
-use sid_authn::browser_session::BrowserCookie;
 use sid_authn::login_policy::{LoginPolicySource, LoginPolicyUnavailable, LoginRequirements};
 use sid_core::models::security_policy::EnforcementMode;
 use sid_core::models::session::AuthLevel;
@@ -688,12 +687,14 @@ async fn the_sign_in_page_recovers_a_lost_completion() {
 
     // The new session has its own CSRF token: the pending context's proves
     // only this operation.
-    let secret = BrowserCookie::default()
+    let secret = svc
+        .auth
+        .browser_cookie()
         .secret([session_cookie.as_str()])
         .unwrap();
     let session = svc
         .storage
-        .get_session_by_browser_secret(&secret.hash())
+        .get_session_by_browser_secret(&svc.auth.browser_cookie().session_hash(&secret))
         .await
         .unwrap()
         .expect("the installed cookie names the session");
@@ -1406,6 +1407,7 @@ async fn an_accepted_return_completes_where_the_local_sign_in_is_closed() {
     let pending = svc
         .auth
         .complete_admitted_sign_in(
+            &svc.issuer,
             &Request::new(()),
             &profile,
             assignment,
@@ -1656,12 +1658,14 @@ async fn the_sign_in_page_enrolls_its_first_factor_with_its_cookie_and_csrf() {
         .expect("the new factor completes the sign-in");
     let session_cookie = cookie_of(&completed);
     assert_ne!(session_cookie, pending_cookie);
-    let secret = BrowserCookie::default()
+    let secret = svc
+        .auth
+        .browser_cookie()
         .secret([session_cookie.as_str()])
         .unwrap();
     let session = svc
         .storage
-        .get_session_by_browser_secret(&secret.hash())
+        .get_session_by_browser_secret(&svc.auth.browser_cookie().session_hash(&secret))
         .await
         .unwrap()
         .expect("the new cookie names the session");
@@ -1708,12 +1712,14 @@ async fn the_sign_in_page_completes_it_with_its_cookie_and_csrf() {
     assert!(completed.metadata().get("authorization").is_none());
     let session_cookie = cookie_of(&completed);
     assert_ne!(session_cookie, pending_cookie);
-    let secret = BrowserCookie::default()
+    let secret = svc
+        .auth
+        .browser_cookie()
         .secret([session_cookie.as_str()])
         .unwrap();
     let session = svc
         .storage
-        .get_session_by_browser_secret(&secret.hash())
+        .get_session_by_browser_secret(&svc.auth.browser_cookie().session_hash(&secret))
         .await
         .unwrap()
         .expect("the new cookie names the session");
@@ -1737,14 +1743,16 @@ async fn live_browser_session(
         None,
         jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1),
     );
-    session.browser_secret_hash = Some(secret.hash());
+    session.browser_secret_hash = Some(svc.auth.browser_cookie().session_hash(&secret));
     session.browser_csrf = Some(csrf);
     session.authenticated_at = jiff::Timestamp::now() - age;
     svc.storage
         .create_session(&session, AuditEntry::system("test", "session").into())
         .await
         .unwrap();
-    let cookie = BrowserCookie::default()
+    let cookie = svc
+        .auth
+        .browser_cookie()
         .set(&secret, 3600)
         .split(';')
         .next()
@@ -1759,9 +1767,9 @@ async fn live_browser_session(
 
 /// The session `cookie` names, if any.
 async fn session_named(svc: &TestServices, cookie: &str) -> Option<sid_core::models::Session> {
-    let secret = BrowserCookie::default().secret([cookie]).unwrap();
+    let secret = svc.auth.browser_cookie().secret([cookie]).unwrap();
     svc.storage
-        .get_session_by_browser_secret(&secret.hash())
+        .get_session_by_browser_secret(&svc.auth.browser_cookie().session_hash(&secret))
         .await
         .unwrap()
 }

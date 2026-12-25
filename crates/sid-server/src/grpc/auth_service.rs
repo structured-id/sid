@@ -523,6 +523,8 @@ pub use sid::sign_in::completions::AdmittedCompletion;
 /// What an upstream sign-in request tells about who completes it, read
 /// before its state is consumed.
 pub(crate) struct UpstreamCeremony {
+    /// The sign-ins at the issuer the callback was addressed to.
+    sign_ins: sid::sign_in::SignIn,
     client: CeremonyClient,
     client_ip: Option<std::net::IpAddr>,
     user_agent: Option<String>,
@@ -715,13 +717,34 @@ impl AuthServiceImpl {
         self
     }
 
+    /// The sign-ins at `issuer`, with the session cookie its handle names.
+    fn sign_ins_at(&self, issuer: &OidcIssuer) -> sid::sign_in::SignIn {
+        self.sign_ins
+            .at_issuer_of(sid_authn::browser_session::BrowserCookie::for_issuer(
+                &issuer.handle,
+            ))
+    }
+
+    /// The sign-ins at the issuer the route of `request` addressed; at the
+    /// base issuer for a request addressed to the root.
+    fn sign_ins_of<T>(&self, request: &Request<T>) -> sid::sign_in::SignIn {
+        match request
+            .extensions()
+            .get::<sid_authn::issuer::AddressedIssuer>()
+        {
+            Some(addressed) => self.sign_ins_at(&addressed.0),
+            None => self.sign_ins.clone(),
+        }
+    }
+
     /// Open the browser enrollment context of the installation's Work
-    /// `account` for its `holder`: the answer's `InstallationWorkEnrollment`
-    /// and the `set-cookie` value delivering its secret. `None` when this
-    /// authority enrolls no assigned account.
+    /// `account` for its `holder`, asked by `request`: the answer's
+    /// `InstallationWorkEnrollment` and the `set-cookie` value delivering
+    /// its secret. `None` when this authority enrolls no assigned account.
     #[allow(clippy::result_large_err)]
-    pub(crate) async fn open_work_enrollment(
+    pub(crate) async fn open_work_enrollment<T>(
         &self,
+        request: &Request<T>,
         account: sid_core::models::ProfileId,
         holder: sid_core::models::ProfileId,
     ) -> Result<Option<(InstallationWorkEnrollment, String)>, Status> {
@@ -739,7 +762,7 @@ impl AuthServiceImpl {
             )
         })?;
         let cookie = self
-            .enrollment_cookie()
+            .enrollment_cookie(request)
             .set(&opened.secret, opened.expires_in);
         Ok(Some((
             InstallationWorkEnrollment {
@@ -751,10 +774,13 @@ impl AuthServiceImpl {
     }
 
     /// The cookie a browser holds an assigned account's enrollment context
-    /// in, named after this authority's session cookie.
-    fn enrollment_cookie(&self) -> sid_authn::browser_session::BrowserCookie {
+    /// in, named after the session cookie of the issuer `request` addressed.
+    fn enrollment_cookie<T>(
+        &self,
+        request: &Request<T>,
+    ) -> sid_authn::browser_session::BrowserCookie {
         sid_authn::browser_session::BrowserCookie::new(&sid_infra::route::enrollment_cookie(
-            self.sign_ins.cookie().name(),
+            self.sign_ins_of(request).cookie().name(),
         ))
         .expect("a session cookie name extended by a token is a cookie name")
     }
@@ -790,7 +816,7 @@ impl AuthServiceImpl {
                 .iter()
                 .filter_map(|value| value.to_str().ok())
         };
-        let secret = self.enrollment_cookie().secret(values("cookie"));
+        let secret = self.enrollment_cookie(request).secret(values("cookie"));
         match self.ceremony_client(metadata) {
             Ok(CeremonyClient::Browser) => {}
             Ok(CeremonyClient::Native) => return Ok(None),
@@ -821,11 +847,13 @@ impl AuthServiceImpl {
     }
 
     /// The cookie a browser holds its passwordless registration's context
-    /// in: named after this authority's session cookie, so authorities
-    /// sharing a host keep their registrations apart.
-    fn registration_cookie(&self) -> sid_authn::browser_session::BrowserCookie {
+    /// in: named after the session cookie of the issuer `sign_ins` are at, so
+    /// issuers sharing a host keep their registrations apart.
+    fn registration_cookie(
+        sign_ins: &sid::sign_in::SignIn,
+    ) -> sid_authn::browser_session::BrowserCookie {
         sid_authn::browser_session::BrowserCookie::new(&sid_infra::route::registration_cookie(
-            self.sign_ins.cookie().name(),
+            sign_ins.cookie().name(),
         ))
         .expect("a session cookie name extended by a token is a cookie name")
     }
@@ -848,8 +876,7 @@ impl AuthServiceImpl {
         };
         match self.ceremony_client(metadata)? {
             CeremonyClient::Browser => {
-                let secret = self
-                    .registration_cookie()
+                let secret = Self::registration_cookie(&self.sign_ins_of(request))
                     .secret(values("cookie"))
                     .ok_or_else(|| ceremony_expired("registration"))?;
                 Ok(sid::email_registration::Presented::Cookie {
@@ -883,8 +910,9 @@ impl AuthServiceImpl {
         self
     }
 
-    /// Name this authority's IdP session cookie `cookie`, the one its issuer
-    /// derives (`BrowserCookie::for_issuer`).
+    /// Name the base issuer's IdP session cookie `cookie`, the one its handle
+    /// derives (`BrowserCookie::for_issuer`): what a request addressed to the
+    /// root sets and reads.
     pub fn with_browser_cookie(
         mut self,
         cookie: sid_authn::browser_session::BrowserCookie,
@@ -893,7 +921,7 @@ impl AuthServiceImpl {
         self
     }
 
-    /// This authority's IdP session cookie.
+    /// The base issuer's IdP session cookie; every other issuer has its own.
     pub fn browser_cookie(&self) -> &sid_authn::browser_session::BrowserCookie {
         self.sign_ins.cookie()
     }
@@ -908,24 +936,27 @@ impl AuthServiceImpl {
         &self.oauth
     }
 
-    /// Sign-ins by mailbox over this service's sign-ins.
-    fn email_sign_in(&self) -> sid::email_sign_in::EmailSignIn<'_> {
-        sid::email_sign_in::EmailSignIn::new(&self.sign_ins, self.oauth.login_policy())
+    /// Sign-ins by mailbox over `sign_ins`.
+    fn email_sign_in<'a>(
+        &'a self,
+        sign_ins: &'a sid::sign_in::SignIn,
+    ) -> sid::email_sign_in::EmailSignIn<'a> {
+        sid::email_sign_in::EmailSignIn::new(sign_ins, self.oauth.login_policy())
     }
 
-    /// Password replacement over this service's sign-ins and operations.
-    fn passwords(&self) -> sid::password::Passwords<'_> {
-        sid::password::Passwords::new(
-            &self.sign_ins,
-            &self.password_ops,
-            self.oauth.login_policy(),
-        )
+    /// Password replacement over `sign_ins` and this service's operations.
+    fn passwords<'a>(&'a self, sign_ins: &'a sid::sign_in::SignIn) -> sid::password::Passwords<'a> {
+        sid::password::Passwords::new(sign_ins, &self.password_ops, self.oauth.login_policy())
     }
 
-    /// Resets of forgotten passwords, where this service mails their links.
-    fn password_resets(&self) -> sid::password::PasswordResets<'_> {
+    /// Resets of forgotten passwords over `sign_ins`, where this service
+    /// mails their links.
+    fn password_resets<'a>(
+        &'a self,
+        sign_ins: &'a sid::sign_in::SignIn,
+    ) -> sid::password::PasswordResets<'a> {
         sid::password::PasswordResets::new(
-            &self.sign_ins,
+            sign_ins,
             &self.password_ops,
             self.oauth.login_policy(),
             self.password_resets.as_deref(),
@@ -1216,7 +1247,8 @@ impl AuthServiceImpl {
             return Err(session_ended());
         }
         use sid_infra::authn::second_factor::{BrowserFactor, browser_factor};
-        match browser_factor(metadata, self.sign_ins.cookie(), self.storage.as_ref()).await? {
+        let sign_ins = self.sign_ins_of(request);
+        match browser_factor(metadata, sign_ins.cookie(), self.storage.as_ref()).await? {
             // A step-up of a live session, or of a sign-in the issuer's own
             // ceremony began, is the issuer's local ceremony: only a page
             // that may take the local sign-in now performs it, the
@@ -1232,14 +1264,13 @@ impl AuthServiceImpl {
             // pending sign-in's completion or this session's own step-up,
             // its body lost after the cookie arrived.
             BrowserFactor::Installed { session, csrf } => {
-                let installed = self
-                    .sign_ins
+                let installed = sign_ins
                     .installed_by_completion(self.oauth.login_policy(), &csrf, &session)
                     .await
                     .map_err(sign_in_refusal)?
                     || self
                         .second_factors
-                        .installed_by_step_up(&self.sign_ins, &csrf, &session)
+                        .installed_by_step_up(&sign_ins, &csrf, &session)
                         .await
                         .map_err(second_factor_refusal)?;
                 if installed {
@@ -1254,8 +1285,7 @@ impl AuthServiceImpl {
                 if session.external_sign_in.is_none() {
                     self.admit_local_branch(metadata, addressed).await?;
                 }
-                let continues = self
-                    .sign_ins
+                let continues = sign_ins
                     .continues_by_step_up(self.oauth.login_policy(), &session)
                     .await
                     .map_err(sign_in_refusal)?;
@@ -1332,19 +1362,16 @@ impl AuthServiceImpl {
         ) {
             return Ok(None);
         }
-        let Some(secret) = self.sign_ins.cookie().secret(
-            metadata
-                .get_all("cookie")
-                .iter()
-                .filter_map(|value| value.to_str().ok()),
-        ) else {
-            return Ok(None);
-        };
-        let Some(session) = self
-            .storage
-            .get_session_by_browser_secret(&secret.hash())
+        let sign_ins = self.sign_ins_of(request);
+        let Some(session) = sign_ins
+            .browser_session(
+                metadata
+                    .get_all("cookie")
+                    .iter()
+                    .filter_map(|value| value.to_str().ok()),
+            )
             .await
-            .map_err(sid_infra::grpc_error::refuse::storage_failure)?
+            .map_err(sign_in_refusal)?
             .filter(|session| !session.is_expired())
         else {
             return Ok(None);
@@ -1359,8 +1386,7 @@ impl AuthServiceImpl {
             }
             return Ok(Some(PageSession::Live(session)));
         }
-        let admitted = self
-            .sign_ins
+        let admitted = sign_ins
             .admitted_continuation(&session)
             .await
             .map_err(sign_in_refusal)?
@@ -1393,10 +1419,9 @@ impl AuthServiceImpl {
                 return Err(session_ended());
             }
             use sid_infra::authn::second_factor::{BrowserFactor, browser_factor};
+            let sign_ins = self.sign_ins_of(request);
             return Ok(
-                match browser_factor(metadata, self.sign_ins.cookie(), self.storage.as_ref())
-                    .await?
-                {
+                match browser_factor(metadata, sign_ins.cookie(), self.storage.as_ref()).await? {
                     BrowserFactor::Pending(session) => {
                         // A pending sign-in whose first factor was the
                         // issuer's own ceremony completes only while the
@@ -1420,8 +1445,7 @@ impl AuthServiceImpl {
                     // set and no effect. Another session, or a session's own
                     // token, is no completion of this operation.
                     BrowserFactor::Installed { session, csrf } => {
-                        if !self
-                            .sign_ins
+                        if !sign_ins
                             .installed_by_completion(self.oauth.login_policy(), &csrf, &session)
                             .await
                             .map_err(sign_in_refusal)?
@@ -1501,6 +1525,7 @@ impl AuthServiceImpl {
         request: &Request<T>,
     ) -> Result<UpstreamCeremony, Status> {
         Ok(UpstreamCeremony {
+            sign_ins: self.sign_ins_of(request),
             client: self.ceremony_client(request.metadata())?,
             client_ip: self.client_ip(request)?,
             user_agent: extract_user_agent(request.metadata()),
@@ -1519,7 +1544,8 @@ impl AuthServiceImpl {
         profile: &sid_core::models::Profile,
         ceremony: &UpstreamCeremony,
     ) -> Result<FirstFactorSignedIn, Status> {
-        self.sign_ins
+        ceremony
+            .sign_ins
             .upstream_sign_in(self.oauth.login_policy(), profile, ceremony.completer())
             .await
             .map_err(sign_in_refusal)
@@ -1534,8 +1560,9 @@ impl AuthServiceImpl {
             .map_err(sign_in_security::sign_in_refusal)
     }
 
-    /// Sign `profile` in on the accepted evidence of an explicitly trusted
-    /// issuer: a host admitted a federated entry (its exact issuer, client
+    /// Sign `profile` in at this installation's issuer `at`, whose session
+    /// cookie the browser gets, on the accepted evidence of an explicitly
+    /// trusted issuer: a host admitted a federated entry (its exact issuer, client
     /// and subject), resolved its Profile through `assignment` (the current
     /// assignment of that issuer's subject), and `authentication` is what the
     /// evidence attests (see `AcceptedEvidence::authentication`). The session
@@ -1562,6 +1589,7 @@ impl AuthServiceImpl {
     #[allow(clippy::too_many_arguments)]
     pub async fn complete_admitted_sign_in<T>(
         &self,
+        at: &OidcIssuer,
         request: &Request<T>,
         profile: &sid_core::models::Profile,
         assignment: sid_core::models::PrincipalAssignmentFence,
@@ -1573,7 +1601,7 @@ impl AuthServiceImpl {
         let client_ip = self.client_ip(request)?;
         let user_agent = extract_user_agent(request.metadata());
         let captcha_pass = extract_captcha_pass(request.metadata());
-        self.sign_ins
+        self.sign_ins_at(at)
             .admitted_sign_in(
                 self.oauth.login_policy(),
                 profile,
@@ -1717,12 +1745,12 @@ impl AuthService for AuthServiceImpl {
         &self,
         request: Request<OpaqueLoginStartRequest>,
     ) -> Result<Response<OpaqueLoginStartResponse>, Status> {
+        let sign_ins = self.sign_ins_of(&request);
         self.admit_local_branch(request.metadata(), request.extensions().get())
             .await?;
         let client_ip = self.client_ip(&request)?;
         let req = request.into_inner();
-        let started = self
-            .sign_ins
+        let started = sign_ins
             .password_start(&req.principal, &req.credential_request, client_ip)
             .await
             .map_err(sign_in_refusal)?;
@@ -1738,6 +1766,7 @@ impl AuthService for AuthServiceImpl {
         &self,
         request: Request<OpaqueLoginFinishRequest>,
     ) -> Result<Response<OpaqueLoginFinishResponse>, Status> {
+        let sign_ins = self.sign_ins_of(&request);
         // Refused before the attempt is consumed.
         let client = self
             .page_client(request.metadata(), request.extensions().get())
@@ -1765,8 +1794,7 @@ impl AuthService for AuthServiceImpl {
             second_factors,
             enrollable_factors,
             browser_csrf,
-        } = self
-            .sign_ins
+        } = sign_ins
             .password_sign_in(
                 self.oauth.login_policy(),
                 &login,
@@ -1801,6 +1829,7 @@ impl AuthService for AuthServiceImpl {
         &self,
         request: Request<RefreshNativeSessionRequest>,
     ) -> Result<Response<RefreshNativeSessionResponse>, Status> {
+        let sign_ins = self.sign_ins_of(&request);
         // A browser renews by its cookie: it is refused here.
         let client = self.ceremony_client(request.metadata())?;
         let proof = NativeProof::of(
@@ -1815,7 +1844,7 @@ impl AuthService for AuthServiceImpl {
         let req = request.into_inner();
         let exchange = sid_core::models::NativeExchange::from_bytes(&req.exchange)
             .ok_or_else(|| invalid_field("exchange", "must be 16 bytes"))?;
-        self.sign_ins
+        sign_ins
             .refresh_native(
                 self.oauth.dpop(),
                 sid_authn::native_session::RefreshRequest {
@@ -1932,10 +1961,11 @@ impl AuthService for AuthServiceImpl {
         &self,
         request: Request<PasswordChangeChallengeRequest>,
     ) -> Result<Response<PasswordChangeChallengeResponse>, Status> {
+        let sign_ins = self.sign_ins_of(&request);
         // Auth first, feature check second
         let verified = self.caller_claims(&request).await?;
         let zkpp = self.require_zkpp()?;
-        self.passwords()
+        self.passwords(&sign_ins)
             .change_challenge(&zkpp, &verified.caller, request.into_inner())
             .await
             .map(Response::new)
@@ -1950,11 +1980,12 @@ impl AuthService for AuthServiceImpl {
         &self,
         request: Request<PasswordChangeExecuteRequest>,
     ) -> Result<Response<PasswordChangeExecuteResponse>, Status> {
+        let sign_ins = self.sign_ins_of(&request);
         // Auth first, feature check second
         let verified = self.caller_claims(&request).await?;
         let client_ip = self.client_ip(&request)?;
         let zkpp = self.require_zkpp()?;
-        self.passwords()
+        self.passwords(&sign_ins)
             .change_execute(&zkpp, &verified.caller, client_ip, request.into_inner())
             .await
             .map(Response::new)
@@ -1970,10 +2001,11 @@ impl AuthService for AuthServiceImpl {
         &self,
         request: Request<PasswordChangeFinishRequest>,
     ) -> Result<Response<()>, Status> {
+        let sign_ins = self.sign_ins_of(&request);
         // Auth first, feature check second
         let verified = self.caller_claims(&request).await?;
         let zkpp = self.require_zkpp()?;
-        self.passwords()
+        self.passwords(&sign_ins)
             .change_finish(zkpp, &verified.caller, request.into_inner())
             .await
             .map(Response::new)
@@ -1987,8 +2019,9 @@ impl AuthService for AuthServiceImpl {
         &self,
         request: Request<()>,
     ) -> Result<Response<prost_types::Duration>, Status> {
+        let sign_ins = self.sign_ins_of(&request);
         let verified = self.caller_claims(&request).await?;
-        self.passwords()
+        self.passwords(&sign_ins)
             .change_requirement(&verified.caller)
             .await
             .map(Response::new)
@@ -2026,6 +2059,7 @@ impl AuthService for AuthServiceImpl {
         &self,
         request: Request<WebAuthnRegistrationStartRequest>,
     ) -> Result<Response<WebAuthnRegistrationStartResponse>, Status> {
+        let sign_ins = self.sign_ins_of(&request);
         // A step of a pending sign-in that owes the passkey, as the guard
         // admitted it: only the live pending context the call proves, never
         // a completed or other one.
@@ -2033,7 +2067,7 @@ impl AuthService for AuthServiceImpl {
             let pending = self.pending_registration_context(&request).await?.0;
             return self
                 .passkeys
-                .pending_registration_start(&self.sign_ins, self.oauth.login_policy(), &pending)
+                .pending_registration_start(&sign_ins, self.oauth.login_policy(), &pending)
                 .await
                 .map(Response::new)
                 .map_err(passkey_refusal);
@@ -2042,7 +2076,7 @@ impl AuthService for AuthServiceImpl {
         // or its token), never a client-sent profile_id.
         let caller = self.caller(&request).await?;
         self.passkeys
-            .registration_start(&self.sign_ins, self.oauth.login_policy(), &caller)
+            .registration_start(&sign_ins, self.oauth.login_policy(), &caller)
             .await
             .map(Response::new)
             .map_err(passkey_refusal)
@@ -2054,6 +2088,7 @@ impl AuthService for AuthServiceImpl {
         &self,
         request: Request<WebAuthnRegistrationFinishRequest>,
     ) -> Result<Response<WebAuthnRegistrationFinishResponse>, Status> {
+        let sign_ins = self.sign_ins_of(&request);
         // A step of a pending sign-in: the registration that leaves nothing
         // owed completes it, delivered as a second-factor completion is.
         if request.extensions().get::<SignInStepCall>().is_some() {
@@ -2068,8 +2103,7 @@ impl AuthService for AuthServiceImpl {
                 // This operation's completion installed the session's cookie
                 // before its body was lost: its result again, no effect.
                 Err(installed) => {
-                    let expires_in = self
-                        .sign_ins
+                    let expires_in = sign_ins
                         .current_sign_in(self.oauth.login_policy(), &installed)
                         .await
                         .map_err(sign_in_refusal)?;
@@ -2085,8 +2119,7 @@ impl AuthService for AuthServiceImpl {
                 // A lost answer: the same session, delivered again; the
                 // passkey is not registered twice.
                 FactorCaller::Completed(completed) => {
-                    let signed_in = self
-                        .sign_ins
+                    let signed_in = sign_ins
                         .redeliver_second_factor(self.oauth.login_policy(), &completed)
                         .await
                         .map_err(sign_in_refusal)?
@@ -2104,7 +2137,7 @@ impl AuthService for AuthServiceImpl {
             let (answer, signed_in) = self
                 .passkeys
                 .pending_registration_finish(
-                    &self.sign_ins,
+                    &sign_ins,
                     self.oauth.login_policy(),
                     pending,
                     client,
@@ -2120,7 +2153,7 @@ impl AuthService for AuthServiceImpl {
         let caller = self.caller(&request).await?;
         self.passkeys
             .registration_finish(
-                &self.sign_ins,
+                &sign_ins,
                 self.oauth.login_policy(),
                 &caller,
                 request.into_inner(),
@@ -2151,6 +2184,7 @@ impl AuthService for AuthServiceImpl {
         &self,
         request: Request<WebAuthnAuthenticationFinishRequest>,
     ) -> Result<Response<WebAuthnAuthenticationFinishResponse>, Status> {
+        let sign_ins = self.sign_ins_of(&request);
         // Refused before the ceremony is consumed.
         let client = self
             .page_client(request.metadata(), request.extensions().get())
@@ -2182,7 +2216,7 @@ impl AuthService for AuthServiceImpl {
         } = self
             .passkeys
             .authentication_finish(
-                &self.sign_ins,
+                &sign_ins,
                 self.oauth.login_policy(),
                 assertion,
                 client,
@@ -2213,6 +2247,7 @@ impl AuthService for AuthServiceImpl {
         &self,
         request: Request<GetSignInContextRequest>,
     ) -> Result<Response<SignInContext>, Status> {
+        let sign_ins = self.sign_ins_of(&request);
         let addressed = request
             .extensions()
             .get::<sid_authn::issuer::AddressedIssuer>()
@@ -2232,8 +2267,7 @@ impl AuthService for AuthServiceImpl {
         // continuation it returns to.
         if let Some(pending) = pending {
             let client_id = authorization_client(continuation);
-            context.pending_sign_in = self
-                .sign_ins
+            context.pending_sign_in = sign_ins
                 .admitted_offer(
                     self.oauth.login_policy(),
                     &pending,
@@ -2261,6 +2295,7 @@ impl AuthService for AuthServiceImpl {
         &self,
         request: Request<OAuth2AuthorizeRequest>,
     ) -> Result<Response<OAuth2AuthorizeResponse>, Status> {
+        let sign_ins = self.sign_ins_of(&request);
         let (client, issuer) = self
             .authorize_client(request.get_ref(), request.extensions().get())
             .await?;
@@ -2269,13 +2304,7 @@ impl AuthService for AuthServiceImpl {
         // authentication.
         let verified = self.caller_claims(&request).await?;
         self.oauth
-            .authorize_session(
-                &self.sign_ins,
-                &verified,
-                &client,
-                &issuer,
-                request.into_inner(),
-            )
+            .authorize_session(&sign_ins, &verified, &client, &issuer, request.into_inner())
             .await
             .map(Response::new)
             .map_err(authorization_refusal)
@@ -2348,10 +2377,11 @@ impl AuthService for AuthServiceImpl {
         &self,
         request: Request<RequestMagicLinkRequest>,
     ) -> Result<Response<RequestMagicLinkResponse>, Status> {
+        let sign_ins = self.sign_ins_of(&request);
         let magic_link = self.require_magic_links()?;
         self.admit_local_branch(request.metadata(), request.extensions().get())
             .await?;
-        self.email_sign_in()
+        self.email_sign_in(&sign_ins)
             .request_link(magic_link, &request.into_inner().principal)
             .await
             .map(Response::new)
@@ -2364,6 +2394,7 @@ impl AuthService for AuthServiceImpl {
         &self,
         request: Request<VerifyMagicLinkRequest>,
     ) -> Result<Response<VerifyMagicLinkResponse>, Status> {
+        let sign_ins = self.sign_ins_of(&request);
         let magic_link = self.require_magic_links()?;
         // Refused before the link is consumed.
         let client = self
@@ -2382,7 +2413,7 @@ impl AuthService for AuthServiceImpl {
                 user_agent: user_agent.as_deref(),
             },
         };
-        self.email_sign_in()
+        self.email_sign_in(&sign_ins)
             .verify_link(magic_link, attempt, request.into_inner())
             .await
             .map_err(email_sign_in_refusal)?
@@ -2401,9 +2432,10 @@ impl AuthService for AuthServiceImpl {
         &self,
         request: Request<ValidateSessionRequest>,
     ) -> Result<Response<ValidateSessionResponse>, Status> {
+        let sign_ins = self.sign_ins_of(&request);
         let caller = self.caller(&request).await?;
         let session_id = wire_id(request.get_ref().session_id.as_ref(), "session_id")?;
-        self.sign_ins
+        sign_ins
             .validate_session(&caller, session_id)
             .await
             .map(Response::new)
@@ -2447,6 +2479,7 @@ impl AuthService for AuthServiceImpl {
     #[tracing::instrument(skip_all, fields(rpc = "end_browser_session"))]
     async fn end_browser_session(&self, request: Request<()>) -> Result<Response<()>, Status> {
         use sid_infra::grpc_error::IntoStatus;
+        let sign_ins = self.sign_ins_of(&request);
         // The access guard admitted the browser's session with its CSRF token
         // from an admitted origin; without one there is nothing to end.
         let browser = sid_infra::authn::access::browser_caller(request.extensions())
@@ -2470,7 +2503,7 @@ impl AuthService for AuthServiceImpl {
         // The cookie that named the ended session is cleared with the
         // attributes that set it.
         let clear =
-            self.browser_cookie().clear().parse().map_err(|e| {
+            sign_ins.cookie().clear().parse().map_err(|e| {
                 sid_infra::grpc_error::refuse::internal("clear the session cookie", e)
             })?;
         response.metadata_mut().insert("set-cookie", clear);
@@ -2489,11 +2522,12 @@ impl AuthService for AuthServiceImpl {
         &self,
         request: Request<ResolvePrincipalRequest>,
     ) -> Result<Response<ResolvePrincipalResponse>, Status> {
+        let sign_ins = self.sign_ins_of(&request);
         let req = request.into_inner();
         if req.principal.trim().is_empty() {
             return Err(missing_field("principal"));
         }
-        self.sign_ins
+        sign_ins
             .sign_in_methods(&req.principal, self.magic_link.is_some())
             .map(Response::new)
             .map_err(sign_in_refusal)
@@ -2521,9 +2555,10 @@ impl AuthService for AuthServiceImpl {
         &self,
         request: Request<SubmitDeviceUserCodeRequest>,
     ) -> Result<Response<SubmitDeviceUserCodeResponse>, Status> {
+        let sign_ins = self.sign_ins_of(&request);
         let verified = self.caller_claims(&request).await?;
         self.oauth
-            .submit_device_user_code(&self.sign_ins, &verified, request.into_inner())
+            .submit_device_user_code(&sign_ins, &verified, request.into_inner())
             .await
             .map(Response::new)
             .map_err(device_approval_refusal)
@@ -2537,11 +2572,12 @@ impl AuthService for AuthServiceImpl {
         &self,
         request: Request<LegacyMigrateStartRequest>,
     ) -> Result<Response<LegacyMigrateStartResponse>, Status> {
+        let sign_ins = self.sign_ins_of(&request);
         self.admit_local_branch(request.metadata(), request.extensions().get())
             .await?;
         let client_ip = self.client_ip(&request)?;
         self.imported_passwords
-            .start(&self.sign_ins, client_ip, request.into_inner())
+            .start(&sign_ins, client_ip, request.into_inner())
             .await
             .map(Response::new)
             .map_err(password_refusal)
@@ -2553,6 +2589,7 @@ impl AuthService for AuthServiceImpl {
         &self,
         request: Request<LegacyMigrateFinishRequest>,
     ) -> Result<Response<LegacyMigrateFinishResponse>, Status> {
+        let sign_ins = self.sign_ins_of(&request);
         // Refused before the migration is consumed.
         let client = self
             .page_client(request.metadata(), request.extensions().get())
@@ -2570,7 +2607,7 @@ impl AuthService for AuthServiceImpl {
         } = self
             .imported_passwords
             .finish(
-                &self.sign_ins,
+                &sign_ins,
                 self.oauth.login_policy(),
                 client,
                 client_ip,
@@ -2616,9 +2653,10 @@ impl AuthService for AuthServiceImpl {
         &self,
         request: Request<StartTotpEnrollmentRequest>,
     ) -> Result<Response<TotpEnrollmentChallenge>, Status> {
+        let sign_ins = self.sign_ins_of(&request);
         let enroller = self.enroller(&request).await?;
         self.second_factors
-            .totp_enrollment_start(&self.sign_ins, self.oauth.login_policy(), &enroller)
+            .totp_enrollment_start(&sign_ins, self.oauth.login_policy(), &enroller)
             .await
             .map(Response::new)
             .map_err(second_factor_refusal)
@@ -2628,10 +2666,11 @@ impl AuthService for AuthServiceImpl {
         &self,
         request: Request<FinishTotpEnrollmentRequest>,
     ) -> Result<Response<FinishTotpEnrollmentResponse>, Status> {
+        let sign_ins = self.sign_ins_of(&request);
         let enroller = self.enroller(&request).await?;
         self.second_factors
             .totp_enrollment_finish(
-                &self.sign_ins,
+                &sign_ins,
                 self.oauth.login_policy(),
                 &enroller,
                 &request.into_inner().code,
@@ -2645,6 +2684,7 @@ impl AuthService for AuthServiceImpl {
         &self,
         request: Request<VerifyTotpRequest>,
     ) -> Result<Response<MfaVerifyResponse>, Status> {
+        let sign_ins = self.sign_ins_of(&request);
         // Step-up elevates the IdP session and answers with its new token: an
         // application's token never turns into one. A sign-in's pending
         // context is completed into its session instead.
@@ -2663,10 +2703,7 @@ impl AuthService for AuthServiceImpl {
                 else {
                     return Err(refused);
                 };
-                let expires_in = self
-                    .sign_ins
-                    .access_token_lifetime()
-                    .map_err(sign_in_refusal)?;
+                let expires_in = sign_ins.access_token_lifetime().map_err(sign_in_refusal)?;
                 let mut response = Response::new(MfaVerifyResponse {
                     verified: true,
                     session_id: Some(session_id.into()),
@@ -2692,7 +2729,7 @@ impl AuthService for AuthServiceImpl {
             let completed = self
                 .second_factors
                 .step_up_complete(
-                    &self.sign_ins,
+                    &sign_ins,
                     sid::second_factor::StepUpCaller::Token(&verified),
                     CompleteStepUpRequest {
                         method: sid_proto::sid::v1::StepUpMethod::Totp as i32,
@@ -2705,10 +2742,7 @@ impl AuthService for AuthServiceImpl {
                 )
                 .await
                 .map_err(second_factor_refusal)?;
-            let expires_in = self
-                .sign_ins
-                .access_token_lifetime()
-                .map_err(sign_in_refusal)?;
+            let expires_in = sign_ins.access_token_lifetime().map_err(sign_in_refusal)?;
             let mut response = Response::new(MfaVerifyResponse {
                 verified: true,
                 session_id: Some(session_id.into()),
@@ -2727,7 +2761,7 @@ impl AuthService for AuthServiceImpl {
         match self
             .second_factors
             .verify_totp(
-                &self.sign_ins,
+                &sign_ins,
                 self.oauth.login_policy(),
                 caller,
                 client_ip,
@@ -2773,12 +2807,13 @@ impl AuthService for AuthServiceImpl {
         &self,
         request: Request<GenerateRecoveryCodesRequest>,
     ) -> Result<Response<GenerateRecoveryCodesResponse>, Status> {
+        let sign_ins = self.sign_ins_of(&request);
         let caller = self.caller_claims(&request).await?.caller;
         let (context, refused) = deferred_context(&request);
         deferred_second_factor(
             self.second_factors
                 .generate_recovery_codes(
-                    &self.sign_ins,
+                    &sign_ins,
                     self.oauth.login_policy(),
                     &caller,
                     context,
@@ -2793,6 +2828,7 @@ impl AuthService for AuthServiceImpl {
         &self,
         request: Request<VerifyRecoveryCodeRequest>,
     ) -> Result<Response<MfaVerifyResponse>, Status> {
+        let sign_ins = self.sign_ins_of(&request);
         // As VerifyTotp: a sign-in's pending context is completed into its
         // session; an installation session has the code recorded.
         let (caller, native_key) = match self
@@ -2806,7 +2842,7 @@ impl AuthService for AuthServiceImpl {
         let spent = self
             .second_factors
             .verify_recovery_code(
-                &self.sign_ins,
+                &sign_ins,
                 self.oauth.login_policy(),
                 caller,
                 client_ip,
@@ -2846,9 +2882,10 @@ impl AuthService for AuthServiceImpl {
         &self,
         request: Request<RequestOtpRequest>,
     ) -> Result<Response<RequestOtpResponse>, Status> {
+        let sign_ins = self.sign_ins_of(&request);
         self.admit_local_branch(request.metadata(), request.extensions().get())
             .await?;
-        self.email_sign_in()
+        self.email_sign_in(&sign_ins)
             .request_code(&self.otp, &request.into_inner().principal)
             .await
             .map(Response::new)
@@ -2860,6 +2897,7 @@ impl AuthService for AuthServiceImpl {
         &self,
         request: Request<VerifyOtpRequest>,
     ) -> Result<Response<VerifyOtpResponse>, Status> {
+        let sign_ins = self.sign_ins_of(&request);
         // Refused before the code is spent.
         let client = self
             .page_client(request.metadata(), request.extensions().get())
@@ -2879,7 +2917,7 @@ impl AuthService for AuthServiceImpl {
         };
         // A wrong code, and an address that routes nowhere, answer alike.
         let Some(signed_in) = self
-            .email_sign_in()
+            .email_sign_in(&sign_ins)
             .verify_code(&self.otp, attempt, request.into_inner())
             .await
             .map_err(email_sign_in_refusal)?
@@ -2899,7 +2937,8 @@ impl AuthService for AuthServiceImpl {
         &self,
         request: Request<ResendOtpRequest>,
     ) -> Result<Response<ResendOtpResponse>, Status> {
-        self.email_sign_in()
+        let sign_ins = self.sign_ins_of(&request);
+        self.email_sign_in(&sign_ins)
             .resend_code(&self.otp, request.into_inner().otp_session_id.as_ref())
             .await
             .map(Response::new)
@@ -2949,6 +2988,7 @@ impl AuthService for AuthServiceImpl {
     ) -> Result<Response<VerifyEmailRegistrationResponse>, Status> {
         // Refused before the code is spent.
         let client = self.ceremony_client(request.metadata())?;
+        let sign_ins = self.sign_ins_of(&request);
         let enabled = self.feature_flags.is_registration_enabled().await;
         let req = request.into_inner();
         let opened = self
@@ -2973,8 +3013,7 @@ impl AuthService for AuthServiceImpl {
         let (name, value) = match client {
             CeremonyClient::Browser => (
                 "set-cookie",
-                self.registration_cookie()
-                    .set(&opened.secret, opened.expires_in),
+                Self::registration_cookie(&sign_ins).set(&opened.secret, opened.expires_in),
             ),
             CeremonyClient::Native => (
                 "authorization",
@@ -3108,10 +3147,10 @@ impl AuthService for AuthServiceImpl {
         &self,
         request: Request<VerifyCaptchaRequest>,
     ) -> Result<Response<VerifyCaptchaResponse>, Status> {
+        let sign_ins = self.sign_ins_of(&request);
         let remote_ip = self.client_ip(&request)?;
         let req = request.into_inner();
-        let bypass_token = self
-            .sign_ins
+        let bypass_token = sign_ins
             .solve_captcha(&req.challenge_id, &req.token, remote_ip)
             .await
             .map_err(IntoStatus::into_status)?;
@@ -3144,6 +3183,7 @@ impl AuthService for AuthServiceImpl {
         &self,
         request: Request<RequestStepUpRequest>,
     ) -> Result<Response<StepUpChallenge>, Status> {
+        let sign_ins = self.sign_ins_of(&request);
         if request.metadata().get("authorization").is_none() {
             // The sign-in page steps its own live session up by its cookie,
             // or completes its pending admitted sign-in the same way: the
@@ -3157,7 +3197,7 @@ impl AuthService for AuthServiceImpl {
             return self
                 .second_factors
                 .step_up_request(
-                    &self.sign_ins,
+                    &sign_ins,
                     sid::second_factor::StepUpCaller::Browser(session),
                     request.into_inner().method,
                 )
@@ -3177,7 +3217,7 @@ impl AuthService for AuthServiceImpl {
             return self
                 .second_factors
                 .step_up_request(
-                    &self.sign_ins,
+                    &sign_ins,
                     sid::second_factor::StepUpCaller::Browser(Box::new(pending)),
                     request.into_inner().method,
                 )
@@ -3188,7 +3228,7 @@ impl AuthService for AuthServiceImpl {
         let verified = self.caller_claims(&request).await?;
         self.second_factors
             .step_up_request(
-                &self.sign_ins,
+                &sign_ins,
                 sid::second_factor::StepUpCaller::Token(&verified),
                 request.into_inner().method,
             )
@@ -3202,6 +3242,7 @@ impl AuthService for AuthServiceImpl {
         request: Request<CompleteStepUpRequest>,
     ) -> Result<Response<CompleteStepUpResponse>, Status> {
         use sid_infra::authn::ceremony::Deliver;
+        let sign_ins = self.sign_ins_of(&request);
         let respond = |completed: sid::second_factor::StepUpCompleted| {
             let mut response = Response::new(completed.response);
             completed.delivery.deliver(response.metadata_mut())?;
@@ -3213,7 +3254,7 @@ impl AuthService for AuthServiceImpl {
                     let client_ip = self.client_ip(&request)?;
                     self.second_factors
                         .step_up_complete(
-                            &self.sign_ins,
+                            &sign_ins,
                             sid::second_factor::StepUpCaller::Browser(session),
                             request.into_inner(),
                             client_ip,
@@ -3225,7 +3266,7 @@ impl AuthService for AuthServiceImpl {
                     let client_ip = self.client_ip(&request)?;
                     self.second_factors
                         .pending_step_up_complete(
-                            &self.sign_ins,
+                            &sign_ins,
                             self.oauth.login_policy(),
                             *pending,
                             (CeremonyClient::Browser, None),
@@ -3240,7 +3281,7 @@ impl AuthService for AuthServiceImpl {
                 // the same new cookie again, nothing judged twice.
                 BrowserStepUp::Completed { secret, csrf } => match self
                     .second_factors
-                    .browser_step_up_redeliver(&self.sign_ins, &secret, &csrf)
+                    .browser_step_up_redeliver(&sign_ins, &secret, &csrf)
                     .await
                     .map_err(second_factor_refusal)?
                 {
@@ -3248,7 +3289,7 @@ impl AuthService for AuthServiceImpl {
                     None => self
                         .second_factors
                         .pending_step_up_redeliver(
-                            &self.sign_ins,
+                            &sign_ins,
                             self.oauth.login_policy(),
                             &sid_authn::second_factor::pending::CompletedContext::Browser {
                                 secret,
@@ -3262,7 +3303,7 @@ impl AuthService for AuthServiceImpl {
                 // set: its result again, checked as it stands now, with no
                 // cookie and no effect.
                 BrowserStepUp::Installed(session) => {
-                    self.sign_ins
+                    sign_ins
                         .current_sign_in(self.oauth.login_policy(), &session)
                         .await
                         .map_err(sign_in_refusal)?;
@@ -3289,7 +3330,7 @@ impl AuthService for AuthServiceImpl {
                     let client_ip = self.client_ip(&request)?;
                     self.second_factors
                         .pending_step_up_complete(
-                            &self.sign_ins,
+                            &sign_ins,
                             self.oauth.login_policy(),
                             pending,
                             (client, native_key.as_deref()),
@@ -3301,11 +3342,7 @@ impl AuthService for AuthServiceImpl {
                 }
                 FactorCaller::Completed(completed) => self
                     .second_factors
-                    .pending_step_up_redeliver(
-                        &self.sign_ins,
-                        self.oauth.login_policy(),
-                        &completed,
-                    )
+                    .pending_step_up_redeliver(&sign_ins, self.oauth.login_policy(), &completed)
                     .await
                     .map_err(second_factor_refusal)?,
                 FactorCaller::StepUp(_) => return Err(session_ended()),
@@ -3325,7 +3362,7 @@ impl AuthService for AuthServiceImpl {
         let completed = self
             .second_factors
             .step_up_complete(
-                &self.sign_ins,
+                &sign_ins,
                 sid::second_factor::StepUpCaller::Token(&verified),
                 request.into_inner(),
                 client_ip,
@@ -3341,11 +3378,12 @@ impl AuthService for AuthServiceImpl {
         &self,
         request: Request<DeleteMfaCredentialRequest>,
     ) -> Result<Response<DeleteMfaCredentialResponse>, Status> {
+        let sign_ins = self.sign_ins_of(&request);
         let verified = self.caller_claims(&request).await?;
         let (context, refused) = deferred_context(&request);
         deferred_second_factor(
             self.second_factors
-                .delete(&self.sign_ins, &verified, context, request.into_inner())
+                .delete(&sign_ins, &verified, context, request.into_inner())
                 .await,
             refused,
         )
@@ -3369,9 +3407,10 @@ impl AuthService for AuthServiceImpl {
         &self,
         request: Request<RequestPasswordResetRequest>,
     ) -> Result<Response<RequestPasswordResetResponse>, Status> {
+        let sign_ins = self.sign_ins_of(&request);
         self.admit_local_branch(request.metadata(), request.extensions().get())
             .await?;
-        self.password_resets()
+        self.password_resets(&sign_ins)
             .request(&request.into_inner().principal)
             .await
             .map(Response::new)
@@ -3383,10 +3422,11 @@ impl AuthService for AuthServiceImpl {
         &self,
         request: Request<VerifyPasswordResetRequest>,
     ) -> Result<Response<VerifyPasswordResetResponse>, Status> {
+        let sign_ins = self.sign_ins_of(&request);
         // Before the link's token is consumed: a reset that cannot prepare
         // its password leaves the link usable.
         let zkpp = self.require_zkpp()?;
-        self.password_resets()
+        self.password_resets(&sign_ins)
             .verify(&zkpp, request.into_inner())
             .await
             .map(Response::new)
@@ -3400,8 +3440,9 @@ impl AuthService for AuthServiceImpl {
         &self,
         request: Request<ExecutePasswordResetRequest>,
     ) -> Result<Response<ExecutePasswordResetResponse>, Status> {
+        let sign_ins = self.sign_ins_of(&request);
         let zkpp = self.require_zkpp()?;
-        self.password_resets()
+        self.password_resets(&sign_ins)
             .execute(&zkpp, request.into_inner())
             .await
             .map(Response::new)
@@ -3413,6 +3454,7 @@ impl AuthService for AuthServiceImpl {
         &self,
         request: Request<CompletePasswordResetRequest>,
     ) -> Result<Response<CompletePasswordResetResponse>, Status> {
+        let sign_ins = self.sign_ins_of(&request);
         // Refused before the reset is consumed.
         let client = self
             .page_client(request.metadata(), request.extensions().get())
@@ -3425,7 +3467,7 @@ impl AuthService for AuthServiceImpl {
         // No session: the password is replaced and the client signs in with
         // it (the absent session fields say so).
         let Some(signed_in) = self
-            .password_resets()
+            .password_resets(&sign_ins)
             .complete(
                 zkpp,
                 client,

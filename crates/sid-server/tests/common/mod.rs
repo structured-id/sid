@@ -1045,7 +1045,8 @@ struct Options {
     magic_links: bool,
     /// The security policy; None keeps the CE default.
     security_policy: Option<sid_core::models::SecurityPolicy>,
-    /// This authority's browser-session cookie; None keeps the default.
+    /// The base issuer's browser-session cookie; None derives it from the
+    /// issuer's handle, as a server start does.
     browser_cookie: Option<sid_authn::browser_session::BrowserCookie>,
     /// Configure no browser sign-in page, as a deployment without one runs.
     without_sign_in_page: bool,
@@ -1708,12 +1709,11 @@ impl TestServices {
         )
     }
 
-    /// As [`Self::with_browser_cookie`], its host admitting the local
-    /// sign-in as `admission` decides when given.
+    /// TestServices whose host admits the local sign-in as `admission`
+    /// decides when given.
     #[allow(dead_code)]
-    pub fn with_browser_cookie_admitting(
+    pub fn admitting(
         storage: MockStorage,
-        cookie: sid_authn::browser_session::BrowserCookie,
         admission: Option<Arc<dyn sid_authn::login_policy::LocalSignInAdmission>>,
     ) -> Self {
         Self::with_options(
@@ -1723,7 +1723,7 @@ impl TestServices {
                 zkpp: None,
                 magic_links: false,
                 security_policy: None,
-                browser_cookie: Some(cookie),
+                browser_cookie: None,
                 without_sign_in_page: false,
                 login_policy: None,
                 local_admission: admission,
@@ -2105,7 +2105,9 @@ impl TestServices {
                 cascade: cascade_service.clone(),
                 security_policy,
                 history_keys: mock_storage.clone(),
-                browser_cookie,
+                browser_cookie: Some(browser_cookie.unwrap_or_else(|| {
+                    sid_authn::browser_session::BrowserCookie::for_issuer(&issuer.handle)
+                })),
                 without_sign_in_page,
                 login_policy,
             },

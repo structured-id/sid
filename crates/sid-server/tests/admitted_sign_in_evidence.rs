@@ -52,6 +52,7 @@ async fn repeats_record_no_further_sign_in() {
     for _ in 0..3 {
         svc.auth
             .complete_admitted_sign_in(
+                &svc.issuer,
                 &from(ip),
                 &profile,
                 assignment,

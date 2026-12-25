@@ -614,20 +614,11 @@ struct SignedIn {
     cookie: String,
 }
 
-/// The `Cookie` header a browser sends for `secret`.
-fn cookie_of(secret: &sid_authn::browser_session::BrowserSecret) -> String {
-    cookie_named(
-        &sid_authn::browser_session::BrowserCookie::default(),
-        secret,
-    )
-}
-
-/// The `Cookie` header a browser sends for `secret` in `cookie`.
-fn cookie_named(
-    cookie: &sid_authn::browser_session::BrowserCookie,
-    secret: &sid_authn::browser_session::BrowserSecret,
-) -> String {
-    cookie
+/// The `Cookie` header a browser sends for `secret`, held in the cookie of
+/// `svc`'s issuer.
+fn cookie_of(svc: &TestServices, secret: &sid_authn::browser_session::BrowserSecret) -> String {
+    svc.auth
+        .browser_cookie()
         .set(secret, 3600)
         .split(';')
         .next()
@@ -636,24 +627,13 @@ fn cookie_named(
 }
 
 async fn signed_in() -> SignedIn {
-    signed_in_with_cookie(sid_authn::browser_session::BrowserCookie::default()).await
+    signed_in_on(false, None).await
 }
 
-/// A signed-in user of an authority whose browser-session cookie is `cookie`.
-async fn signed_in_with_cookie(cookie: sid_authn::browser_session::BrowserCookie) -> SignedIn {
-    signed_in_at(cookie, false).await
-}
-
-/// A signed-in user of an authority whose browser-session cookie is `cookie`
-/// and whose base issuer is root-addressed when `root`.
-async fn signed_in_at(cookie: sid_authn::browser_session::BrowserCookie, root: bool) -> SignedIn {
-    signed_in_on(cookie, root, None).await
-}
-
-/// [`signed_in_at`] whose host admits the local sign-in as `admission`
-/// decides, when given.
+/// A signed-in user of an authority whose base issuer is root-addressed when
+/// `root` and whose host admits the local sign-in as `admission` decides,
+/// when given.
 async fn signed_in_on(
-    cookie: sid_authn::browser_session::BrowserCookie,
     root: bool,
     admission: Option<Arc<dyn sid_authn::login_policy::LocalSignInAdmission>>,
 ) -> SignedIn {
@@ -666,13 +646,10 @@ async fn signed_in_on(
         jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1),
     );
     let secret = sid_authn::browser_session::BrowserSecret::generate();
-    session.browser_secret_hash = Some(secret.hash());
     // As a sign-in stores it: the session's CSRF token, which the consent
     // interaction binds its values to.
     session.browser_csrf = Some(sid_authn::browser_session::BrowserCsrf::generate());
-    let storage = MockStorage::new()
-        .with_profile(profile.clone())
-        .with_session(session.clone());
+    let storage = MockStorage::new().with_profile(profile.clone());
     if root {
         sid_authn::issuer::ensure_base_issuer(
             &storage,
@@ -683,7 +660,15 @@ async fn signed_in_on(
         .await
         .unwrap();
     }
-    let svc = TestServices::with_browser_cookie_admitting(storage, cookie.clone(), admission);
+    let svc = TestServices::admitting(storage, admission);
+    session.browser_secret_hash = Some(svc.auth.browser_cookie().session_hash(&secret));
+    svc.storage
+        .create_session(
+            &session,
+            sid_core::models::AuditEntry::system("test", "session").into(),
+        )
+        .await
+        .unwrap();
     let now = jiff::Timestamp::now();
     svc.storage
         .create_profile_email(
@@ -705,12 +690,13 @@ async fn signed_in_on(
         .await
         .unwrap();
     let provider = provider_of(&svc);
+    let cookie = cookie_of(&svc, &secret);
     SignedIn {
         svc,
         provider,
         profile,
         session,
-        cookie: cookie_named(&cookie, &secret),
+        cookie,
     }
 }
 
@@ -3129,7 +3115,7 @@ async fn the_consent_http_binding_answers_as_the_generated_client() {
     use ConsentTransport::{AnnotatedHttp, GeneratedClient};
     use sid_proto::sid::v1::authn::AuthorizationStep;
     use sid_proto::sid::v1::authn::auth_flow_service_server::AuthFlowServiceServer;
-    let user = signed_in_at(sid_authn::browser_session::BrowserCookie::default(), true).await;
+    let user = signed_in_on(true, None).await;
     common::store_client(&*user.svc.storage, &common::test_client())
         .await
         .unwrap();
@@ -4505,18 +4491,16 @@ async fn sign_in_again(browser: &mut Browser) -> sid_core::models::Session {
         None,
         jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1),
     );
-    session.browser_secret_hash = Some(secret.hash());
-    browser
-        .user
-        .svc
-        .storage
+    let svc = &browser.user.svc;
+    session.browser_secret_hash = Some(svc.auth.browser_cookie().session_hash(&secret));
+    svc.storage
         .create_session(
             &session,
             sid_core::models::AuditEntry::system("test", "session").into(),
         )
         .await
         .unwrap();
-    browser.user.cookie = cookie_of(&secret);
+    browser.user.cookie = cookie_of(svc, &secret);
     session
 }
 
@@ -4789,9 +4773,39 @@ async fn a_request_to_another_issuer_signs_in_at_its_own_page() {
         sign_in["rd"]
     );
 
-    let got = browser
+    // The session at the base issuer is none here: its cookie does not sign
+    // the browser in at another issuer of the installation.
+    let base_session = browser
         .get(&with_query(&authorize, &authorize_query(REDIRECT_URI)))
         .await;
+    let sign_in = redirect_query(&base_session, "https://login.sid.example.com/sign-in?");
+    assert_eq!(sign_in["route"], route);
+
+    // Signed in at this issuer, the request is reviewed.
+    let own = sid_authn::browser_session::BrowserCookie::for_issuer(&issuer.handle);
+    let secret = sid_authn::browser_session::BrowserSecret::generate();
+    let mut session = browser.user.session.clone();
+    session.id = sid_core::models::SessionId::generate();
+    session.browser_secret_hash = Some(own.session_hash(&secret));
+    browser
+        .user
+        .svc
+        .storage
+        .create_session(
+            &session,
+            sid_core::models::AuditEntry::system("test", "session").into(),
+        )
+        .await
+        .unwrap();
+    let got = no_redirects()
+        .get(with_query(&authorize, &authorize_query(REDIRECT_URI)))
+        .header(
+            "cookie",
+            format!("{}={}", own.name(), secret.encode().as_str()),
+        )
+        .send()
+        .await
+        .unwrap();
     let review = redirect_query(&got, "https://login.sid.example.com/consent?");
     assert_eq!(review["route"], route);
 }
@@ -5136,12 +5150,7 @@ async fn an_admitted_page_is_offered_the_live_sessions_step_up() {
     });
     let mut client = common::test_client();
     client.required_amr = vec!["otp".into()];
-    let user = signed_in_on(
-        sid_authn::browser_session::BrowserCookie::default(),
-        false,
-        Some(admission.clone()),
-    )
-    .await;
+    let user = signed_in_on(false, Some(admission.clone())).await;
     let browser = browser_of(user, Some(LOGIN_URL), client).await;
     let svc = &browser.user.svc;
     let profile = browser.user.profile.id;
@@ -5393,6 +5402,7 @@ async fn own_return(
     let pending = svc
         .auth
         .complete_admitted_sign_in(
+            &svc.issuer,
             &tonic::Request::new(()),
             &profile,
             assignment,
@@ -5610,7 +5620,12 @@ async fn an_own_return_owing_its_passkey_completes_at_this_issuer() {
         "another continuation learns nothing of it"
     );
     assert_eq!(
-        pending_offer(&browser, "__Host-sid_session=unknown", &rd).await,
+        pending_offer(
+            &browser,
+            &format!("{}=unknown", svc.auth.browser_cookie().name()),
+            &rd
+        )
+        .await,
         None,
         "the continuation alone learns nothing of it"
     );
@@ -5642,6 +5657,7 @@ async fn an_own_return_owing_its_passkey_completes_at_this_issuer() {
     let replayed = svc
         .auth
         .complete_admitted_sign_in(
+            &svc.issuer,
             &tonic::Request::new(()),
             &browser.user.profile,
             assignment,
@@ -6272,24 +6288,25 @@ async fn authorize_needs_a_live_full_session() {
         let secret = sid_authn::browser_session::BrowserSecret::generate();
         let mut session = browser.user.session.clone();
         session.id = sid_core::models::SessionId::generate();
-        session.browser_secret_hash = Some(secret.hash());
+        let svc = &browser.user.svc;
+        session.browser_secret_hash = Some(svc.auth.browser_cookie().session_hash(&secret));
         limited(&mut session);
-        browser
-            .user
-            .svc
-            .storage
+        svc.storage
             .create_session(
                 &session,
                 sid_core::models::AuditEntry::system("test", "session").into(),
             )
             .await
             .unwrap();
-        browser.user.cookie = cookie_of(&secret);
+        browser.user.cookie = cookie_of(svc, &secret);
         redirect_query(&browser.get(&url(&browser)).await, LOGIN_URL);
     }
 
     let mut browser = browser(Some(LOGIN_URL)).await;
-    browser.user.cookie = cookie_of(&sid_authn::browser_session::BrowserSecret::generate());
+    browser.user.cookie = cookie_of(
+        &browser.user.svc,
+        &sid_authn::browser_session::BrowserSecret::generate(),
+    );
     redirect_query(&browser.get(&url(&browser)).await, LOGIN_URL);
 }
 
@@ -6378,7 +6395,7 @@ async fn authorize_continues_on_another_replica() {
         None,
         jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1),
     );
-    session.browser_secret_hash = Some(secret.hash());
+    session.browser_secret_hash = Some(a.auth.browser_cookie().session_hash(&secret));
     a.storage
         .create_session(
             &session,
@@ -6411,7 +6428,7 @@ async fn authorize_continues_on_another_replica() {
 
     let answer = no_redirects()
         .get(&continued)
-        .header("cookie", cookie_of(&secret))
+        .header("cookie", cookie_of(&a, &secret))
         .send()
         .await
         .unwrap();
@@ -6446,7 +6463,7 @@ async fn a_consent_decided_on_one_replica_issues_one_code_across_both() {
         None,
         jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1),
     );
-    session.browser_secret_hash = Some(secret.hash());
+    session.browser_secret_hash = Some(a.auth.browser_cookie().session_hash(&secret));
     session.browser_csrf = Some(sid_authn::browser_session::BrowserCsrf::generate());
     a.storage
         .create_session(
@@ -6455,7 +6472,7 @@ async fn a_consent_decided_on_one_replica_issues_one_code_across_both() {
         )
         .await
         .unwrap();
-    let cookie = cookie_of(&secret);
+    let cookie = cookie_of(&a, &secret);
 
     let at = |base: String| format!("{base}/i/{}/oauth2/authorize", a.issuer.handle);
     let authorize_a = at(over_http(provider_signing_in_at(&a, Some(LOGIN_URL))).await);
@@ -6601,11 +6618,14 @@ impl Browser {
     }
 }
 
-/// Whether `response` clears the IdP session cookie.
+/// Whether `response` clears an IdP session cookie, whichever issuer's.
 fn clears_the_cookie(response: &reqwest::Response) -> bool {
     response.headers().get_all("set-cookie").iter().any(|v| {
-        v.to_str().unwrap().starts_with("__Host-sid_session=;")
-            && v.to_str().unwrap().ends_with("Max-Age=0")
+        let v = v.to_str().unwrap();
+        v.starts_with("__Host-sid_session")
+            && v.split_once('=')
+                .is_some_and(|(_, rest)| rest.starts_with(';'))
+            && v.ends_with("Max-Age=0")
     })
 }
 
@@ -6628,20 +6648,19 @@ async fn confirmation_of(response: reqwest::Response) -> String {
         .to_string()
 }
 
-/// An authority that names its own browser-session cookie reads and clears
-/// only that cookie: the same secret under the default name is no session,
-/// and ending single sign-on clears the configured cookie, not the default.
+/// The issuer a browser authorizes at reads and clears only the session
+/// cookie its own handle names: the same secret under another issuer's name
+/// is no session, and ending single sign-on clears that one cookie.
+/// Bug prevented: the browser endpoints using one cookie for every issuer on
+/// a host, so ending one issuer's session signed the browser out of another.
 #[tokio::test]
-async fn authorize_and_end_session_use_the_configured_cookie() {
-    let configured = sid_authn::browser_session::BrowserCookie::new("__Host-sid_second").unwrap();
-    let mut browser = browser_of(
-        signed_in_with_cookie(configured).await,
-        None,
-        common::test_client(),
-    )
-    .await;
+async fn authorize_and_end_session_use_the_addressed_issuers_cookie() {
+    use sid_authn::browser_session::BrowserCookie;
+    let mut browser = browser(None).await;
+    let cookie = BrowserCookie::for_issuer(&browser.user.svc.issuer.handle);
+    let other = BrowserCookie::for_issuer(&sid_core::models::IssuerHandle::generate());
     let own = browser.user.cookie.clone();
-    assert!(own.starts_with("__Host-sid_second="), "{own}");
+    assert!(own.starts_with(&format!("{}=", cookie.name())), "{own}");
 
     let query = redirect_query(
         &browser
@@ -6654,7 +6673,7 @@ async fn authorize_and_end_session_use_the_configured_cookie() {
     );
     assert!(query.contains_key("code"), "{query:?}");
 
-    browser.user.cookie = own.replacen("__Host-sid_second=", "__Host-sid_session=", 1);
+    browser.user.cookie = own.replacen(cookie.name(), other.name(), 1);
     let query = redirect_query(
         &browser
             .get(&with_query(
@@ -6684,13 +6703,7 @@ async fn authorize_and_end_session_use_the_configured_cookie() {
         .iter()
         .map(|v| v.to_str().unwrap().to_string())
         .collect();
-    assert!(
-        cleared
-            .iter()
-            .any(|v| v.starts_with("__Host-sid_second=;") && v.ends_with("Max-Age=0")),
-        "{cleared:?}"
-    );
-    assert!(!clears_the_cookie(&ended), "{cleared:?}");
+    assert_eq!(cleared, [cookie.clear()]);
 }
 
 /// A valid `id_token_hint` whose application session reuses this browser's
@@ -7012,7 +7025,7 @@ async fn end_session_at(
     let end_session = format!("{base}/i/{}/oauth2/end-session", svc.issuer.handle);
     let page = no_redirects()
         .get(&end_session)
-        .header("cookie", cookie_of(secret))
+        .header("cookie", cookie_of(svc, secret))
         .send()
         .await
         .unwrap();
@@ -7023,7 +7036,7 @@ async fn end_session_at(
     no_redirects()
         .post(&end_session)
         .header("content-type", "application/x-www-form-urlencoded")
-        .header("cookie", cookie_of(secret))
+        .header("cookie", cookie_of(svc, secret))
         .body(body)
         .send()
         .await
@@ -7031,7 +7044,7 @@ async fn end_session_at(
 }
 
 /// A signed-in browser's session over `cache`.
-fn signed_in_over(
+async fn signed_in_over(
     cache: std::sync::Arc<dyn sid_plugin::cache::CacheBackend>,
 ) -> (TestServices, sid_authn::browser_session::BrowserSecret) {
     let profile = sid_core::models::Profile::new(Some("alice"));
@@ -7041,13 +7054,15 @@ fn signed_in_over(
         None,
         jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1),
     );
-    session.browser_secret_hash = Some(secret.hash());
-    let svc = TestServices::with_cache(
-        MockStorage::new()
-            .with_profile(profile)
-            .with_session(session),
-        cache,
-    );
+    let svc = TestServices::with_cache(MockStorage::new().with_profile(profile), cache);
+    session.browser_secret_hash = Some(svc.auth.browser_cookie().session_hash(&secret));
+    svc.storage
+        .create_session(
+            &session,
+            sid_core::models::AuditEntry::system("test", "session").into(),
+        )
+        .await
+        .unwrap();
     (svc, secret)
 }
 
@@ -7055,7 +7070,7 @@ fn signed_in_over(
 /// shared cache down.
 #[tokio::test]
 async fn end_session_needs_no_cache() {
-    let (svc, secret) = signed_in_over(std::sync::Arc::new(common::DownCache));
+    let (svc, secret) = signed_in_over(std::sync::Arc::new(common::DownCache)).await;
     let response = end_session_at(&svc, &secret).await;
     assert!(
         !response.status().is_server_error(),
@@ -7071,7 +7086,8 @@ async fn end_session_needs_no_cache() {
 async fn end_session_without_revocation_state_fails() {
     let (svc, secret) = signed_in_over(std::sync::Arc::new(
         sid_plugin::cache::InMemoryCacheBackend::new(),
-    ));
+    ))
+    .await;
     svc.mock_storage.fail_admissions("revoked-session");
     let response = end_session_at(&svc, &secret).await;
     assert!(response.status().is_server_error(), "{}", response.status());

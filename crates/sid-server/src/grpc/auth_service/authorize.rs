@@ -101,15 +101,16 @@ impl AuthServiceImpl {
             .map_err(authorization_refusal)
     }
 
-    /// The browser endpoint's answer to `pending`, the browser's IdP session
-    /// read from the `cookie` headers of `metadata` (see
+    /// `issuer`'s browser endpoint's answer to `pending`, the browser's IdP
+    /// session there read from the `cookie` headers of `metadata` (see
     /// [`sid::oauth::authorization::Authorizations::browser`]).
     pub(crate) async fn browser_authorize(
         &self,
         metadata: &MetadataMap,
+        issuer: &OidcIssuer,
         pending: PendingAuthorization,
     ) -> Result<BrowserAuthorization, Status> {
-        let session = self.browser_session(metadata).await?;
+        let session = self.browser_session(metadata, issuer).await?;
         self.authorizations
             .browser(&self.oauth, &self.sign_ins, session, pending)
             .await
@@ -125,7 +126,7 @@ impl AuthServiceImpl {
         issuer: &OidcIssuer,
         id: sid_core::models::AuthorizationOperationId,
     ) -> Result<sid::oauth::authorization::Continuation, Status> {
-        let session = self.browser_session(metadata).await?;
+        let session = self.browser_session(metadata, issuer).await?;
         self.oauth
             .continue_operation(&self.sign_ins, issuer, session, id)
             .await
@@ -134,8 +135,8 @@ impl AuthServiceImpl {
 
     /// The browser IdP session of a consent interaction call: from this
     /// authority's sign-in page, by its exact Origin (a missing, `null` or
-    /// foreign Origin is refused), then by its session cookie
-    /// (authz/consent-flow.md, narrow interaction API authority). Alongside,
+    /// foreign Origin is refused), then by the addressed issuer's session
+    /// cookie (authz/consent-flow.md, narrow interaction API authority). Alongside,
     /// the issuer the call was addressed to: the one its route named, or the
     /// root-addressed base issuer.
     pub(crate) async fn consent_caller(
@@ -162,7 +163,7 @@ impl AuthServiceImpl {
                 .map_err(|e| authorization_refusal(e.into()))?
                 .ok_or_else(|| consent_refusal(sid::oauth::consent::ConsentError::NotFound))?,
         };
-        Ok((self.browser_session(metadata).await?, issuer))
+        Ok((self.browser_session(metadata, &issuer).await?, issuer))
     }
 
     /// The review of `operation` (see [`sid::oauth::OAuth::review_consent`]).

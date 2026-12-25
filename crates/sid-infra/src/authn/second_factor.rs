@@ -228,8 +228,9 @@ pub async fn browser_factor<O: Send + Sync>(
             .iter()
             .filter_map(|value| value.to_str().ok())
     };
-    let secret = cookie.secret(values("cookie")).ok_or_else(session_ended)?;
-    let hash = secret.hash();
+    let hash = cookie
+        .presented_session(values("cookie"))
+        .ok_or_else(session_ended)?;
     let session = grants
         .get_session_by_browser_secret(&hash)
         .await

@@ -343,7 +343,9 @@ pub struct BrowserCaller {
     pub session: sid_core::models::Session,
 }
 
-/// The caller a browser's installation session `secret` stands for: a live
+/// The caller the browser session `presented` (the hash
+/// [`presented_session`](crate::browser_session::BrowserCookie::presented_session)
+/// reads at the addressed issuer) stands for: a live
 /// session that completed its sign-in (not a pending second factor, not a
 /// channel-proof provisional session, not past its policy grace), with the
 /// CSRF token it was given among `csrf` unless the call is a read that
@@ -352,12 +354,12 @@ pub struct BrowserCaller {
 /// adapter has checked that the request comes from an admitted origin.
 pub async fn authenticate_browser_session<'a>(
     storage: &dyn sid_plugin::storage::StorageBackend,
-    secret: &crate::browser_session::BrowserSecret,
+    presented: &sid_core::models::BrowserSecretHash,
     csrf: Option<impl IntoIterator<Item = &'a str>>,
 ) -> Result<BrowserCaller, BrowserSessionRefusal> {
     let unavailable = |e: sid_core::Error| BrowserSessionRefusal::Unavailable(e.to_string());
     let session = storage
-        .get_session_by_browser_secret(&secret.hash())
+        .get_session_by_browser_secret(presented)
         .await
         .map_err(unavailable)?
         .ok_or(BrowserSessionRefusal::NotSignedIn)?;

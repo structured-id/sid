@@ -34,10 +34,11 @@ use tracing::warn;
 
 use super::auth_service::{AdmittedCompletion, AuthServiceImpl};
 
-/// Builds the federated entry through a connection's issuer, with the
-/// installation's HTTP client, pending-entry store and browser-session
-/// cookie.
-pub type Entries = Arc<dyn Fn(TrustedIssuer) -> FederatedEntry + Send + Sync>;
+/// Builds the federated entry through a connection's issuer to one of the
+/// installation's own, with the installation's HTTP client and pending-entry
+/// store and the browser-session cookie of that own issuer.
+pub type Entries =
+    Arc<dyn Fn(TrustedIssuer, &sid_core::models::OidcIssuer) -> FederatedEntry + Send + Sync>;
 
 /// The federated entry of this installation's issuers.
 pub struct FederatedEntryServiceImpl {
@@ -237,10 +238,10 @@ impl FederatedEntryServiceImpl {
             .map_err(|e| unavailable(&e, "entry connection"))?
             .ok_or(NoStep::NoConnection)?;
         Ok(Step {
-            issuer,
             // Every connection of the issuer returns to one callback: the
             // state of an entry names the connection it was started through.
-            entry: (self.entries)(trusted).routed_by(connection.handle.to_string()),
+            entry: (self.entries)(trusted, &issuer).routed_by(connection.handle.to_string()),
+            issuer,
             connection,
         })
     }
@@ -412,6 +413,7 @@ impl FederatedEntryServiceImpl {
             let status = match self
                 .auth
                 .complete_admitted_sign_in(
+                    &step.issuer,
                     request,
                     &resolved.profile,
                     resolved.assignment,
@@ -860,7 +862,9 @@ impl FederatedEntryService for FederatedEntryServiceImpl {
             && request.use_scope.is_some()
             && step.connection.client_registration == ClientRegistration::FederationSite;
         let session = if offerable {
-            self.auth.authorizing_browser_session(&metadata).await
+            self.auth
+                .authorizing_browser_session(&metadata, &step.issuer)
+                .await
         } else {
             Ok(None)
         };

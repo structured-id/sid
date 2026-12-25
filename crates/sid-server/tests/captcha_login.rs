@@ -302,6 +302,7 @@ async fn solved_captcha_lets_an_admitted_sign_in_through() {
     let refusal = svc
         .auth
         .complete_admitted_sign_in(
+            &svc.issuer,
             &from(ip, ()),
             &holder,
             assignment,
@@ -321,6 +322,7 @@ async fn solved_captcha_lets_an_admitted_sign_in_through() {
         .insert("captcha-pass", pass.parse().unwrap());
     svc.auth
         .complete_admitted_sign_in(
+            &svc.issuer,
             &retry,
             &holder,
             assignment,
@@ -362,6 +364,7 @@ async fn admitted_with_captcha(ip: IpAddr, operation: &'static str) -> Admitted 
     let refusal = svc
         .auth
         .complete_admitted_sign_in(
+            &svc.issuer,
             &from(ip, ()),
             &holder,
             assignment,
@@ -376,6 +379,7 @@ async fn admitted_with_captcha(ip: IpAddr, operation: &'static str) -> Admitted 
     let pass = earn_pass(&svc, ip, &challenge_of(&refusal)).await.unwrap();
     svc.auth
         .complete_admitted_sign_in(
+            &svc.issuer,
             &with_pass(ip, &pass),
             &holder,
             assignment,
@@ -427,6 +431,7 @@ async fn a_lost_admitted_response_needs_no_second_captcha() {
     a.svc
         .auth
         .complete_admitted_sign_in(
+            &a.svc.issuer,
             &with_pass(ip, &a.pass),
             &a.holder,
             a.assignment,
@@ -461,6 +466,7 @@ async fn an_admitted_repeat_from_elsewhere_still_needs_a_captcha() {
         .svc
         .auth
         .complete_admitted_sign_in(
+            &a.svc.issuer,
             &from(elsewhere, ()),
             &a.holder,
             a.assignment,

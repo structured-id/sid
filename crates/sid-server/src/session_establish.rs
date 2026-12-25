@@ -209,7 +209,7 @@ impl Establishment {
         // a live session past every sign-in step.
         let session = match sid_authn::caller::authenticate_browser_session(
             self.storage.as_ref(),
-            &secret,
+            &self.cookie.session_hash(&secret),
             None::<std::iter::Empty<&str>>,
         )
         .await

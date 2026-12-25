@@ -9,9 +9,8 @@ use std::sync::Arc;
 
 use common::TestServices;
 use common::mock_storage::MockStorage;
-use sid_authn::browser_session::{BrowserCsrf, BrowserSecret};
+use sid_authn::browser_session::{BrowserCookie, BrowserCsrf, BrowserSecret};
 use sid_core::models::{AuditEntry, ProfileId, Session};
-use sid_plugin::StorageBackend;
 use sid_proto::sid::v1::authn::auth_service_client::AuthServiceClient;
 use sid_proto::sid::v1::authn::auth_service_server::AuthServiceServer;
 use tonic::Code;
@@ -77,7 +76,13 @@ async fn served_over_http(svc: &TestServices) -> std::net::SocketAddr {
     let proxy = sid_server::serve::http_transcoder(Some("127.0.0.1:0"), None, None)
         .unwrap()
         .expect("a bind address gives a transcoder");
-    let routes = tonic::service::Routes::new(guarded(svc));
+    // The issuer paths in front of the guard, as the server mounts them.
+    let routes = sid_server::serve::transcoder_upstream(
+        tonic::service::Routes::new(guarded(svc)),
+        svc.issuers.clone(),
+        Vec::new(),
+        Arc::new(sid_infra::route::BrowserSurface::builtin().clone()),
+    );
     tokio::spawn(async move {
         sid_infra::http::serve_on(
             &proxy,
@@ -100,7 +105,7 @@ async fn served_over_http(svc: &TestServices) -> std::net::SocketAddr {
 #[tokio::test]
 async fn the_session_context_is_read_with_a_post_only() {
     let svc = TestServices::new(MockStorage::new());
-    let (_, secret, csrf) = signed_in(svc.storage.as_ref()).await;
+    let (_, secret, csrf) = signed_in(&svc).await;
     let addr = served_over_http(&svc).await;
     let http = common::crypto::with_tls(sid_plugin::client_builder)
         .build()
@@ -153,7 +158,7 @@ async fn the_own_page_registers_a_passkey_with_its_session_cookie() {
         WebAuthnRegistrationFinishRequest, WebAuthnRegistrationStartRequest,
     };
     let svc = TestServices::new(MockStorage::new());
-    let (session, secret, csrf) = signed_in(svc.storage.as_ref()).await;
+    let (session, secret, csrf) = signed_in(&svc).await;
     svc.storage
         .create_profile(
             &sid_core::models::Profile {
@@ -201,8 +206,17 @@ async fn the_own_page_registers_a_passkey_with_its_session_cookie() {
     assert!(finished.session_id.is_none(), "the session is left alone");
 }
 
-/// A signed-in browser: its stored session, cookie secret and CSRF token.
-async fn signed_in(storage: &dyn StorageBackend) -> (Session, BrowserSecret, String) {
+/// A browser signed in at the base issuer: its stored session, cookie secret
+/// and CSRF token.
+async fn signed_in(svc: &TestServices) -> (Session, BrowserSecret, String) {
+    signed_in_with(svc, svc.auth.browser_cookie()).await
+}
+
+/// A browser signed in at the issuer whose session cookie is `cookie`.
+async fn signed_in_with(
+    svc: &TestServices,
+    cookie: &BrowserCookie,
+) -> (Session, BrowserSecret, String) {
     let secret = BrowserSecret::generate();
     let csrf = BrowserCsrf::generate();
     let mut session = Session::new(
@@ -210,9 +224,9 @@ async fn signed_in(storage: &dyn StorageBackend) -> (Session, BrowserSecret, Str
         None,
         jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1),
     );
-    session.browser_secret_hash = Some(secret.hash());
+    session.browser_secret_hash = Some(cookie.session_hash(&secret));
     session.browser_csrf = Some(csrf);
-    storage
+    svc.storage
         .create_session(&session, AuditEntry::system("test", "session").into())
         .await
         .unwrap();
@@ -250,7 +264,7 @@ fn from_browser(
 #[tokio::test]
 async fn the_session_is_read_only_from_an_admitted_page() {
     let svc = TestServices::new(MockStorage::new());
-    let (_, secret, csrf) = signed_in(svc.storage.as_ref()).await;
+    let (_, secret, csrf) = signed_in(&svc).await;
     let mut client = served(&svc).await;
 
     let read = client
@@ -289,7 +303,7 @@ async fn the_session_is_read_only_from_an_admitted_page() {
 #[tokio::test]
 async fn a_form_body_does_not_reach_a_session_call() {
     let svc = TestServices::new(MockStorage::new());
-    let (session, secret, csrf) = signed_in(svc.storage.as_ref()).await;
+    let (session, secret, csrf) = signed_in(&svc).await;
     let addr = served_over_http(&svc).await;
     let http = common::crypto::with_tls(sid_plugin::client_builder)
         .build()
@@ -353,7 +367,7 @@ async fn a_form_body_does_not_reach_a_session_call() {
 #[tokio::test]
 async fn signing_out_ends_the_session_and_clears_its_cookie() {
     let svc = TestServices::new(MockStorage::new());
-    let (session, secret, csrf) = signed_in(svc.storage.as_ref()).await;
+    let (session, secret, csrf) = signed_in(&svc).await;
     let mut client = served(&svc).await;
 
     let refused = client
@@ -384,4 +398,77 @@ async fn signing_out_ends_the_session_and_clears_its_cookie() {
         .await
         .unwrap_err();
     assert_eq!(after.code(), Code::Unauthenticated, "{after:?}");
+}
+
+// Under an issuer's path the guard reads, and signing out clears, only that
+// issuer's cookie: the base issuer's cookie opens nothing there, and a
+// session signed in at the issuer is found and ended by its own.
+// Bug prevented: a hosted site's console that signed in under its own cookie
+// and was answered as signed out, because the guard looked for the base
+// issuer's cookie on every path.
+#[tokio::test]
+async fn an_issuers_path_reads_and_clears_that_issuers_cookie() {
+    let base = BrowserCookie::new("__Host-sid_base").unwrap();
+    let svc = TestServices::with_browser_cookie(MockStorage::new(), base.clone());
+    let own = BrowserCookie::for_issuer(&svc.issuer.handle);
+    let (session, secret, csrf) = signed_in_with(&svc, &own).await;
+    let (base_session, base_secret, base_csrf) = signed_in(&svc).await;
+    let addr = served_over_http(&svc).await;
+    let http = common::crypto::with_tls(sid_plugin::client_builder)
+        .build()
+        .unwrap();
+    let call = |method: &str, cookie: &BrowserCookie, secret: &BrowserSecret, csrf: &str| {
+        http.post(format!(
+            "http://{addr}/i/{}/api/sid.v1.authn.AuthService/{method}",
+            svc.issuer.handle
+        ))
+        .header("content-type", "application/grpc-web+proto")
+        .header("x-grpc-web", "1")
+        .header("origin", PAGE)
+        .header("x-csrf-token", csrf)
+        .header(
+            "cookie",
+            format!("{}={}", cookie.name(), secret.encode().as_str()),
+        )
+        // An empty request message, framed.
+        .body(vec![0u8, 0, 0, 0, 0])
+        .send()
+    };
+    let holds = |body: &[u8], token: &str| body.windows(token.len()).any(|w| w == token.as_bytes());
+
+    let read = call("GetBrowserSession", &own, &secret, &csrf)
+        .await
+        .unwrap();
+    assert!(holds(&read.bytes().await.unwrap(), &csrf));
+
+    // The base issuer's session, under its own name and under this issuer's.
+    for cookie in [&base, &own] {
+        let foreign = call("GetBrowserSession", cookie, &base_secret, &base_csrf)
+            .await
+            .unwrap();
+        assert!(
+            !holds(&foreign.bytes().await.unwrap(), &base_csrf),
+            "{}",
+            cookie.name()
+        );
+    }
+
+    let ended = call("EndBrowserSession", &own, &secret, &csrf)
+        .await
+        .unwrap();
+    let cleared: Vec<_> = ended
+        .headers()
+        .get_all("set-cookie")
+        .iter()
+        .map(|v| v.to_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(cleared, [own.clear()]);
+    assert!(svc.storage.get_session(session.id).await.unwrap().is_none());
+    assert!(
+        svc.storage
+            .get_session(base_session.id)
+            .await
+            .unwrap()
+            .is_some()
+    );
 }

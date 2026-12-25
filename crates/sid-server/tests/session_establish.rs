@@ -54,7 +54,7 @@ async fn signed_in(storage: &MockStorage) -> BrowserSecret {
         None,
         jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1),
     );
-    session.browser_secret_hash = Some(secret.hash());
+    session.browser_secret_hash = Some(BrowserCookie::default().session_hash(&secret));
     storage
         .create_session(&session, AuditEntry::system("test", "session").into())
         .await

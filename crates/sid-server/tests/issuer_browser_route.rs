@@ -465,7 +465,6 @@ async fn http_finish(
 #[tokio::test]
 async fn an_http_sign_in_delivers_its_session_cookie() {
     use common::opaque_client::{register, start_login};
-    use sid_authn::browser_session::{BrowserCookie, DEFAULT_COOKIE_NAME};
 
     const PASSWORD: &[u8] = b"transcoded-sign-in-password-2026";
     let svc = TestServices::new(MockStorage::new());
@@ -485,10 +484,8 @@ async fn an_http_sign_in_delivers_its_session_cookie() {
     let body: serde_json::Value = answer.json().await.unwrap();
     assert_eq!(cookies.len(), 1, "{cookies:?}");
     let cookie = &cookies[0];
-    assert!(
-        cookie.starts_with(&format!("{DEFAULT_COOKIE_NAME}=")),
-        "{cookie}"
-    );
+    let own = svc.auth.browser_cookie();
+    assert!(cookie.starts_with(&format!("{}=", own.name())), "{cookie}");
     assert!(
         cookie.contains("; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age="),
         "{cookie}"
@@ -510,15 +507,93 @@ async fn an_http_sign_in_delivers_its_session_cookie() {
     )
     .unwrap();
     let session = svc.storage.get_session(id).await.unwrap().unwrap();
-    assert_eq!(
-        session.browser_secret_hash,
-        Some(BrowserCookie::default().secret([pair]).unwrap().hash())
-    );
+    assert!(session.browser_secret_hash.is_some());
+    assert_eq!(session.browser_secret_hash, own.presented_session([pair]));
 
     let foreign = start_login(&svc, "http@sid.example.com", PASSWORD).await;
     let refused = http_finish(addr, &foreign, "https://evil.example.com").await;
     assert!(refused.headers().get("set-cookie").is_none());
     assert_ne!(refused.status(), reqwest::StatusCode::OK);
+}
+
+/// A sign-in addressed to an issuer sets that issuer's session cookie, and
+/// its session is read only there: the same secret under another issuer's
+/// cookie name names no session at that issuer.
+/// Bug prevented: every issuer of an installation answering with the base
+/// issuer's cookie, which an edge in front of several issuers drops, so the
+/// browser is sent back to sign in for ever; or, without such an edge, one
+/// issuer's session read at another.
+#[tokio::test]
+async fn an_addressed_sign_in_sets_and_reads_that_issuers_cookie() {
+    use common::opaque_client::{register, start_login};
+    use sid_authn::browser_session::{BrowserCookie, BrowserCsrf, CSRF_HEADER};
+    use sid_proto::sid::v1::RequestStepUpRequest;
+    use sid_proto::sid::v1::auth_service_server::AuthService;
+    use tonic_types::StatusExt;
+
+    const PASSWORD: &[u8] = b"addressed-sign-in-password-2026";
+    let svc = TestServices::new(MockStorage::new());
+    register(&svc, &svc, "addressed@sid.example.com", PASSWORD).await;
+    let mut other = svc.issuer.clone();
+    other.handle = sid_core::models::IssuerHandle::generate();
+    let mut third = svc.issuer.clone();
+    third.handle = sid_core::models::IssuerHandle::generate();
+
+    let mut finish =
+        tonic::Request::new(start_login(&svc, "addressed@sid.example.com", PASSWORD).await);
+    finish
+        .metadata_mut()
+        .insert("origin", common::SIGN_IN_ORIGIN.parse().unwrap());
+    finish
+        .extensions_mut()
+        .insert(AddressedIssuer(other.clone()));
+    let answer = svc.auth.opaque_login_finish(finish).await.unwrap();
+    let set = answer
+        .metadata()
+        .get("set-cookie")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let (name, secret) = set.split(';').next().unwrap().split_once('=').unwrap();
+    assert_eq!(name, BrowserCookie::for_issuer(&other.handle).name());
+
+    let id =
+        sid_core::models::SessionId::from_slice(&answer.into_inner().session_id.unwrap().value)
+            .unwrap();
+    let session = svc.storage.get_session(id).await.unwrap().unwrap();
+    let csrf = BrowserCsrf::encode(session.browser_csrf.as_ref().unwrap());
+    // Reading the session: a live one is asked for its second factor, which
+    // this account does not have; none at all is an ended session.
+    let step_up = |issuer: Option<&sid_core::models::OidcIssuer>, name: &str| {
+        let mut request = tonic::Request::new(RequestStepUpRequest::default());
+        let metadata = request.metadata_mut();
+        metadata.insert("origin", common::SIGN_IN_ORIGIN.parse().unwrap());
+        metadata.insert("cookie", format!("{name}={secret}").parse().unwrap());
+        metadata.insert(CSRF_HEADER, csrf.parse().unwrap());
+        if let Some(issuer) = issuer {
+            request
+                .extensions_mut()
+                .insert(AddressedIssuer(issuer.clone()));
+        }
+        let auth = svc.auth.clone();
+        async move {
+            let refused = auth.request_step_up(request).await.unwrap_err();
+            refused.get_details_error_info().unwrap().reason
+        }
+    };
+    let live = step_up(Some(&other), name).await;
+    assert_eq!(live, "MFA_REQUIRED");
+    let base = svc.auth.browser_cookie().name();
+    let third_name = BrowserCookie::for_issuer(&third.handle);
+    for (issuer, name) in [
+        (None, base),
+        (None, name),
+        (Some(&third), third_name.name()),
+        (Some(&third), name),
+    ] {
+        assert_ne!(step_up(issuer, name).await, live, "{name}");
+    }
 }
 
 /// Native gRPC keeps its own paths on the transcoder's port: the API path is

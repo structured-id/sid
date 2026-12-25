@@ -106,11 +106,11 @@ pub struct SignedIn {
 pub struct BrowserCredential(BrowserSecret);
 
 impl BrowserCredential {
-    /// A fresh secret, whose hash `session` now stores together with a fresh
-    /// CSRF token of its own.
-    pub fn bind<O>(session: &mut Session<O>) -> Self {
+    /// A fresh secret for `cookie`, whose hash at that cookie's issuer
+    /// `session` now stores together with a fresh CSRF token of its own.
+    pub fn bind<O>(session: &mut Session<O>, cookie: &BrowserCookie) -> Self {
         let secret = BrowserSecret::generate();
-        session.browser_secret_hash = Some(secret.hash());
+        session.browser_secret_hash = Some(cookie.session_hash(&secret));
         session.browser_csrf = Some(BrowserCsrf::generate());
         Self(secret)
     }
@@ -316,24 +316,25 @@ impl RetainedDelivery {
         }
     }
 
-    /// Whether this delivery installed `session`'s browser cookie: it names
-    /// `session`, and the cookie it delivered is the one `session` stores.
-    pub fn installed<O>(&self, session: &Session<O>) -> bool {
+    /// Whether this delivery installed `session`'s browser cookie `cookie`:
+    /// it names `session`, and the secret it delivered is the one `session`
+    /// stores at that cookie's issuer.
+    pub fn installed<O>(&self, cookie: &BrowserCookie, session: &Session<O>) -> bool {
         session.id == self.session_id
             && matches!(&self.credential, Opened::Browser(credential)
-                if session.browser_secret_hash == Some(credential.0.hash()))
+                if session.browser_secret_hash == Some(cookie.session_hash(&credential.0)))
     }
 
     /// The same sign-in delivered again for the stored `session` it names:
     /// a browser's only while that session still stores this credential's
-    /// hash; none for any other session.
+    /// hash at the issuer of `cookie`; none for any other session.
     pub fn signed_in<O>(self, cookie: &BrowserCookie, session: &Session<O>) -> Option<SignedIn> {
         if session.id != self.session_id {
             return None;
         }
         match self.credential {
             Opened::Browser(credential) => (session.browser_secret_hash
-                == Some(credential.0.hash()))
+                == Some(cookie.session_hash(&credential.0)))
             .then(|| credential.signed_in(cookie, session)),
             // The token as issued: its lifetime is what remains of it.
             Opened::Bearer {

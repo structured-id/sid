@@ -300,8 +300,21 @@ struct Completing<'a> {
     binds: Option<sid_core::models::Credential>,
 }
 
-/// Signing users in for one authority.
+/// Signing users in for one authority, at one of its issuers: the issuer's
+/// session cookie is the only one it sets and reads, and its sessions are
+/// found by that cookie alone. A copy shares everything else.
+#[derive(Clone)]
 pub struct SignIn {
+    shared: Arc<Shared>,
+    /// The installation's security policy: session lifetime and limit, how
+    /// native sessions renew, whether a passkey satisfies MFA.
+    policy: Arc<SecurityPolicy>,
+    /// The issuer's session cookie.
+    cookie: BrowserCookie,
+}
+
+/// What an authority's sign-ins share at every issuer of it.
+struct Shared {
     storage: Arc<dyn StorageBackend>,
     jwt: Option<Arc<JwtService>>,
     revocation: Arc<RevocationCache>,
@@ -311,11 +324,6 @@ pub struct SignIn {
     geoip: Arc<GeoIpChain>,
     captcha_gate: CaptchaGate,
     captcha_provider: Arc<dyn CaptchaProvider>,
-    /// The installation's security policy: session lifetime and limit, how
-    /// native sessions renew, whether a passkey satisfies MFA.
-    policy: SecurityPolicy,
-    /// This authority's IdP session cookie, the only one it sets.
-    cookie: BrowserCookie,
     opaque: Arc<OpaqueRouter>,
     keys: Arc<dyn sid_keys::KeyManager>,
     /// Password sign-ins between start and finish.
@@ -331,32 +339,48 @@ impl SignIn {
     pub fn new(parts: SignInParts) -> Self {
         let ceremonies: Arc<dyn sid_plugin::CeremonyStateStore> = parts.storage.clone();
         Self {
-            logins: ChallengeStore::new(
-                ceremonies.clone(),
-                parts.keys.clone(),
-                "opaque-login",
-                LOGIN_TTL,
-            ),
-            first_factor_proofs: FirstFactorProofs::new(ceremonies, parts.keys.clone(), LOGIN_TTL),
-            opaque: parts.opaque,
-            keys: parts.keys,
-            storage: parts.storage,
-            jwt: parts.jwt,
-            revocation: parts.revocation,
-            issuer: parts.issuer,
-            anomaly: parts.anomaly,
-            ip_intelligence: parts.ip_intelligence,
-            geoip: parts.geoip,
-            captcha_gate: parts.captcha_gate,
-            captcha_provider: parts.captcha_provider,
-            policy: SecurityPolicy::ce_default(),
+            shared: Arc::new(Shared {
+                logins: ChallengeStore::new(
+                    ceremonies.clone(),
+                    parts.keys.clone(),
+                    "opaque-login",
+                    LOGIN_TTL,
+                ),
+                first_factor_proofs: FirstFactorProofs::new(
+                    ceremonies,
+                    parts.keys.clone(),
+                    LOGIN_TTL,
+                ),
+                opaque: parts.opaque,
+                keys: parts.keys,
+                storage: parts.storage,
+                jwt: parts.jwt,
+                revocation: parts.revocation,
+                issuer: parts.issuer,
+                anomaly: parts.anomaly,
+                ip_intelligence: parts.ip_intelligence,
+                geoip: parts.geoip,
+                captcha_gate: parts.captcha_gate,
+                captcha_provider: parts.captcha_provider,
+            }),
+            policy: Arc::new(SecurityPolicy::ce_default()),
             cookie: BrowserCookie::default(),
+        }
+    }
+
+    /// The same sign-ins at the issuer whose session cookie is `cookie`.
+    #[must_use]
+    pub fn at_issuer_of(&self, cookie: BrowserCookie) -> Self {
+        Self {
+            shared: self.shared.clone(),
+            policy: self.policy.clone(),
+            cookie,
         }
     }
 
     /// Apply `policy` to every later sign-in.
     pub fn set_policy(&mut self, policy: SecurityPolicy) {
-        self.policy = policy;
+        self.policy = Arc::new(policy);
     }
 
     /// The security policy sign-ins follow.
@@ -364,25 +388,28 @@ impl SignIn {
         &self.policy
     }
 
-    /// Name this authority's IdP session cookie `cookie`.
+    /// Name the base issuer's session cookie `cookie`.
     pub fn set_cookie(&mut self, cookie: BrowserCookie) {
         self.cookie = cookie;
     }
 
-    /// This authority's IdP session cookie.
+    /// The session cookie of the issuer these sign-ins are at.
     pub fn cookie(&self) -> &BrowserCookie {
         &self.cookie
     }
 
     /// The attempt counters and lockout.
     pub fn anomaly(&self) -> &AnomalyDetector {
-        &self.anomaly
+        &self.shared.anomaly
     }
 
     /// The signer of the bearer tokens; refused on a host serving browsers
     /// alone.
     pub(crate) fn jwt(&self) -> Result<&JwtService, SignInError> {
-        self.jwt.as_deref().ok_or(SignInError::BearerNotServed)
+        self.shared
+            .jwt
+            .as_deref()
+            .ok_or(SignInError::BearerNotServed)
     }
 
     /// Seconds an access token this host issues lives; refused on a host
@@ -405,22 +432,22 @@ impl SignIn {
 
     /// The store the sign-ins read and commit to.
     pub(crate) fn storage(&self) -> &Arc<dyn StorageBackend> {
-        &self.storage
+        &self.shared.storage
     }
 
     /// The keys that open and seal the stored password files.
     pub(crate) fn keys(&self) -> &dyn sid_keys::KeyManager {
-        self.keys.as_ref()
+        self.shared.keys.as_ref()
     }
 
     /// The OPAQUE server the stored password files are proven against.
     pub(crate) fn opaque(&self) -> &OpaqueRouter {
-        &self.opaque
+        &self.shared.opaque
     }
 
     /// Stops revoked sessions' access tokens in every process.
     pub(crate) fn revocation(&self) -> &RevocationCache {
-        &self.revocation
+        &self.shared.revocation
     }
 
     /// The mailbox login mail for the email key `key` goes to on `profile`,
@@ -435,7 +462,11 @@ impl SignIn {
         key: &str,
     ) -> Result<Option<String>, SignInError> {
         use sid_core::models::principal::PrincipalType;
-        let principals = self.storage.get_principals_by_profile(profile).await?;
+        let principals = self
+            .shared
+            .storage
+            .get_principals_by_profile(profile)
+            .await?;
         let Some(contact) = principals
             .iter()
             .find(|p| p.principal_type == PrincipalType::Email && p.value == key)
@@ -444,6 +475,7 @@ impl SignIn {
             return Ok(None);
         };
         Ok(self
+            .shared
             .storage
             .get_profile_email(contact)
             .await?
@@ -453,12 +485,12 @@ impl SignIn {
 
     /// Which sign-in each CAPTCHA was asked of, and the passes earned.
     pub fn captcha_gate(&self) -> &CaptchaGate {
-        &self.captcha_gate
+        &self.shared.captcha_gate
     }
 
     /// The CAPTCHA provider the rules ask challenges of.
     pub fn captcha_provider(&self) -> &dyn CaptchaProvider {
-        self.captcha_provider.as_ref()
+        self.shared.captcha_provider.as_ref()
     }
 
     /// Run the rules for `profile_id`'s verified sign-in under
@@ -527,7 +559,7 @@ impl SignIn {
     ) -> Result<LoginRequirements, SignInError> {
         Ok(requirements
             .clone()
-            .for_account(self.storage.as_ref(), profile_id)
+            .for_account(self.shared.storage.as_ref(), profile_id)
             .await?)
     }
 
@@ -607,7 +639,7 @@ impl SignIn {
                 amr: &amr,
             },
         };
-        let credentials: &dyn CredentialStore<Owner = ProfileId> = self.storage.as_ref();
+        let credentials: &dyn CredentialStore<Owner = ProfileId> = self.shared.storage.as_ref();
         let device = context.user_agent.map(device_id);
         sid_authn::sign_in_security::first_factor(
             &Rules(self),
@@ -656,12 +688,15 @@ impl SignIn {
     /// lockout neither lets guessing continue nor confirms a guess.
     pub async fn refuse_if_locked(&self, identity: &str) -> Result<(), SignInError> {
         let locked = self
+            .shared
             .anomaly
             .lockout_active(identity)
             .await
             .map_err(unavailable)?;
         if locked {
-            return Err(SignInRefusal::TooManyAttempts(self.anomaly.lockout_duration()).into());
+            return Err(
+                SignInRefusal::TooManyAttempts(self.shared.anomaly.lockout_duration()).into(),
+            );
         }
         Ok(())
     }
@@ -674,7 +709,8 @@ impl SignIn {
         identity: &str,
         client_ip: Option<IpAddr>,
     ) -> Result<(), SignInError> {
-        self.anomaly
+        self.shared
+            .anomaly
             .record_failed_attempt(identity)
             .await
             .map_err(unavailable)?;
@@ -693,6 +729,7 @@ impl SignIn {
     pub async fn record_failed_reputation(&self, client_ip: Option<IpAddr>) {
         if let Some(ip) = client_ip
             && let Err(e) = self
+                .shared
                 .storage
                 .record_ip_reputation_event(&ip.to_string(), false)
                 .await
@@ -706,6 +743,7 @@ impl SignIn {
     pub async fn record_ip_attempt(&self, client_ip: Option<IpAddr>) -> Result<(), SignInError> {
         match client_ip {
             Some(ip) => self
+                .shared
                 .anomaly
                 .record_ip_attempt(ip)
                 .await
@@ -732,7 +770,7 @@ impl SignIn {
             "location_switch" => event_types::SECURITY_LOCATION_SWITCH,
             _ => event_types::SECURITY_SUSPICIOUS_LOGIN,
         };
-        let event = Event::new(&self.issuer, event_type)
+        let event = Event::new(&self.shared.issuer, event_type)
             .with_subject(format!("profile/{}", profile_id))
             .with_data(serde_json::json!({
                 "rule": rule,
@@ -743,7 +781,8 @@ impl SignIn {
         // No state change carries a refused attempt, so its event is relayed
         // as work of its own; a full backlog drops it with a warning, the
         // anomaly record below still keeps the attempt.
-        if let Err(e) = sid_authn::event_relay::relay_observed(&*self.storage, &event).await {
+        if let Err(e) = sid_authn::event_relay::relay_observed(&*self.shared.storage, &event).await
+        {
             warn!("Failed to relay security event: {}", e);
         }
         let risk_score = match rule {
@@ -758,7 +797,7 @@ impl SignIn {
         let record = sid_core::models::AnomalyEventRecord::new(
             rule, profile_id, client_ip, reason, risk_score, reaction,
         );
-        if let Err(e) = self.storage.save_anomaly_event(&record).await {
+        if let Err(e) = self.shared.storage.save_anomaly_event(&record).await {
             warn!("Failed to persist anomaly event: {}", e);
         }
     }
@@ -770,12 +809,13 @@ impl SignIn {
         &self,
         cookies: impl IntoIterator<Item = &'c str>,
     ) -> Result<Option<Session>, SignInError> {
-        let Some(secret) = self.cookie.secret(cookies) else {
+        let Some(presented) = self.cookie.presented_session(cookies) else {
             return Ok(None);
         };
         Ok(self
+            .shared
             .storage
-            .get_session_by_browser_secret(&secret.hash())
+            .get_session_by_browser_secret(&presented)
             .await?)
     }
 
@@ -791,7 +831,8 @@ impl SignIn {
         if session.is_expired() || session.awaits_second_factor() {
             return Err(SignInError::SessionEnded);
         }
-        self.storage
+        self.shared
+            .storage
             .get_profile(session.profile_id)
             .await?
             .filter(|profile| profile.status.can_authenticate())
@@ -827,7 +868,7 @@ impl SignIn {
             scopes: vec![],
             expires_at: None,
         };
-        match self.storage.get_session(session_id).await? {
+        match self.shared.storage.get_session(session_id).await? {
             Some(session) if caller.require_self_or_admin(session.profile_id).is_ok() => {
                 if session.expires_at <= Timestamp::now() {
                     return Ok(invalid);
@@ -910,7 +951,7 @@ impl SignIn {
     pub async fn resolve_profile(&self, identifier: &str) -> Result<Option<Profile>, SignInError> {
         let handle = sid_authn::normalize::normalize_principal(identifier)
             .map_err(|e| SignInError::InvalidIdentifier(e.to_string()))?;
-        Ok(resolve_handle(self.storage.as_ref(), &handle).await?)
+        Ok(resolve_handle(self.shared.storage.as_ref(), &handle).await?)
     }
 
     /// The OPAQUE password file of `credential`, opened, with its curve and
@@ -922,8 +963,8 @@ impl SignIn {
     ) -> Result<(StoredCredential, CredentialData), SignInError> {
         use sid_authn::sealed_secret::StoredPasswordError;
         sid_authn::sealed_secret::stored_password(
-            self.keys.as_ref(),
-            self.storage.as_ref(),
+            self.shared.keys.as_ref(),
+            self.shared.storage.as_ref(),
             credential,
         )
         .await
@@ -1010,6 +1051,7 @@ impl SignIn {
                 // decision owes; a completion that finds none completes
                 // nothing.
                 let kept = self
+                    .shared
                     .first_factor_proofs
                     .keep(&session, proved_by, requires_anomaly_step_up)
                     .await?;
@@ -1063,8 +1105,9 @@ impl SignIn {
         pending: &Session,
     ) -> Result<Option<FirstFactorFence>, SignInError> {
         Ok(self
+            .shared
             .first_factor_proofs
-            .fence(self.storage.as_ref(), pending)
+            .fence(self.shared.storage.as_ref(), pending)
             .await?)
     }
 
@@ -1074,8 +1117,9 @@ impl SignIn {
     pub async fn proofs_hold(&self, pending: &Session) -> Result<(), SignInError> {
         self.first_factor_fence(pending).await?;
         Ok(self
+            .shared
             .first_factor_proofs
-            .kept_factor_holds(self.storage.as_ref(), pending)
+            .kept_factor_holds(self.shared.storage.as_ref(), pending)
             .await?)
     }
 
@@ -1086,6 +1130,7 @@ impl SignIn {
         pending: &Session,
     ) -> Result<Option<String>, SignInError> {
         Ok(self
+            .shared
             .first_factor_proofs
             .admitted_continuation(pending)
             .await?)
@@ -1191,7 +1236,8 @@ impl SignIn {
                 retained,
             )
             .await?;
-        self.revocation
+        self.shared
+            .revocation
             .revoke_session(pending.id.to_string())
             .await
             .map_err(|e| SignInError::Unavailable {
@@ -1254,7 +1300,7 @@ impl SignIn {
         native_key: Option<&str>,
     ) -> Result<Result<Session, CompletedContext>, SignInError> {
         Ok(sid_authn::second_factor::pending::live_pending(
-            self.storage.as_ref(),
+            self.shared.storage.as_ref(),
             pending,
             client,
             native_key,
@@ -1309,7 +1355,8 @@ impl SignIn {
     #[cfg(test)]
     pub(crate) async fn keep_first_factor(&self, pending: &Session) {
         assert!(
-            self.first_factor_proofs
+            self.shared
+                .first_factor_proofs
                 .keep(pending, None, false)
                 .await
                 .unwrap()
@@ -1358,7 +1405,12 @@ impl SignIn {
         pending: &Session,
         passkey: sid_core::models::CredentialId,
     ) -> Result<(), SignInError> {
-        if !self.first_factor_proofs.registers(pending, passkey).await? {
+        if !self
+            .shared
+            .first_factor_proofs
+            .registers(pending, passkey)
+            .await?
+        {
             return Err(SignInError::Expired);
         }
         Ok(())
@@ -1427,6 +1479,7 @@ impl SignIn {
     ) -> Result<bool, SignInError> {
         if let Some(credential) = delivery.refresh_credential() {
             let current = self
+                .shared
                 .storage
                 .native_generation_by_credential(&sid_authn::oauth2::OAuth2Server::hash_token(
                     credential,
@@ -1515,7 +1568,7 @@ impl SignIn {
                 // The new cookie comes with its own CSRF token: the pending
                 // context's token proves only that operation, to receive its
                 // result again, never an action of the new session.
-                let credential = BrowserCredential::bind(&mut session);
+                let credential = BrowserCredential::bind(&mut session, &self.cookie);
                 let csrf = session.browser_csrf.as_ref().map(BrowserCsrf::encode);
                 let retained = match retained {
                     Some(retained) => {
@@ -1616,7 +1669,7 @@ impl SignIn {
         session: &Session,
     ) -> Result<(secrecy::SecretString, i64), SignInError> {
         let sub = profile.id.to_string();
-        let roles = sid_authn::account_roles::account_roles(self.storage.as_ref(), profile)
+        let roles = sid_authn::account_roles::account_roles(self.shared.storage.as_ref(), profile)
             .await
             .map_err(|e| internal("read the account's roles", e))?;
         let jwt = self.jwt()?;
@@ -1679,7 +1732,7 @@ impl SignIn {
         // the session.created event.
         #[cfg(feature = "telemetry")]
         let audit_start = std::time::Instant::now();
-        let created = Event::new(&self.issuer, event_types::SESSION_CREATED)
+        let created = Event::new(&self.shared.issuer, event_types::SESSION_CREATED)
             .with_subject(format!("session/{}", session.id))
             .with_data(serde_json::json!({
                 "profile_id": profile.id.to_string(),
@@ -1721,7 +1774,8 @@ impl SignIn {
                 if let Some(spend) = spend {
                     ctx = spend.into_context(ctx);
                 }
-                self.storage
+                self.shared
+                    .storage
                     .complete_pending_session(
                         id,
                         end,
@@ -1734,7 +1788,8 @@ impl SignIn {
                     .await
             }
             None => {
-                self.storage
+                self.shared
+                    .storage
                     .create_session_atomic(session, limit, proved_by, ctx)
                     .await
             }
@@ -1757,7 +1812,12 @@ impl SignIn {
         // published now is published by the work runner, and the committed
         // sign-in stands either way (refusing it would revoke nothing).
         for ended in &evicted {
-            if let Err(e) = self.revocation.revoke_session(ended.to_string()).await {
+            if let Err(e) = self
+                .shared
+                .revocation
+                .revoke_session(ended.to_string())
+                .await
+            {
                 warn!(session_id = %ended, error = %e, "evicted session revocation left to its owed work");
             }
         }
@@ -1848,22 +1908,22 @@ impl SignInSecurityHost for Rules<'_> {
     type Error = SignInRefusal;
 
     fn history(&self) -> &dyn SignInHistoryStore<Owner = ProfileId> {
-        self.0.storage.as_ref()
+        self.0.shared.storage.as_ref()
     }
     fn anomaly(&self) -> &AnomalyDetector {
-        &self.0.anomaly
+        &self.0.shared.anomaly
     }
     fn ip_intelligence(&self) -> &IpIntelligenceAggregator {
-        &self.0.ip_intelligence
+        &self.0.shared.ip_intelligence
     }
     fn geoip(&self) -> &GeoIpChain {
-        &self.0.geoip
+        &self.0.shared.geoip
     }
     fn captcha_gate(&self) -> &CaptchaGate {
-        &self.0.captcha_gate
+        &self.0.shared.captcha_gate
     }
     fn captcha_provider(&self) -> &dyn CaptchaProvider {
-        self.0.captcha_provider.as_ref()
+        self.0.shared.captcha_provider.as_ref()
     }
 
     async fn security_event(
@@ -1880,7 +1940,11 @@ impl SignInSecurityHost for Rules<'_> {
     }
 
     async fn record_ip_reputation(&self, ip: &str) -> sid_core::Result<()> {
-        self.0.storage.record_ip_reputation_event(ip, true).await
+        self.0
+            .shared
+            .storage
+            .record_ip_reputation_event(ip, true)
+            .await
     }
 
     /// The address's reputation learns of the failure; it is advisory
@@ -1893,6 +1957,7 @@ impl SignInSecurityHost for Rules<'_> {
         if let Some(ip) = client_ip
             && let Err(e) = self
                 .0
+                .shared
                 .storage
                 .record_ip_reputation_event(&ip.to_string(), false)
                 .await
@@ -1916,15 +1981,15 @@ impl PasswordSignInHost for Passwords<'_> {
     type Error = SignInError;
 
     fn credentials(&self) -> &dyn CredentialStore<Owner = ProfileId> {
-        self.sign_in.storage.as_ref()
+        self.sign_in.shared.storage.as_ref()
     }
 
     fn opaque(&self) -> &OpaqueRouter {
-        &self.sign_in.opaque
+        &self.sign_in.shared.opaque
     }
 
     fn pending(&self) -> &ChallengeStore<PendingSignIn<ProfileId>> {
-        &self.sign_in.logins
+        &self.sign_in.shared.logins
     }
 
     async fn resolve(&self, principal: &str) -> Result<Option<ProfileId>, SignInError> {
@@ -1960,7 +2025,7 @@ impl PasswordSignInHost for Passwords<'_> {
     }
 
     async fn account(&self, owner: &ProfileId) -> Result<Option<Profile>, SignInError> {
-        Ok(self.sign_in.storage.get_profile(*owner).await?)
+        Ok(self.sign_in.shared.storage.get_profile(*owner).await?)
     }
 }
 
@@ -1993,19 +2058,19 @@ impl PendingSignInHost for PendingHost<'_> {
     type Error = SignInError;
 
     fn credentials(&self) -> &dyn CredentialStore<Owner = ProfileId> {
-        self.sign_in.storage.as_ref()
+        self.sign_in.shared.storage.as_ref()
     }
 
     fn grants(&self) -> &dyn sid_plugin::GrantStore<Owner = ProfileId> {
-        self.sign_in.storage.as_ref()
+        self.sign_in.shared.storage.as_ref()
     }
 
     fn operations(&self) -> &dyn sid_plugin::OperationResultStore {
-        self.sign_in.storage.as_ref()
+        self.sign_in.shared.storage.as_ref()
     }
 
     fn keys(&self) -> &dyn sid_keys::KeyManager {
-        self.sign_in.keys.as_ref()
+        self.sign_in.shared.keys.as_ref()
     }
 
     fn cookie(&self) -> &BrowserCookie {
@@ -2013,11 +2078,11 @@ impl PendingSignInHost for PendingHost<'_> {
     }
 
     fn proofs(&self) -> &FirstFactorProofs {
-        &self.sign_in.first_factor_proofs
+        &self.sign_in.shared.first_factor_proofs
     }
 
     fn issuer(&self) -> &str {
-        &self.sign_in.issuer
+        &self.sign_in.shared.issuer
     }
 
     async fn requirements(
@@ -2036,6 +2101,7 @@ impl PendingSignInHost for PendingHost<'_> {
     async fn can_sign_in(&self, owner: ProfileId) -> Result<bool, SignInError> {
         Ok(self
             .sign_in
+            .shared
             .storage
             .get_profile(owner)
             .await?
@@ -2048,6 +2114,7 @@ impl PendingSignInHost for PendingHost<'_> {
     ) -> Result<SignedIn, CommitError<SignInError>> {
         let profile = self
             .sign_in
+            .shared
             .storage
             .get_profile(completion.pending.profile_id)
             .await
@@ -2055,7 +2122,7 @@ impl PendingSignInHost for PendingHost<'_> {
             .filter(|profile| profile.status.can_authenticate())
             .ok_or(SignInError::AuthenticationFailed)?;
         let retained = completion.retained.map(|retained| RetainedSignIn {
-            keys: self.sign_in.keys.as_ref(),
+            keys: self.sign_in.shared.keys.as_ref(),
             namespace: retained.namespace,
             method: retained.method,
             completion_key: retained.completion_key,

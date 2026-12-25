@@ -10,7 +10,7 @@
 mod common;
 
 use prost::Message;
-use sid_authn::browser_session::{BrowserCsrf, BrowserSecret};
+use sid_authn::browser_session::{BrowserCookie, BrowserCsrf, BrowserSecret};
 use sid_core::models::event::{Event, event_types};
 use sid_core::models::{AuditEntry, Profile, ProfileStatus, Session};
 use sid_proto::sid::v1::events::{CloudEvent, SubscribeRequest};
@@ -70,10 +70,12 @@ impl Frames {
     }
 }
 
-/// A browser session of `profile` stored in `storage`; its cookie secret.
+/// A browser session of `profile` held in `cookie`, stored in `storage`; its
+/// cookie secret.
 async fn browser_session(
     storage: &dyn sid_plugin::StorageBackend,
     profile: &Profile,
+    cookie: &BrowserCookie,
 ) -> (Session, BrowserSecret) {
     let secret = BrowserSecret::generate();
     let mut session = Session::new(
@@ -81,7 +83,7 @@ async fn browser_session(
         None,
         jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1),
     );
-    session.browser_secret_hash = Some(secret.hash());
+    session.browser_secret_hash = Some(cookie.session_hash(&secret));
     session.browser_csrf = Some(BrowserCsrf::generate());
     storage
         .create_session(&session, AuditEntry::system("test", "session").into())
@@ -152,9 +154,10 @@ fn a_grpc_web_client_follows_the_event_stream() {
             .await
             .unwrap();
         common::assign_administrator(c.storage.as_ref(), admin.id).await;
-        let (revoked, revoked_secret) = browser_session(c.storage.as_ref(), &admin).await;
-        let (_, kept_secret) = browser_session(c.storage.as_ref(), &admin).await;
-        let cookie_name = c.auth_svc.browser_cookie().name().to_owned();
+        let cookie = c.auth_svc.browser_cookie().clone();
+        let (revoked, revoked_secret) = browser_session(c.storage.as_ref(), &admin, &cookie).await;
+        let (_, kept_secret) = browser_session(c.storage.as_ref(), &admin, &cookie).await;
+        let cookie_name = cookie.name().to_owned();
         let (bus, revocation) = (c.event_bus.clone(), c.revocation_cache.clone());
 
         let services = sid_server::serve::CeServices::new(&c, Default::default())
