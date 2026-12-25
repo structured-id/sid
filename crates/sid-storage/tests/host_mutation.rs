@@ -9,11 +9,16 @@
 #![cfg(any(feature = "storage-pg", feature = "storage-sqlite"))]
 
 use sid_core::Error;
+use sid_core::models::consent::{ClaimType, ConsentId, ConsentMode, ConsentRecord, ConsentStatus};
+use sid_core::models::credential::CredentialStatus;
 use sid_core::models::{
-    ActorFence, AuditEntry, MutationContext, OperationCompletion, OperationKey,
-    ProvisioningConnectorId, ProvisioningCredentialId,
+    ActorFence, AuditEntry, Credential, CredentialId, CredentialType, ExternalSignIn,
+    MutationContext, OperationCompletion, OperationKey, PatId, PatStatus, PersonalAccessToken,
+    Principal, PrincipalId, Profile, ProfileId, ProfileStatus, ProvisioningConnectorId,
+    ProvisioningCredentialId, RevocationReason, Session, SessionEnd, SessionId,
 };
 use sid_plugin::AuditLog;
+use sid_plugin::storage::StorageBackend;
 use uuid::Uuid;
 
 /// The host table the scenarios write.
@@ -45,6 +50,192 @@ fn stale_fence() -> ActorFence {
         revision: 0,
         credential: ProvisioningCredentialId::generate(),
     }
+}
+
+/// What a host ends in its own transaction.
+#[derive(Clone, Copy)]
+enum Release {
+    Principal(PrincipalId),
+    FederatedSessions,
+    Access,
+}
+
+/// A host transaction on one backend: the release, then the host's own
+/// finalization under the context it filled.
+trait HostRelease {
+    fn storage(&self) -> &dyn StorageBackend;
+
+    async fn release(
+        &self,
+        release: Release,
+        profile: ProfileId,
+        end: &SessionEnd,
+        ctx: MutationContext,
+    ) -> Result<Vec<Session>, Error>;
+}
+
+/// A Profile signed in both by a trusted issuer and with its own
+/// credential, holding a PAT and a consent.
+struct Holder {
+    profile: ProfileId,
+    principal: PrincipalId,
+    federated: SessionId,
+    granted: SessionId,
+    local: SessionId,
+    pat: PatId,
+    credential: CredentialId,
+    consent: ConsentId,
+}
+
+impl Holder {
+    async fn create(storage: &dyn StorageBackend) -> Self {
+        let tag = Uuid::now_v7().simple().to_string();
+        let profile = Profile::new(Some(&format!("holder-{tag}")));
+        storage
+            .create_profile(&profile, audit("profile"))
+            .await
+            .unwrap();
+        let principal = Principal::new_federated_subject(
+            profile.id,
+            "https://sid.example.com/i/issuer",
+            &Uuid::now_v7().to_string(),
+        );
+        storage
+            .save_principal(&principal, audit("principal"))
+            .await
+            .unwrap();
+        let session = |external, authenticated_by| {
+            let expires = jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1);
+            let mut session = Session::new(profile.id, None, expires);
+            session.external_sign_in = external;
+            session.authenticated_by = authenticated_by;
+            session
+        };
+        let federated = session(Some(ExternalSignIn::Federated), None);
+        let granted = session(Some(ExternalSignIn::Federated), Some(federated.id));
+        let local = session(None, None);
+        for session in [&federated, &granted, &local] {
+            storage
+                .create_session(session, audit("session"))
+                .await
+                .unwrap();
+        }
+        let pat = PersonalAccessToken::new(
+            profile.id,
+            "ci",
+            format!("hash{tag}"),
+            format!("sid_{}", &tag[..8]),
+            vec!["openid".to_owned()],
+        );
+        storage.create_pat(&pat, None, audit("pat")).await.unwrap();
+        let credential = Credential::new(profile.id, CredentialType::Totp, vec![7u8; 20], None);
+        storage
+            .create_credential(&credential, audit("credential"))
+            .await
+            .unwrap();
+        let mut consent = ConsentRecord::new(profile.id, format!("rp-{tag}"));
+        consent.grant_claim("email", ClaimType::Data, ConsentMode::Subscribed);
+        consent.as_requested().unwrap().grant();
+        storage
+            .create_consent(&consent, audit("consent"))
+            .await
+            .unwrap();
+        Self {
+            profile: profile.id,
+            principal: principal.id,
+            federated: federated.id,
+            granted: granted.id,
+            local: local.id,
+            pat: pat.id,
+            credential: credential.id,
+            consent: consent.id,
+        }
+    }
+
+    /// Whether its principal, federated, granted and local sessions stand,
+    /// and whether its PAT, credential and consent are all active; the three
+    /// change together or not at all.
+    async fn standing(&self, storage: &dyn StorageBackend) -> [bool; 5] {
+        let session = async |id| storage.get_session(id).await.unwrap().is_some();
+        let own = [
+            storage.get_pat(self.pat).await.unwrap().unwrap().status == PatStatus::Active,
+            storage
+                .get_credentials_by_profile(self.profile, None)
+                .await
+                .unwrap()
+                .iter()
+                .any(|c| c.id == self.credential && c.status == CredentialStatus::Active),
+            storage
+                .get_consent(self.consent)
+                .await
+                .unwrap()
+                .unwrap()
+                .status
+                == ConsentStatus::Active,
+        ];
+        assert!(own.iter().all(|active| *active == own[0]), "{own:?}");
+        [
+            storage
+                .get_principals_by_profile(self.profile)
+                .await
+                .unwrap()
+                .iter()
+                .any(|p| p.id == self.principal),
+            session(self.federated).await,
+            session(self.granted).await,
+            session(self.local).await,
+            own[0],
+        ]
+    }
+}
+
+/// Each release ends exactly what it names, with the work each ended session
+/// owes, and only for its Profile, which stays active; a finalization the
+/// host's fence refuses leaves everything standing. Bug prevented: a host
+/// recording a withdrawn sign-in whose sessions or credentials survive it, or
+/// a withdrawn federated sign-in taking the local one with it.
+async fn a_release_commits_with_the_host_and_ends_what_it_names(host: &impl HostRelease) {
+    let storage = host.storage();
+    let neighbour = Holder::create(storage).await;
+    for (release, left, ended_count) in [
+        (None, [false, true, true, true, true], 0),
+        (
+            Some(Release::FederatedSessions),
+            [true, false, false, true, true],
+            2,
+        ),
+        (Some(Release::Access), [true, false, false, false, false], 3),
+    ] {
+        let holder = Holder::create(storage).await;
+        let release = release.unwrap_or(Release::Principal(holder.principal));
+        let end = SessionEnd::new(RevocationReason::Admin, "host");
+
+        let refused = host
+            .release(
+                release,
+                holder.profile,
+                &end,
+                audit("release").fenced_by(stale_fence()),
+            )
+            .await;
+        assert!(refused.is_err(), "a stale fence committed");
+        assert_eq!(holder.standing(storage).await, [true; 5]);
+
+        let ended = host
+            .release(release, holder.profile, &end, audit("release"))
+            .await
+            .unwrap();
+        assert_eq!(holder.standing(storage).await, left);
+        assert_eq!(ended.len(), ended_count);
+        for session in &ended {
+            for owed in end.owed_by(session, &Default::default()) {
+                assert!(storage.get_work(owed.id).await.unwrap().is_some());
+            }
+        }
+        let profile = storage.get_profile(holder.profile).await.unwrap().unwrap();
+        assert_eq!(profile.status, ProfileStatus::Active);
+    }
+    assert_eq!(neighbour.standing(storage).await, [true; 5]);
 }
 
 #[cfg(feature = "storage-pg")]
@@ -159,9 +350,6 @@ mod postgres {
     // the lock is held, not with the transaction's start.
     #[tokio::test]
     async fn a_sign_in_expiring_during_a_lock_wait_fences_the_mutation() {
-        use sid_core::models::{Profile, Session};
-        use sid_plugin::storage::StorageBackend;
-
         let backend = backend().await;
         let pool = pool().await;
         let profile = Profile::new(Some(&format!("fenced-{}", Uuid::now_v7().simple())));
@@ -208,6 +396,44 @@ mod postgres {
         assert!(!exists(&pool, &id).await);
     }
 
+    impl HostRelease for PostgresBackend {
+        fn storage(&self) -> &dyn StorageBackend {
+            self
+        }
+
+        async fn release(
+            &self,
+            release: Release,
+            profile: ProfileId,
+            end: &SessionEnd,
+            mut ctx: MutationContext,
+        ) -> Result<Vec<Session>, Error> {
+            let mut tx = self.pool().begin().await.unwrap();
+            let ended = match release {
+                Release::Principal(id) => {
+                    assert!(Self::unbind_principal_in_tx(&mut tx, id, profile).await?);
+                    Vec::new()
+                }
+                Release::FederatedSessions => {
+                    Self::end_federated_sessions_in_tx(&mut tx, profile, end, &mut ctx).await?
+                }
+                Release::Access => {
+                    Self::revoke_access_in_tx(&mut tx, profile, end, "host", &mut ctx)
+                        .await?
+                        .sessions
+                }
+            };
+            Self::audit_in_tx(&mut tx, &chain(), ctx).await?;
+            tx.commit().await.unwrap();
+            Ok(ended)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_host_release_commits_or_leaves_everything_standing() {
+        a_release_commits_with_the_host_and_ends_what_it_names(&backend().await).await;
+    }
+
     // Writers of one chain at once, on separate connections: each record
     // follows the one before it and the chain verifies, never forked from
     // one head.
@@ -234,6 +460,44 @@ mod sqlite {
     use super::*;
     use sid_storage::sqlite::{SqliteAuditLog, SqliteBackend};
     use sqlx::SqlitePool;
+
+    impl HostRelease for SqliteBackend {
+        fn storage(&self) -> &dyn StorageBackend {
+            self
+        }
+
+        async fn release(
+            &self,
+            release: Release,
+            profile: ProfileId,
+            end: &SessionEnd,
+            mut ctx: MutationContext,
+        ) -> Result<Vec<Session>, Error> {
+            let mut tx = Self::begin_write_on(self.pool()).await?;
+            let ended = match release {
+                Release::Principal(id) => {
+                    assert!(Self::unbind_principal_in_tx(&mut tx, id, profile).await?);
+                    Vec::new()
+                }
+                Release::FederatedSessions => {
+                    Self::end_federated_sessions_in_tx(&mut tx, profile, end, &mut ctx).await?
+                }
+                Release::Access => {
+                    Self::revoke_access_in_tx(&mut tx, profile, end, "host", &mut ctx)
+                        .await?
+                        .sessions
+                }
+            };
+            Self::commit_mutation(tx, &chain(), ctx).await?;
+            Ok(ended)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_host_release_commits_or_leaves_everything_standing() {
+        let backend = SqliteBackend::new_in_memory().await.unwrap();
+        a_release_commits_with_the_host_and_ends_what_it_names(&backend).await;
+    }
 
     async fn pool() -> SqlitePool {
         let backend = SqliteBackend::new_in_memory().await.unwrap();
