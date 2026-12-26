@@ -55,6 +55,25 @@ pub(super) fn delete_profile_records(tx: &Statements<'_>, profile: ProfileId) ->
     Ok(())
 }
 
+/// End in `tx` the resets of `profile` not completed yet; none is mailed again.
+pub(super) fn end_open_resets(tx: &Statements<'_>, profile: ProfileId) -> SidResult<()> {
+    tx.run(
+        "MATCH (r:SidResetSession) WHERE r.profile_id = $id AND r.status IN $open
+         SET r.status = 'expired', r.sealed_token = $empty",
+        Params::default()
+            .with("id", Value::Binary(profile.as_bytes().to_vec()))
+            .with(
+                "open",
+                Value::Array(vec![
+                    Value::String("pending".into()),
+                    Value::String("verified".into()),
+                ]),
+            )
+            .with("empty", Value::Binary(Vec::new())),
+    )?;
+    Ok(())
+}
+
 impl CoordinodeBackend {
     pub(super) async fn create_reset_session(
         &self,

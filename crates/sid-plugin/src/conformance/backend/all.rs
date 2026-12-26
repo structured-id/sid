@@ -425,6 +425,8 @@ macro_rules! __storage_conformance {
             );
             $crate::__storage_scenarios!($setup [$(super::$finish)?],revocation:
                 test_revoke_profile_ends_everything_in_one_transition
+                test_revoke_profile_ends_issued_links
+                test_reset_racing_a_revocation_leaves_no_password
                 test_revoke_profile_over_a_changed_profile_writes_nothing
                 test_concurrent_revocations_apply_once
                 test_end_client_sessions_ends_only_that_client

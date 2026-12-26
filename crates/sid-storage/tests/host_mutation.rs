@@ -13,9 +13,10 @@ use sid_core::models::consent::{ClaimType, ConsentId, ConsentMode, ConsentRecord
 use sid_core::models::credential::CredentialStatus;
 use sid_core::models::{
     ActorFence, AuditEntry, Credential, CredentialId, CredentialType, ExternalSignIn,
-    MutationContext, OperationCompletion, OperationKey, PatId, PatStatus, PersonalAccessToken,
-    Principal, PrincipalId, Profile, ProfileId, ProfileStatus, ProvisioningConnectorId,
-    ProvisioningCredentialId, RevocationReason, Session, SessionEnd, SessionId,
+    MutationContext, OperationCompletion, OperationKey, PasswordResetSession, PatId, PatStatus,
+    PersonalAccessToken, Principal, PrincipalId, Profile, ProfileId, ProfileStatus,
+    ProvisioningConnectorId, ProvisioningCredentialId, ResetSessionId, ResetSessionStatus,
+    RevocationReason, Session, SessionEnd, SessionId,
 };
 use sid_plugin::AuditLog;
 use sid_plugin::storage::StorageBackend;
@@ -85,6 +86,7 @@ struct Holder {
     pat: PatId,
     credential: CredentialId,
     consent: ConsentId,
+    reset: ResetSessionId,
 }
 
 impl Holder {
@@ -140,6 +142,18 @@ impl Holder {
             .create_consent(&consent, audit("consent"))
             .await
             .unwrap();
+        let address = format!("holder-{tag}@sid.example.com");
+        let reset = PasswordResetSession::new(profile.id, address.clone(), address, tag);
+        storage
+            .create_reset_session(&reset, audit("reset"))
+            .await
+            .unwrap();
+        assert!(
+            storage
+                .verify_reset_session(reset.id, audit("reset"))
+                .await
+                .unwrap()
+        );
         Self {
             profile: profile.id,
             principal: principal.id,
@@ -149,12 +163,13 @@ impl Holder {
             pat: pat.id,
             credential: credential.id,
             consent: consent.id,
+            reset: reset.id,
         }
     }
 
     /// Whether its principal, federated, granted and local sessions stand,
-    /// and whether its PAT, credential and consent are all active; the three
-    /// change together or not at all.
+    /// and whether its PAT, credential, consent and verified password reset
+    /// are all usable; the four change together or not at all.
     async fn standing(&self, storage: &dyn StorageBackend) -> [bool; 5] {
         let session = async |id| storage.get_session(id).await.unwrap().is_some();
         let own = [
@@ -172,6 +187,13 @@ impl Holder {
                 .unwrap()
                 .status
                 == ConsentStatus::Active,
+            storage
+                .get_reset_session(self.reset)
+                .await
+                .unwrap()
+                .unwrap()
+                .status
+                == ResetSessionStatus::Verified,
         ];
         assert!(own.iter().all(|active| *active == own[0]), "{own:?}");
         [

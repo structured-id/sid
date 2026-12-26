@@ -7,13 +7,17 @@
 use sid_core::models::consent::{ClaimType, ConsentMode, ConsentRecord, ConsentStatus};
 use sid_core::models::credential::CredentialStatus;
 use sid_core::models::{
-    Credential, CredentialType, PatStatus, PersonalAccessToken, Profile, ProfileStatus,
+    Credential, CredentialType, MagicLinkSession, PasswordResetSession, PatStatus,
+    PersonalAccessToken, Principal, Profile, ProfileId, ProfileStatus, ResetSessionId,
+    ResetSessionStatus,
 };
 use sid_plugin::storage::StorageBackend;
 use uuid::Uuid;
 
 use super::application::grant_resource;
-use super::{create_test_profile, create_test_session, test_audit, test_session_end};
+use super::{
+    create_test_profile, create_test_session, opaque_password, test_audit, test_session_end,
+};
 
 /// A stored profile holding one session, one PAT, one credential and one
 /// active consent, as read back from the store.
@@ -140,6 +144,152 @@ pub async fn test_revoke_profile_ends_everything_in_one_transition(backend: &dyn
             "consents_revoked": 1,
         })
     );
+}
+
+/// A stored reset of `profile`, verified when `verified`.
+async fn requested_reset(
+    backend: &dyn StorageBackend,
+    profile: ProfileId,
+    verified: bool,
+) -> PasswordResetSession {
+    let mut reset = PasswordResetSession::new(
+        profile,
+        "issued@sid.example.com".into(),
+        "issued@sid.example.com".into(),
+        Uuid::now_v7().to_string(),
+    );
+    reset.sealed_token = b"sealed".to_vec();
+    backend
+        .create_reset_session(&reset, test_audit())
+        .await
+        .unwrap();
+    if verified {
+        assert!(
+            backend
+                .verify_reset_session(reset.id, test_audit())
+                .await
+                .unwrap()
+        );
+    }
+    reset
+}
+
+/// A login address assigned to `profile`, with a link mailed to it.
+async fn mailed_link(backend: &dyn StorageBackend, profile: ProfileId) -> MagicLinkSession {
+    let address = format!("link{}@sid.example.com", Uuid::now_v7().simple());
+    backend
+        .save_principal(&Principal::new_email(profile, &address), test_audit())
+        .await
+        .unwrap();
+    let mut link = MagicLinkSession::new(&address, &address, "hash".into());
+    link.sealed_token = b"sealed".to_vec();
+    backend
+        .create_magic_link_session(&link, test_audit())
+        .await
+        .unwrap();
+    link
+}
+
+/// The links issued before a revocation end with it: a requested reset is
+/// not verified, a verified one installs no password, a mailed sign-in link
+/// is not redeemed, and none is mailed again. Another profile's stay, and a
+/// reset requested afterwards completes.
+/// Bug prevented: a former user setting a new password, or signing in, by a
+/// link that outlived the revocation of everything else they held.
+pub async fn test_revoke_profile_ends_issued_links(backend: &dyn StorageBackend) {
+    let h = holdings(backend).await;
+    let other = holdings(backend).await.profile;
+    let requested = requested_reset(backend, h.profile.id, false).await;
+    let verified = requested_reset(backend, h.profile.id, true).await;
+    let link = mailed_link(backend, h.profile.id).await;
+    let others_reset = requested_reset(backend, other.id, true).await;
+    let others_link = mailed_link(backend, other.id).await;
+
+    backend
+        .revoke_profile(&h.profile, &test_session_end(), "admin", test_audit())
+        .await
+        .unwrap()
+        .expect("revoked over the revision it read");
+
+    for reset in [&requested, &verified] {
+        let stored = backend.get_reset_session(reset.id).await.unwrap().unwrap();
+        assert_eq!(stored.status, ResetSessionStatus::Expired);
+        assert!(stored.sealed_token.is_empty(), "an ended reset is mailed");
+    }
+    assert!(
+        !backend
+            .verify_reset_session(requested.id, test_audit())
+            .await
+            .unwrap(),
+        "an ended reset is verified"
+    );
+    let end = test_session_end();
+    let complete = |reset: ResetSessionId, profile: ProfileId, byte: u8| {
+        let (password, end) = (opaque_password(profile, byte), &end);
+        async move {
+            backend
+                .complete_password_reset(reset, &password, None, end, test_audit())
+                .await
+                .unwrap()
+        }
+    };
+    assert!(complete(verified.id, h.profile.id, 1).await.is_none());
+    assert!(
+        !active_password(backend, h.profile.id).await,
+        "an ended reset installed a password"
+    );
+    let stored = backend
+        .get_magic_link_session(link.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(stored.consumed && stored.sealed_token.is_empty());
+    let redeem = async |id| {
+        backend
+            .try_consume_magic_link_session(id, test_audit())
+            .await
+            .unwrap()
+    };
+    assert!(redeem(link.id).await.is_none(), "an ended link signs in");
+
+    assert!(complete(others_reset.id, other.id, 2).await.is_some());
+    assert!(redeem(others_link.id).await.is_some());
+    let later = requested_reset(backend, h.profile.id, true).await;
+    assert!(complete(later.id, h.profile.id, 3).await.is_some());
+    assert!(active_password(backend, h.profile.id).await);
+}
+
+/// Whether `profile` holds a password it can sign in with.
+async fn active_password(backend: &dyn StorageBackend, profile: ProfileId) -> bool {
+    backend
+        .get_credentials_by_profile(profile, Some(CredentialType::Opaque))
+        .await
+        .unwrap()
+        .iter()
+        .any(|c| c.status == CredentialStatus::Active)
+}
+
+/// A verified reset completing while its profile is revoked either commits
+/// first, its password then revoked with the rest, or installs nothing; both
+/// calls answer.
+/// Bug prevented: the two waiting for each other's rows, or the new password
+/// outliving the revocation it raced.
+pub async fn test_reset_racing_a_revocation_leaves_no_password(backend: &dyn StorageBackend) {
+    for round in 0..8 {
+        let h = holdings(backend).await;
+        let reset = requested_reset(backend, h.profile.id, true).await;
+        let (password, end) = (opaque_password(h.profile.id, round), test_session_end());
+        let (completed, revoked) = tokio::join!(
+            backend.complete_password_reset(reset.id, &password, None, &end, test_audit()),
+            backend.revoke_profile(&h.profile, &end, "admin", test_audit()),
+        );
+        completed.unwrap();
+        revoked.unwrap().expect("the profile's revision is current");
+        assert!(
+            !active_password(backend, h.profile.id).await,
+            "round {round}: a password outlived the revocation"
+        );
+    }
 }
 
 /// A revocation computed from a profile read before a concurrent change

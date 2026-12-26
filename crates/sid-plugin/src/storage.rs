@@ -804,7 +804,9 @@ pub trait StorageBackend:
     /// status the revocation sets) over the stored row while it is still at
     /// `profile.revision`, end every session of it with what each owes under
     /// `end`, and revoke its active PATs (by `revoked_by`), its active
-    /// credentials and its active consents with their claim grants. Revoked
+    /// credentials and its active consents with their claim grants. Its open
+    /// password resets and the unused links mailed to its login addresses
+    /// end too: none issued before signs in or sets a password after. Revoked
     /// records are kept by status, never erased. The audit and the work in
     /// `ctx` commit with it; nothing changes when any part fails. `None`,
     /// writing nothing, when the profile is gone or changed since it was read.

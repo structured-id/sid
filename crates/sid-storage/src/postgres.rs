@@ -11215,6 +11215,20 @@ impl StorageBackend for PostgresBackend {
         }
         let storage = |e: sqlx::Error| SidError::Storage(format!("complete password reset: {e}"));
         let mut tx = self.pool.begin().await.map_err(storage)?;
+        // The profile's row before the reset's, the order a revocation takes
+        // them in: the later of the two waits and then sees what the other did.
+        let owner: Option<ProfileId> = sqlx::query_scalar(
+            "SELECT p.id FROM profiles p
+             JOIN password_reset_sessions r ON r.profile_id = p.id
+             WHERE r.id = $1 FOR NO KEY UPDATE OF p",
+        )
+        .bind(id.0)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(storage)?;
+        if owner.is_none() {
+            return Ok(None);
+        }
         let completed: Option<ProfileId> = sqlx::query_scalar(
             "UPDATE password_reset_sessions SET status = 'completed', completed_at = NOW()
              WHERE id = $1 AND status = 'verified' AND expires_at > NOW()
