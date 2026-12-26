@@ -6,7 +6,7 @@
 use coordinode_core::graph::types::Value;
 use jiff::Timestamp;
 use sid_core::models::binding_disclosure::{
-    ApprovedBindingDisclosure, BindingDisclosure, BindingDisclosureDecisionId,
+    ApprovalDisclosure, ApprovedBindingDisclosure, BindingDisclosure, BindingDisclosureDecisionId,
     BindingDisclosureReplacement, DisclosureCommit, EndedBindingDisclosure, commit_standing,
 };
 use sid_core::models::{BindingScope, ProfileId};
@@ -149,6 +149,41 @@ pub(super) fn replace_in_tx(
         )?;
     }
     Ok(DisclosureCommit::Committed)
+}
+
+/// Settle in `tx` what the approval `decided_by` does with the disclosure
+/// of `profile`: whether it still stands on the revision its review read. An
+/// unchanged one is held, so a concurrent replacement makes this run again.
+pub(super) fn settle_in_tx(
+    tx: &Statements<'_>,
+    profile: ProfileId,
+    disclosure: &ApprovalDisclosure,
+    decided_by: BindingDisclosureDecisionId,
+    now: Timestamp,
+) -> SidResult<bool> {
+    match disclosure {
+        ApprovalDisclosure::Replaced(replacement) => {
+            replace_in_tx(tx, profile, replacement, decided_by, None, now)
+                .map(|outcome| outcome == DisclosureCommit::Committed)
+        }
+        ApprovalDisclosure::Unchanged {
+            recipient,
+            revision,
+        } => {
+            let rows = tx.run(
+                "MATCH (d:SidBindingDisclosure) WHERE d.key = $key
+                 RETURN id(d) AS node, d.revision AS revision, d.decided_by AS decided_by",
+                Params::default().with("key", node_key(profile, recipient)?),
+            )?;
+            let Some(row) = rows.first() else {
+                return Ok(false);
+            };
+            let in_force = super::get_opt_uuid(row, "decided_by")?.is_some()
+                && u64::try_from(get_int(row, "revision")?).map_err(|_| corrupt("revision"))?
+                    == *revision;
+            Ok(in_force && hold_first(tx, &rows)?)
+        }
+    }
 }
 
 impl CoordinodeBackend {

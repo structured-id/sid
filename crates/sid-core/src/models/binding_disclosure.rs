@@ -296,5 +296,20 @@ impl BindingDisclosureReplacement {
     }
 }
 
+/// What an approval does with the recipient's approved disclosure, in the
+/// commit of its decision.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApprovalDisclosure {
+    /// The holder reviewed the disclosure and approved its replacement.
+    Replaced(BindingDisclosureReplacement),
+    /// The holder was shown the approved `revision` for `recipient` and
+    /// decided about the client alone: that revision is left as it is, and
+    /// the approval is stale once it is replaced or ended.
+    Unchanged {
+        recipient: BindingScope,
+        revision: u64,
+    },
+}
+
 #[cfg(test)]
 mod tests;

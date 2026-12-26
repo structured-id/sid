@@ -421,7 +421,7 @@ impl AuthorizationOperationStore for PostgresBackend {
         decision: &AuthorizationDecision,
         shown: &[(String, Option<sid_core::models::DisclosedValue>)],
         held: Option<&ConsentRecord>,
-        replacement: Option<&sid_core::models::binding_disclosure::BindingDisclosureReplacement>,
+        disclosure: Option<&sid_core::models::binding_disclosure::ApprovalDisclosure>,
         now: Timestamp,
         ctx: MutationContext,
     ) -> SidResult<DecisionOutcome> {
@@ -495,20 +495,18 @@ impl AuthorizationOperationStore for PostgresBackend {
             // A denial grants nothing; a presentation decides nothing.
             AuthorizationDecision::Deny | AuthorizationDecision::Present { .. } => None,
         };
-        // The relationship's approved disclosure, replaced with the decision
-        // only over the revision its review read.
-        if let (AuthorizationDecision::Approve { .. }, Some(replacement)) = (decision, replacement)
-            && super::binding_disclosure::replace_in_tx(
+        // The relationship's approved disclosure, replaced or left as it is
+        // with the decision, only over the revision its review read. The
+        // decision's values were checked above under share locks.
+        if let (AuthorizationDecision::Approve { .. }, Some(disclosure)) = (decision, disclosure)
+            && !super::binding_disclosure::settle_in_tx(
                 &mut tx,
                 decided.profile_id,
-                replacement,
+                disclosure,
                 id.into(),
-                // The decision's values were checked above under share locks.
-                None,
                 now,
             )
             .await?
-                != DisclosureCommit::Committed
         {
             tx.rollback()
                 .await

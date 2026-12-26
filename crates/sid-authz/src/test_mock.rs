@@ -401,7 +401,7 @@ impl sid_plugin::authorization_operation::AuthorizationOperationStore for MockSt
         _: &sid_core::models::AuthorizationDecision,
         _: &[(String, Option<sid_core::models::DisclosedValue>)],
         _: Option<&sid_core::models::ConsentRecord>,
-        _: Option<&sid_core::models::binding_disclosure::BindingDisclosureReplacement>,
+        _: Option<&sid_core::models::binding_disclosure::ApprovalDisclosure>,
         _: jiff::Timestamp,
         _: MutationContext,
     ) -> Result<sid_core::models::DecisionOutcome> {

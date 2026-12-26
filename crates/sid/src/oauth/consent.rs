@@ -10,6 +10,7 @@
 use jiff::Timestamp;
 use sid_authn::browser_session::BrowserCsrf;
 use sid_core::Error as SidError;
+use sid_core::models::binding_disclosure::ApprovalDisclosure;
 use sid_core::models::{
     AuditEntry, AuthorizationDecision, AuthorizationOperation, AuthorizationOperationId,
     AuthorizationStatus, BrowserCsrfToken, ClaimChoice, ClaimLevel, ClaimRequest, ClaimSharing,
@@ -540,25 +541,33 @@ impl OAuth {
         client: &OAuth2Client,
         operation: &AuthorizationOperation,
     ) -> Result<Reviewed, ConsentError> {
+        let owner = self.evidence_owner(issuer);
+        // No claim is reviewed: what the Profile holds now changes nothing
+        // here, so it is not read.
+        if operation.claim_requests.is_empty() {
+            let rests_on =
+                if owner.is_some() && operation.site_request.iter().flatten().next().is_some() {
+                    let answer = self.standing_answer(issuer, client, operation).await?;
+                    Some(self.opened_answer(issuer, operation, &answer).await?)
+                } else {
+                    None
+                };
+            return Ok(Reviewed {
+                requests: Vec::new(),
+                shown: Vec::new(),
+                basis: None,
+                rests_on,
+                presentable: None,
+                unavailable: Vec::new(),
+            });
+        }
         let values = self.current_values(operation.profile_id).await?;
-        let owner = self
-            .evidence_owner(issuer)
-            .filter(|_| !operation.claim_requests.is_empty());
         let Some(owner) = owner else {
-            let rests_on = if operation.claim_requests.is_empty()
-                && operation.site_request.iter().flatten().next().is_some()
-                && self.evidence_owner(issuer).is_some()
-            {
-                let answer = self.standing_answer(issuer, client, operation).await?;
-                Some(self.opened_answer(issuer, operation, &answer).await?)
-            } else {
-                None
-            };
             return Ok(Reviewed {
                 requests: operation.claim_requests.clone(),
                 shown: operation.shown(&values),
                 basis: None,
-                rests_on,
+                rests_on: None,
                 presentable: None,
                 unavailable: Vec::new(),
             });
@@ -968,7 +977,7 @@ impl OAuth {
         {
             return Err(ConsentError::NotThisStep);
         }
-        let (decision, shown, held, replacement) = match decision {
+        let (decision, shown, held, disclosure) = match decision {
             SubmittedDecision::Deny => (AuthorizationDecision::Deny, Vec::new(), None, None),
             // The held disclosure, presented as it stands: bound to the same
             // revision and names its review showed, and exactly those values
@@ -1080,10 +1089,16 @@ impl OAuth {
                         )));
                     }
                 }
-                let replacement = match reviewed.basis {
-                    None => None,
+                let disclosure = match (reviewed.basis, &reviewed.rests_on) {
+                    (None, None) => None,
+                    // Checked again in the decision's commit: a replacement
+                    // landing after the read above makes this stale too.
+                    (None, Some(shown)) => Some(ApprovalDisclosure::Unchanged {
+                        recipient: sid_authn::subject::binding_scope(&client)?,
+                        revision: shown.revision,
+                    }),
                     // The absent claims with the conditions the review showed.
-                    Some(basis) => Some(
+                    (Some(basis), _) => Some(ApprovalDisclosure::Replaced(
                         self.sealed_replacement(
                             issuer,
                             &client,
@@ -1100,7 +1115,7 @@ impl OAuth {
                             basis,
                         )
                         .await?,
-                    ),
+                    )),
                 };
                 // The client is granted only what it asked for; the rest of
                 // the review replaced the recipient's disclosure alone. Both
@@ -1122,7 +1137,7 @@ impl OAuth {
                     },
                     reviewed.shown,
                     held,
-                    replacement,
+                    disclosure,
                 )
             }
         };
@@ -1141,7 +1156,7 @@ impl OAuth {
                 &decision,
                 &shown,
                 held.as_ref(),
-                replacement.as_ref(),
+                disclosure.as_ref(),
                 now,
                 ctx,
             )

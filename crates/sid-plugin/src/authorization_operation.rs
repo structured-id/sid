@@ -70,12 +70,15 @@ pub trait AuthorizationOperationStore: Send + Sync {
     /// [`DecisionOutcome::Conflict`]; an operation that is gone, expired or
     /// another session's is [`DecisionOutcome::NotFound`].
     ///
-    /// An approval carrying `replacement` commits, in the same commit, that
-    /// sealed snapshot as the approved disclosure of the operation's Profile
-    /// for its recipient, one revision on, decided by this operation. It
-    /// commits only while that disclosure is still at the revision the
-    /// review was built on; otherwise it is [`DecisionOutcome::Stale`] and
-    /// nothing is written. A denial carries none and changes no disclosure.
+    /// An approval of a replaced `disclosure` commits, in the same commit,
+    /// that sealed snapshot as the approved disclosure of the operation's
+    /// Profile for its recipient, one revision on, decided by this
+    /// operation. It commits only while that disclosure is still at the
+    /// revision the review was built on. An approval over an unchanged one
+    /// writes no disclosure and commits only while the revision shown is
+    /// still in force, held until the commit ends. Otherwise either is
+    /// [`DecisionOutcome::Stale`] and nothing is written. A denial changes
+    /// no disclosure and reads none.
     #[allow(clippy::too_many_arguments)]
     async fn decide_authorization_operation(
         &self,
@@ -85,7 +88,7 @@ pub trait AuthorizationOperationStore: Send + Sync {
         decision: &AuthorizationDecision,
         shown: &[(String, Option<sid_core::models::DisclosedValue>)],
         held: Option<&sid_core::models::ConsentRecord>,
-        replacement: Option<&sid_core::models::binding_disclosure::BindingDisclosureReplacement>,
+        disclosure: Option<&sid_core::models::binding_disclosure::ApprovalDisclosure>,
         now: Timestamp,
         ctx: MutationContext,
     ) -> Result<DecisionOutcome>;

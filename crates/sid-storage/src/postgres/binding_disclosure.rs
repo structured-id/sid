@@ -5,7 +5,7 @@
 
 use jiff::Timestamp;
 use sid_core::models::binding_disclosure::{
-    ApprovedBindingDisclosure, BindingDisclosure, BindingDisclosureDecisionId,
+    ApprovalDisclosure, ApprovedBindingDisclosure, BindingDisclosure, BindingDisclosureDecisionId,
     BindingDisclosureReplacement, DisclosureCommit, EndedBindingDisclosure, commit_standing,
 };
 use sid_core::models::consent::ClaimRequest;
@@ -110,6 +110,40 @@ pub(super) async fn replace_in_tx(
     } else {
         DisclosureCommit::Stale
     })
+}
+
+/// Settle in `tx` what the approval `decided_by` does with the disclosure
+/// of `profile`: whether it still stands on the revision its review read. An
+/// unchanged one stays share-locked, so no replacement commits before it.
+pub(super) async fn settle_in_tx(
+    tx: &mut Tx<'_>,
+    profile: ProfileId,
+    disclosure: &ApprovalDisclosure,
+    decided_by: BindingDisclosureDecisionId,
+    now: Timestamp,
+) -> SidResult<bool> {
+    match disclosure {
+        ApprovalDisclosure::Replaced(replacement) => {
+            replace_in_tx(tx, profile, replacement, decided_by, None, now)
+                .await
+                .map(|outcome| outcome == DisclosureCommit::Committed)
+        }
+        ApprovalDisclosure::Unchanged {
+            recipient,
+            revision,
+        } => {
+            let in_force: Option<i64> = sqlx::query_scalar(
+                "SELECT revision FROM binding_disclosures
+                 WHERE profile_id = $1 AND recipient = $2 AND decided_by IS NOT NULL FOR SHARE",
+            )
+            .bind(profile)
+            .bind(recipient.as_str())
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(storage("hold a binding disclosure"))?;
+            Ok(in_force.and_then(|held| u64::try_from(held).ok()) == Some(*revision))
+        }
+    }
 }
 
 /// End in `tx` every approval of `profile`, whose row the caller holds: each

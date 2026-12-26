@@ -257,14 +257,14 @@ impl AuthorizationOperationStore for CoordinodeBackend {
         decision: &AuthorizationDecision,
         shown: &[(String, Option<sid_core::models::DisclosedValue>)],
         reviewed: Option<&sid_core::models::ConsentRecord>,
-        replacement: Option<&sid_core::models::binding_disclosure::BindingDisclosureReplacement>,
+        disclosure: Option<&sid_core::models::binding_disclosure::ApprovalDisclosure>,
         now: Timestamp,
         ctx: MutationContext,
     ) -> SidResult<DecisionOutcome> {
         let decision = decision.clone();
         let shown = shown.to_vec();
         let reviewed = reviewed.cloned();
-        let replacement = replacement.cloned();
+        let disclosure = disclosure.cloned();
         self.transaction(move |tx| {
             let Some(held) = stored(tx, id)? else {
                 return Ok(Decision::Abandon(DecisionOutcome::NotFound));
@@ -331,19 +331,18 @@ impl AuthorizationOperationStore for CoordinodeBackend {
                 // A denial grants nothing; a presentation decides nothing.
                 AuthorizationDecision::Deny | AuthorizationDecision::Present { .. } => None,
             };
-            // The relationship's approved disclosure, replaced with the
-            // decision only over the revision its review read.
-            if let (AuthorizationDecision::Approve { .. }, Some(replacement)) =
-                (&decision, replacement.as_ref())
-                && super::binding_disclosure::replace_in_tx(
+            // The relationship's approved disclosure, replaced or left as it
+            // is with the decision, only over the revision its review read.
+            // The decision's values were checked above, held.
+            if let (AuthorizationDecision::Approve { .. }, Some(disclosure)) =
+                (&decision, disclosure.as_ref())
+                && !super::binding_disclosure::settle_in_tx(
                     tx,
                     decided.profile_id,
-                    replacement,
+                    disclosure,
                     id.into(),
-                    // The decision's values were checked above, held.
-                    None,
                     now,
-                )? != sid_core::models::binding_disclosure::DisclosureCommit::Committed
+                )?
             {
                 return Ok(Decision::Abandon(DecisionOutcome::Stale));
             }

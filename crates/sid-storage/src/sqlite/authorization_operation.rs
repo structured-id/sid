@@ -314,7 +314,7 @@ impl AuthorizationOperationStore for SqliteBackend {
         decision: &AuthorizationDecision,
         shown: &[(String, Option<sid_core::models::DisclosedValue>)],
         reviewed: Option<&sid_core::models::ConsentRecord>,
-        replacement: Option<&sid_core::models::binding_disclosure::BindingDisclosureReplacement>,
+        disclosure: Option<&sid_core::models::binding_disclosure::ApprovalDisclosure>,
         now: Timestamp,
         ctx: MutationContext,
     ) -> SidResult<DecisionOutcome> {
@@ -379,20 +379,18 @@ impl AuthorizationOperationStore for SqliteBackend {
             // A denial grants nothing; a presentation decides nothing.
             AuthorizationDecision::Deny | AuthorizationDecision::Present { .. } => None,
         };
-        // The relationship's approved disclosure, replaced with the decision
-        // only over the revision its review read.
-        if let (AuthorizationDecision::Approve { .. }, Some(replacement)) = (decision, replacement)
-            && super::binding_disclosure::replace_in_tx(
+        // The relationship's approved disclosure, replaced or left as it is
+        // with the decision, only over the revision its review read. The
+        // decision's values were checked above under this lock.
+        if let (AuthorizationDecision::Approve { .. }, Some(disclosure)) = (decision, disclosure)
+            && !super::binding_disclosure::settle_in_tx(
                 &mut tx,
                 decided.profile_id,
-                replacement,
+                disclosure,
                 id.into(),
-                // The decision's values were checked above under this lock.
-                None,
                 now,
             )
             .await?
-                != DisclosureCommit::Committed
         {
             tx.rollback()
                 .await
