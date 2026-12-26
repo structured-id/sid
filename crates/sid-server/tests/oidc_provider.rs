@@ -5383,8 +5383,6 @@ async fn own_return(
     operation: &str,
     owed: sid_proto::sid::v1::StepUpMethod,
 ) -> (String, String, sid_core::models::PrincipalAssignmentFence) {
-    let svc = &browser.user.svc;
-    let profile = browser.user.profile.clone();
     let response = browser
         .get(&with_query(
             &browser.authorize,
@@ -5392,6 +5390,22 @@ async fn own_return(
         ))
         .await;
     let rd = redirect_query(&response, LOGIN_URL)["rd"].clone();
+    let (cookie, assignment) =
+        own_return_to(browser, (&rd, Some("test-client")), operation, owed).await;
+    (cookie, rd, assignment)
+}
+
+/// As [`own_return`], returning to the continuation `rd` under the login
+/// requirements of its application `client`, or of the organization for a
+/// page no application decides.
+async fn own_return_to(
+    browser: &Browser,
+    (rd, client): (&str, Option<&str>),
+    operation: &str,
+    owed: sid_proto::sid::v1::StepUpMethod,
+) -> (String, sid_core::models::PrincipalAssignmentFence) {
+    let svc = &browser.user.svc;
+    let profile = browser.user.profile.clone();
     let assignment = common::federated_assignment(svc.storage.as_ref(), profile.id).await;
     let evidence = sid_core::models::session::SessionAuthentication {
         assurance_level: sid_core::models::session::AuthLevel::Basic,
@@ -5408,11 +5422,11 @@ async fn own_return(
             assignment,
             None,
             &evidence,
-            Some("test-client"),
+            client,
             Some(sid_server::grpc::auth_service::AdmittedCompletion {
                 operation,
                 deadline: jiff::Timestamp::now() + jiff::SignedDuration::from_mins(10),
-                continuation: &rd,
+                continuation: rd,
                 own_profile: true,
                 disclosure: None,
                 repeat_only: false,
@@ -5426,7 +5440,7 @@ async fn own_return(
         panic!("the browser gets the pending sign-in's cookie");
     };
     let cookie = set.split(';').next().unwrap().to_owned();
-    (cookie, rd, assignment)
+    (cookie, assignment)
 }
 
 /// The pending sign-in's offer as the page at `rd` reads it with `cookie`.
@@ -5691,6 +5705,86 @@ async fn an_own_return_owing_its_passkey_completes_at_this_issuer() {
             .all(|s| !s.awaits_second_factor()),
         "the pending context ended with it"
     );
+}
+
+/// Regression: a return to a page of the host whose sign-in still owes the
+/// account's passkey was sent to the sign-in page, which could not read the
+/// context of that very return, so the account never finished it. The factor
+/// is offered to the sign-in's own cookie and page only; a failed assertion
+/// leaves the sign-in waiting, the passkey completes it once, and the page
+/// then confirms the return for the new session.
+#[tokio::test]
+async fn a_return_to_a_host_page_owing_its_passkey_completes_at_this_issuer() {
+    use sid_authn::webauthn::soft_authenticator::SoftAuthenticator;
+    use sid_proto::sid::v1::StepUpMethod;
+    let mut key = SoftAuthenticator::new("https://sid.example.com", "sid.example.com");
+    let browser = browser_with(Some(LOGIN_URL), common::test_client()).await;
+    let svc = &browser.user.svc;
+    let profile = browser.user.profile.id;
+    enroll_passkey(svc, profile, &mut key).await;
+    let page = |value: &str| {
+        let host = common::HOST_PAGE;
+        let issuer = &svc.issuer.canonical_url;
+        format!("{issuer}{}?{}={value}", host.path, host.parameter)
+    };
+    let rd = page("kept");
+    let (cookie, _) = own_return_to(
+        &browser,
+        (&rd, None),
+        "entry-host-return",
+        StepUpMethod::Webauthn,
+    )
+    .await;
+
+    let offer = pending_offer(&browser, &cookie, &rd)
+        .await
+        .expect("the pending sign-in is offered to its own page");
+    assert_eq!(offer.allowed_methods, [StepUpMethod::Webauthn as i32]);
+    assert_eq!(pending_offer(&browser, &cookie, &page("other")).await, None);
+    let stranger = format!("{}=unknown", svc.auth.browser_cookie().name());
+    assert_eq!(pending_offer(&browser, &stranger, &rd).await, None);
+    let elsewhere = sid_core::models::OidcIssuer {
+        canonical_url: "https://sid.example.com/i/00000000000000000000000000000000".into(),
+        ..svc.issuer.clone()
+    };
+    for (refused, issuer) in [
+        (
+            format!("{}/other?r=kept", svc.issuer.canonical_url),
+            &svc.issuer,
+        ),
+        (format!("{rd}&next=x"), &svc.issuer),
+        (rd.clone(), &elsewhere),
+    ] {
+        let status = sign_in_context(svc, &refused, Some(issuer))
+            .await
+            .expect_err("no page a sign-in at this issuer returns to");
+        assert_eq!(status.code(), tonic::Code::InvalidArgument, "{refused}");
+    }
+
+    let before = full_sessions(svc, profile).await;
+    key.behavior.corrupt_signature = true;
+    complete_with_passkey(&browser, &cookie, &offer.browser_csrf, &mut key)
+        .await
+        .expect_err("a failed assertion completes nothing");
+    assert_eq!(full_sessions(svc, profile).await, before);
+    let offer = pending_offer(&browser, &cookie, &rd)
+        .await
+        .expect("still waiting for the factor");
+
+    key.behavior.corrupt_signature = false;
+    let completed = complete_with_passkey(&browser, &cookie, &offer.browser_csrf, &mut key)
+        .await
+        .expect("the account's passkey completes the pending sign-in");
+    let set = completed.metadata().get("set-cookie").unwrap();
+    let session = set.to_str().unwrap().split(';').next().unwrap().to_owned();
+    assert_eq!(full_sessions(svc, profile).await, before + 1);
+    // Read again with the session, the page is still a return of this issuer.
+    assert_eq!(pending_offer(&browser, &session, &rd).await, None);
+
+    complete_with_passkey(&browser, &cookie, &offer.browser_csrf, &mut key)
+        .await
+        .expect_err("a completed sign-in is not completed again");
+    assert_eq!(full_sessions(svc, profile).await, before + 1);
 }
 
 /// A TOTP step-up of the pending sign-in `cookie` names, its CSRF token

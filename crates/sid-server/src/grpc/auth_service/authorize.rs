@@ -12,6 +12,7 @@ pub(crate) use sid::oauth::authorization::{
 };
 
 use super::*;
+use crate::grpc::federated_entry_service::{Continuation, console_page, continuation_at};
 
 /// ABORTED: the login policy changed while the grant was being committed; the
 /// authorization is asked again and judged under the current one.
@@ -236,9 +237,9 @@ impl AuthServiceImpl {
     /// [`sid::oauth::authorization::Authorizations::sign_in_context`] checks
     /// it, its refusal final; with `session`, the page's live browser session
     /// at this authority, the context may offer its step-up. Anything else is
-    /// read only as a page of the installation's console where its settings
-    /// place it now, for a direct sign-in: the context then names the issuer
-    /// alone. The branches it names are the ones the issuer admits for the
+    /// read only as a page a sign-in at this issuer returns to
+    /// ([`Self::continuation_of`]): the context then names the issuer alone.
+    /// The branches it names are the ones the issuer admits for the
     /// page that sent `metadata`.
     pub(crate) async fn sign_in_context(
         &self,
@@ -271,10 +272,22 @@ impl AuthServiceImpl {
                     e => authorization_refusal(e),
                 })?
         } else {
-            if !self.console_page(continuation).await? {
+            let issuer = self
+                .addressed_issuer(addressed)
+                .await?
+                .ok_or_else(not_waiting)?;
+            let returns = self
+                .continuation_of(&issuer.canonical_url, continuation)
+                .await
+                .map_err(|e| {
+                    sid_infra::grpc_error::refuse::dependency_unavailable(
+                        "the console's placement",
+                        e,
+                    )
+                })?;
+            let Some(Continuation::Host(_)) = returns else {
                 return Err(not_waiting());
-            }
-            let issuer = self.ceremony_issuer(addressed).await?;
+            };
             sid::oauth::authorization::ReadContext {
                 context: SignInContext {
                     issuer: issuer.canonical_url.clone(),
@@ -296,19 +309,25 @@ impl AuthServiceImpl {
         Ok(context)
     }
 
-    /// Whether `continuation` is a page of the installation's console where
-    /// its settings place it now; never without a placed console.
-    async fn console_page(&self, continuation: &str) -> Result<bool, Status> {
-        let (Some(web), Ok(page)) = (&self.console, url::Url::parse(continuation)) else {
-            return Ok(false);
+    /// Where `rd` returns a sign-in at `issuer_url`: an authorization request
+    /// or a registered host page of that issuer ([`continuation_at`]), or a
+    /// page of the console where the settings place it now, which the
+    /// organization's login requirements decide as a host page. `None`: a
+    /// sign-in returns nowhere else. The one decision for the federated entry
+    /// and for the page that completes a factor it still owes.
+    pub(crate) async fn continuation_of(
+        &self,
+        issuer_url: &str,
+        rd: &str,
+    ) -> Result<Option<Continuation>, sid::web_settings::WebSettingsError> {
+        if let Some(continuation) = continuation_at(issuer_url, rd, &self.host_pages) {
+            return Ok(Some(continuation));
+        }
+        let (Some(web), Ok(rd)) = (&self.console, url::Url::parse(rd)) else {
+            return Ok(None);
         };
-        let placed = web.recent().await.map_err(|e| {
-            sid_infra::grpc_error::refuse::dependency_unavailable("the console's placement", e)
-        })?;
-        Ok(crate::grpc::federated_entry_service::console_page(
-            &placed.console_url,
-            &page,
-        ))
+        let placed = web.recent().await?;
+        Ok(console_page(&placed.console_url, &rd).then_some(Continuation::Host(rd)))
     }
 
     /// The issuer a ceremony is addressed to: the one its route named, or the
@@ -317,14 +336,24 @@ impl AuthServiceImpl {
         &self,
         addressed: Option<&sid_authn::issuer::AddressedIssuer>,
     ) -> Result<OidcIssuer, Status> {
+        self.addressed_issuer(addressed)
+            .await?
+            .ok_or_else(|| authorization_refusal(AuthorizationError::NotWaiting))
+    }
+
+    /// The issuer a call's route named, or the root-addressed base issuer;
+    /// none when the installation has no issuer at its root.
+    async fn addressed_issuer(
+        &self,
+        addressed: Option<&sid_authn::issuer::AddressedIssuer>,
+    ) -> Result<Option<OidcIssuer>, Status> {
         match addressed {
-            Some(addressed) => Ok(addressed.0.clone()),
+            Some(addressed) => Ok(Some(addressed.0.clone())),
             None => self
                 .oauth
                 .routed_issuer("")
                 .await
-                .map_err(|e| authorization_refusal(e.into()))?
-                .ok_or_else(|| authorization_refusal(AuthorizationError::NotWaiting)),
+                .map_err(|e| authorization_refusal(e.into())),
         }
     }
 

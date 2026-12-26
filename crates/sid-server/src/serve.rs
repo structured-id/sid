@@ -562,8 +562,7 @@ impl CeServices {
 /// store, and its pending state is held there too, so an entry started on
 /// one replica finishes on another with or without the cache. It accepts a
 /// presented identity with `c.identities`, which a host may have replaced,
-/// and also returns to the host's pages `c.entry_continuations` and to the
-/// pages of the installation's console.
+/// and returns only where `c.auth_svc` lets a sign-in return.
 pub fn federated_entry(
     c: &CeComponents,
 ) -> anyhow::Result<crate::grpc::federated_entry_service::FederatedEntryServiceImpl> {
@@ -592,8 +591,6 @@ pub fn federated_entry(
             c.auth_svc.clone(),
             c.identities.clone(),
         )
-        .with_host_continuations(c.entry_continuations.clone())
-        .with_console(c.web_settings.clone())
         .with_sign_in_page(c.sign_in_page.clone())
         .with_site(std::sync::Arc::new(crate::init::federation_site(c))),
     )

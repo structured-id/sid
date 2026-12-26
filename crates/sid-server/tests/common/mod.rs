@@ -1225,6 +1225,7 @@ fn build_auth_service(
         },
     )
     .with_browser_cookie(browser_cookie.unwrap_or_default())
+    .with_host_continuations(vec![HOST_PAGE])
     .with_password_resets(resets);
     let service = if without_sign_in_page {
         service
@@ -1240,6 +1241,15 @@ fn build_auth_service(
         None => service,
     }
 }
+
+/// The page the test installations' host registers for a sign-in to return
+/// to, at each issuer: `<issuer>/host?r=<value>`.
+#[allow(dead_code)]
+pub const HOST_PAGE: sid_server::grpc::federated_entry_service::HostContinuation =
+    sid_server::grpc::federated_entry_service::HostContinuation {
+        path: "/host",
+        parameter: "r",
+    };
 
 /// The console origin of the test installations: another host than their
 /// sign-in page, as an administrator may place it.

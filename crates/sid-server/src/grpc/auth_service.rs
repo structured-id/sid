@@ -83,7 +83,8 @@ enum FactorRequest {
 }
 
 /// The application a sign-in page's `continuation` continues: the one
-/// `client_id` of an authorization request, none for a console page.
+/// `client_id` of an authorization request, none for a page of the host or
+/// the console.
 fn authorization_client(continuation: &str) -> Option<String> {
     if !sid::oauth::authorization::is_authorization_request(continuation) {
         return None;
@@ -508,6 +509,9 @@ pub struct AuthServiceImpl {
     /// Where the installation's settings place its console now: a sign-in
     /// page's continuation may be one of its pages, for a direct sign-in.
     console: Option<Arc<sid::web_settings::WebSettingsAdmin>>,
+    /// Pages of the host composition at each issuer a sign-in may also
+    /// return to.
+    host_pages: Vec<super::federated_entry_service::HostContinuation>,
     /// Browser authorization requests kept while the user signs in, by
     /// reference, shared by every replica.
     authorizations: sid::oauth::authorization::Authorizations,
@@ -669,6 +673,7 @@ impl AuthServiceImpl {
             local_admission: None,
             entry_connections: None,
             console: None,
+            host_pages: Vec::new(),
             cascade,
         }
     }
@@ -677,6 +682,17 @@ impl AuthServiceImpl {
     /// places, read at each use, when it is no authorization request.
     pub fn with_console(mut self, web: Arc<sid::web_settings::WebSettingsAdmin>) -> Self {
         self.console = Some(web);
+        self
+    }
+
+    /// Let a sign-in also return to the host's pages `pages`: the federated
+    /// entry and the sign-in page's context accept the same ones.
+    #[must_use]
+    pub fn with_host_continuations(
+        mut self,
+        pages: Vec<super::federated_entry_service::HostContinuation>,
+    ) -> Self {
+        self.host_pages = pages;
         self
     }
 

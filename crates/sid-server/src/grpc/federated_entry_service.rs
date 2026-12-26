@@ -49,11 +49,6 @@ pub struct FederatedEntryServiceImpl {
     /// Accepts the presentation of an identity the organization did not
     /// issue.
     identities: Arc<dyn PresentedIdentities>,
-    /// Pages of the host composition an entry may also return to.
-    hosts: Vec<HostContinuation>,
-    /// Where this installation's console is placed now, when an entry may
-    /// return to its pages.
-    console: Option<Arc<sid::web_settings::WebSettingsAdmin>>,
     /// The issuer's sign-in page, where a return owing the account's own
     /// factor completes it.
     sign_in_page: Option<Arc<dyn super::oidc_provider_service::SignInPage>>,
@@ -79,14 +74,15 @@ pub struct HostContinuation {
     pub parameter: &'static str,
 }
 
-/// Where an entry returns the browser once it has signed in.
-enum Continuation {
+/// Where a sign-in returns the browser once it has signed in.
+pub(crate) enum Continuation {
     /// A kept authorization request at the issuer's own authorization
     /// endpoint: the login requirements of its application, `client_id`,
     /// decide the sign-in.
     Authorization { url: url::Url, client_id: String },
-    /// A registered page of the host composition at the issuer: the
-    /// organization's login requirements decide the sign-in.
+    /// A registered page of the host composition at the issuer, or a page of
+    /// the installation's console: the organization's login requirements
+    /// decide the sign-in.
     Host(url::Url),
 }
 
@@ -140,8 +136,6 @@ impl FederatedEntryServiceImpl {
             storage,
             auth,
             identities,
-            hosts: Vec::new(),
-            console: None,
             sign_in_page: None,
             site: None,
         }
@@ -167,41 +161,20 @@ impl FederatedEntryServiceImpl {
         self
     }
 
-    /// The entry also returning to the host's pages `hosts`.
-    #[must_use]
-    pub fn with_host_continuations(mut self, hosts: Vec<HostContinuation>) -> Self {
-        self.hosts = hosts;
-        self
-    }
-
-    /// The entry also returning to the pages of the console where `web`
-    /// places it, read on every step: a console moved meanwhile is returned
-    /// to only at its new address.
-    #[must_use]
-    pub fn with_console(mut self, web: Arc<sid::web_settings::WebSettingsAdmin>) -> Self {
-        self.console = Some(web);
-        self
-    }
-
-    /// `rd` as a continuation at `issuer_url` (see [`continuation_at`]), or
-    /// a page of this installation's console, which the organization's login
-    /// requirements decide as a host page.
+    /// `rd` as a continuation at `issuer_url`, as the sign-in page's context
+    /// decides it too ([`AuthServiceImpl::continuation_of`]).
     async fn continuation_of(
         &self,
         issuer_url: &str,
         rd: &str,
     ) -> Result<Option<Continuation>, ConsoleUnread> {
-        if let Some(continuation) = continuation_at(issuer_url, rd, &self.hosts) {
-            return Ok(Some(continuation));
-        }
-        let (Some(web), Ok(rd)) = (&self.console, url::Url::parse(rd)) else {
-            return Ok(None);
-        };
-        let placed = web.recent().await.map_err(|e| {
-            warn!(error = %e, "console placement unreadable");
-            ConsoleUnread
-        })?;
-        Ok(console_page(&placed.console_url, &rd).then_some(Continuation::Host(rd)))
+        self.auth
+            .continuation_of(issuer_url, rd)
+            .await
+            .map_err(|e| {
+                warn!(error = %e, "console placement unreadable");
+                ConsoleUnread
+            })
     }
 
     /// The step at the installation issuer `issuer_handle` names, through
@@ -750,9 +723,13 @@ fn return_target(
 
 /// `rd` as a continuation at `issuer_url`: a kept authorization request at
 /// its own authorization endpoint naming one application, or one of the
-/// host's pages `hosts` addressed by its one parameter; else `None`: the
-/// entry never returns the browser anywhere else.
-fn continuation_at(issuer_url: &str, rd: &str, hosts: &[HostContinuation]) -> Option<Continuation> {
+/// host's pages `hosts` addressed by its one parameter; else `None`: a
+/// sign-in never returns the browser anywhere else.
+pub(crate) fn continuation_at(
+    issuer_url: &str,
+    rd: &str,
+    hosts: &[HostContinuation],
+) -> Option<Continuation> {
     let rd = url::Url::parse(rd).ok()?;
     let at = |path: &str| {
         url::Url::parse(&format!("{issuer_url}{path}")).is_ok_and(|endpoint| {
