@@ -24,16 +24,10 @@ use sid_keys::KeyManager;
 use sid_plugin::StorageBackend;
 use sid_proto::sid::v1::StartFederatedEntryRequest;
 use sid_proto::sid::v1::federated_entry_service_server::FederatedEntryService;
-use sid_server::grpc::federated_entry_service::{FederatedEntryServiceImpl, HostContinuation};
+use sid_server::grpc::federated_entry_service::FederatedEntryServiceImpl;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tonic::Request;
 use uuid::Uuid;
-
-/// The host page an entry continues: `<issuer>/host?r=<value>`.
-const HOST: HostContinuation = HostContinuation {
-    path: "/host",
-    parameter: "r",
-};
 
 /// An issuer answering only its discovery, at a local address.
 async fn issuer() -> String {
@@ -198,7 +192,6 @@ async fn installed(enrolled: bool) -> Installed {
         });
     let svc =
         FederatedEntryServiceImpl::new(entries, connections, storage.clone(), auth, recipient)
-            .with_host_continuations(vec![HOST])
             .with_site(site);
     let _ = test_revocation();
     Installed {
@@ -267,7 +260,9 @@ impl Installed {
                 connection: connection.to_string(),
                 rd: format!(
                     "{}{}?{}=next",
-                    self.issuer.canonical_url, HOST.path, HOST.parameter
+                    self.issuer.canonical_url,
+                    common::HOST_PAGE.path,
+                    common::HOST_PAGE.parameter
                 ),
             }))
             .await

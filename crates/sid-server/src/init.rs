@@ -197,10 +197,6 @@ pub struct CeComponents {
     /// installation's store, or, set by the host before serving, the one
     /// with the signature checks its edition adds.
     pub identities: Arc<dyn sid_fed::recipient::PresentedIdentities>,
-    /// Pages of the host composition at each issuer that a federated entry
-    /// may return to, besides an application's authorization: none in CE,
-    /// set by the host before serving.
-    pub entry_continuations: Vec<crate::grpc::federated_entry_service::HostContinuation>,
     /// Emails requested sign-in links, when magic links are enabled.
     pub magic_link_mail: Option<Arc<sid::auth_mail::MagicLinkMail>>,
     /// Emails requested sign-in codes.
@@ -827,6 +823,10 @@ pub struct CeHost {
     /// The handlers of the work the host makes the installation owe, run by
     /// the installation's engine with its own.
     pub work_handlers: Vec<Arc<dyn sid_authn::work_runner::WorkHandler>>,
+    /// Pages of the host composition at each issuer that a sign-in may return
+    /// to, besides an application's authorization and the console: none in
+    /// CE.
+    pub entry_continuations: Vec<crate::grpc::federated_entry_service::HostContinuation>,
     /// The issuer the host registered for this installation when it
     /// prepared it: the open serves that stored issuer and its organization
     /// only, and refuses rather than create one. None provisions the base
@@ -1777,7 +1777,8 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
     // there directly and is returned to.
     let auth_svc = auth_svc
         .with_entry_connections(entry_connections.clone())
-        .with_console(web_settings.clone());
+        .with_console(web_settings.clone())
+        .with_host_continuations(host.entry_continuations);
     let auth_svc = match host.local_sign_in {
         Some(admission) => auth_svc.with_local_sign_in_admission(admission),
         None => auth_svc,
@@ -2038,7 +2039,6 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
         entry_connections,
         shared_entry: host.shared_entry.clone(),
         identities,
-        entry_continuations: Vec::new(),
     })
 }
 
