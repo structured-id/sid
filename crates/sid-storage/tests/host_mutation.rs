@@ -16,7 +16,8 @@ use sid_core::models::{
     MutationContext, OperationCompletion, OperationKey, PasswordResetSession, PatId, PatStatus,
     PersonalAccessToken, Principal, PrincipalId, Profile, ProfileId, ProfileStatus,
     ProvisioningConnectorId, ProvisioningCredentialId, ResetSessionId, ResetSessionStatus,
-    RevocationReason, Session, SessionEnd, SessionId,
+    RevocationReason, Session, SessionEnd, SessionId, UpstreamIdentity, UpstreamIdentityId,
+    UpstreamProtocol, UpstreamProvider,
 };
 use sid_plugin::AuditLog;
 use sid_plugin::storage::StorageBackend;
@@ -76,7 +77,7 @@ trait HostRelease {
 }
 
 /// A Profile signed in both by a trusted issuer and with its own
-/// credential, holding a PAT and a consent.
+/// credential, holding a PAT, a consent and a linked upstream account.
 struct Holder {
     profile: ProfileId,
     principal: PrincipalId,
@@ -87,6 +88,7 @@ struct Holder {
     credential: CredentialId,
     consent: ConsentId,
     reset: ResetSessionId,
+    linked: UpstreamIdentityId,
 }
 
 impl Holder {
@@ -154,6 +156,26 @@ impl Holder {
                 .await
                 .unwrap()
         );
+        let provider = UpstreamProvider::new(
+            format!("idp-{}", Uuid::now_v7().simple()),
+            UpstreamProtocol::Oidc,
+            "client",
+            sid_keys::EncryptedField {
+                ciphertext: vec![7; 32],
+                nonce: [3; 12],
+                key_version: 1,
+                context: "upstream:test".into(),
+            },
+        );
+        storage
+            .create_upstream_provider(&provider, audit("provider"))
+            .await
+            .unwrap();
+        let linked = UpstreamIdentity::new(profile.id, provider.id, Uuid::now_v7().to_string());
+        storage
+            .create_upstream_identity(&linked, audit("linked"))
+            .await
+            .unwrap();
         Self {
             profile: profile.id,
             principal: principal.id,
@@ -164,12 +186,13 @@ impl Holder {
             credential: credential.id,
             consent: consent.id,
             reset: reset.id,
+            linked: linked.id,
         }
     }
 
     /// Whether its principal, federated, granted and local sessions stand,
-    /// and whether its PAT, credential, consent and verified password reset
-    /// are all usable; the four change together or not at all.
+    /// and whether its PAT, credential, consent, verified password reset and
+    /// upstream link are all usable; they change together or not at all.
     async fn standing(&self, storage: &dyn StorageBackend) -> [bool; 5] {
         let session = async |id| storage.get_session(id).await.unwrap().is_some();
         let own = [
@@ -194,6 +217,12 @@ impl Holder {
                 .unwrap()
                 .status
                 == ResetSessionStatus::Verified,
+            storage
+                .list_upstream_identities_by_profile(self.profile)
+                .await
+                .unwrap()
+                .iter()
+                .any(|i| i.id == self.linked),
         ];
         assert!(own.iter().all(|active| *active == own[0]), "{own:?}");
         [

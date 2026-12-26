@@ -334,6 +334,26 @@ impl SqliteBackend {
                     ));
                 }
             }
+            (Some(sid_core::models::SignInProof::UpstreamLink(link)), _) => {
+                let current: Option<i64> = sqlx::query_scalar(
+                    "SELECT 1 FROM upstream_identities
+                     WHERE id = ? AND profile_id = ? AND provider_id = ?
+                       AND upstream_subject = ?",
+                )
+                .bind(link.link.0)
+                .bind(session.profile_id)
+                .bind(link.provider)
+                .bind(&link.subject)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(storage)?;
+                if link.profile != session.profile_id || current.is_none() {
+                    return Err(SidError::Fenced(
+                        "the upstream link the sign-in resolved was removed before its session"
+                            .into(),
+                    ));
+                }
+            }
             (_, Some((fence, kept))) => {
                 let current: Option<i64> = sqlx::query_scalar(
                     "SELECT 1 FROM principals

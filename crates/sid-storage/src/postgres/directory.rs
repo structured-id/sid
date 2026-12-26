@@ -445,9 +445,11 @@ impl PostgresBackend {
     }
 
     /// End, in a host's own transaction, everything the user of `profile_id`
-    /// holds: its sessions, PATs, credentials and consents, with the reset
-    /// and sign-in links already issued. The Profile and its status stay, so
-    /// another user can enroll in it. What each ended session owes under
+    /// holds: its sessions, PATs, credentials and consents, its links to
+    /// upstream accounts, and the reset and sign-in links already issued; a
+    /// sign-in that resolved the Profile before commits no session. The
+    /// Profile, its status and its login names stay, so another user can
+    /// enroll in it. What each ended session owes under
     /// `end` is added to `ctx`, which the host finalizes the transaction
     /// with; the returned sessions' access tokens stop once the host revokes
     /// them in the revocation cache.
@@ -465,6 +467,13 @@ impl PostgresBackend {
             .execute(&mut **tx)
             .await
             .map_err(storage("lock profile"))?;
+        // The next user is another one: the accounts this one linked are not
+        // theirs. A revocation that hands the Profile to nobody keeps them.
+        sqlx::query("DELETE FROM upstream_identities WHERE profile_id = $1")
+            .bind(profile_id)
+            .execute(&mut **tx)
+            .await
+            .map_err(storage("remove upstream links"))?;
         revoke_access(tx, profile_id, end, revoked_by, ctx).await
     }
 }
@@ -488,7 +497,7 @@ pub(super) async fn revoke_access(
     .await
     .map_err(storage("revoke credentials"))?
     .rows_affected();
-    end_issued_links(tx, profile_id).await?;
+    end_issued_proofs(tx, profile_id).await?;
     let consents = super::revoke_consents_in(tx, profile_id).await?;
     Ok(ProfileRevocation {
         sessions,
@@ -499,8 +508,9 @@ pub(super) async fn revoke_access(
 }
 
 /// End the resets of `profile_id` not completed yet and the unused sign-in
-/// links to its login addresses; neither is mailed again.
-async fn end_issued_links(tx: &mut Tx<'_>, profile_id: ProfileId) -> SidResult<()> {
+/// links to its login addresses, neither mailed again, and what was proved
+/// under the current assignments of its login names, which stay.
+async fn end_issued_proofs(tx: &mut Tx<'_>, profile_id: ProfileId) -> SidResult<()> {
     sqlx::query(
         "UPDATE password_reset_sessions SET status = 'expired', sealed_token = ''::bytea
          WHERE profile_id = $1 AND status IN ('pending', 'verified')",
@@ -520,6 +530,16 @@ async fn end_issued_links(tx: &mut Tx<'_>, profile_id: ProfileId) -> SidResult<(
     .execute(&mut **tx)
     .await
     .map_err(storage("end sign-in links"))?;
+    // A code mailed, or a sign-in that resolved the Profile, under an
+    // assignment read before commits no session under this one.
+    sqlx::query(
+        "UPDATE principals SET assignment_revision = assignment_revision + 1, updated_at = NOW()
+         WHERE assigned_profile_id = $1",
+    )
+    .bind(profile_id)
+    .execute(&mut **tx)
+    .await
+    .map_err(storage("advance assignments"))?;
     Ok(())
 }
 

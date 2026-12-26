@@ -621,6 +621,25 @@ fn hold_proof(tx: &Statements<'_>, profile: ProfileId, proof: SignInProof<'_>) -
             )?,
             "the credential the sign-in proved changed before its session",
         ),
+        SignInProof::UpstreamLink(link) => {
+            let refusal = "the upstream link the sign-in resolved was removed before its session";
+            if link.profile != profile {
+                return Err(SidError::Fenced(refusal.into()));
+            }
+            (
+                tx.run(
+                    "MATCH (i:SidUpstreamIdentity) WHERE i.id = $id AND i.profile_id = $profile
+                       AND i.provider_id = $provider AND i.upstream_subject = $subject
+                     RETURN id(i) AS node",
+                    Params::default()
+                        .with("id", uuid(&link.link.0))
+                        .with("profile", profile_value(profile))
+                        .with("provider", Value::Binary(link.provider.as_bytes().to_vec()))
+                        .with("subject", Value::String(link.subject.clone())),
+                )?,
+                refusal,
+            )
+        }
         SignInProof::Assignment(_) | SignInProof::Reference { .. } => {
             let Some((fence, kept)) = proof.assignment() else {
                 return Err(SidError::Internal(
@@ -1538,6 +1557,7 @@ impl CoordinodeBackend {
             let credentials = super::credential::revoke_credentials_in(tx, stored.id)?;
             super::reset::end_open_resets(tx, stored.id)?;
             super::lifecycle::end_unused_links(tx, stored.id)?;
+            super::principal::advance_assignments(tx, stored.id)?;
             let consents = super::consent::revoke_consents_in(tx, stored.id)?;
             let revocation = sid_core::models::ProfileRevocation {
                 sessions,
@@ -2056,6 +2076,7 @@ fn insert_stored_generation(tx: &Statements<'_>, stored: &StoredNativeGeneration
 /// A sign-in proof the transaction keeps across its runs.
 enum OwnedProof {
     Credential(sid_core::models::CredentialFence),
+    UpstreamLink(sid_core::models::UpstreamLinkFence),
     Assignment(sid_core::models::PrincipalAssignmentFence),
     Reference(
         sid_core::models::PrincipalAssignmentFence,
@@ -2067,6 +2088,7 @@ impl From<SignInProof<'_>> for OwnedProof {
     fn from(proof: SignInProof<'_>) -> Self {
         match proof {
             SignInProof::Credential(fence) => Self::Credential(fence.clone()),
+            SignInProof::UpstreamLink(link) => Self::UpstreamLink(link.clone()),
             SignInProof::Assignment(fence) => Self::Assignment(fence),
             SignInProof::Reference { assignment, kept } => {
                 Self::Reference(assignment, kept.clone())
@@ -2079,6 +2101,7 @@ impl OwnedProof {
     fn borrow(&self) -> SignInProof<'_> {
         match self {
             Self::Credential(fence) => SignInProof::Credential(fence),
+            Self::UpstreamLink(link) => SignInProof::UpstreamLink(link),
             Self::Assignment(fence) => SignInProof::Assignment(*fence),
             Self::Reference(assignment, kept) => SignInProof::Reference {
                 assignment: *assignment,

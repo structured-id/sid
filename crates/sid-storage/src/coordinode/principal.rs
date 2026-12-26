@@ -366,6 +366,20 @@ pub(super) fn unbind(tx: &Statements<'_>, id: PrincipalId, holder: ProfileId) ->
     Ok(true)
 }
 
+/// Advance in `tx` the assignments of `holder`'s login names, which stay: a
+/// code mailed, or a sign-in that resolved the Profile, under one read before
+/// commits no session.
+pub(super) fn advance_assignments(tx: &Statements<'_>, holder: ProfileId) -> SidResult<()> {
+    tx.run(
+        "MATCH (p:SidPrincipal) WHERE p.assigned_profile_id = $holder
+         SET p.assignment_revision = p.assignment_revision + 1, p.updated_at = $now",
+        Params::default()
+            .with("holder", profile_value(holder))
+            .with("now", time(jiff::Timestamp::now())),
+    )?;
+    Ok(())
+}
+
 /// The principals `holder` claims, as it holds each, oldest claim first.
 pub(super) fn held_by(tx: &Statements<'_>, holder: ProfileId) -> SidResult<Vec<Principal>> {
     let rows = tx.run(

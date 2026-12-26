@@ -201,7 +201,7 @@ async fn test_verify_otp_success_consumes_the_code() {
         .await
         .unwrap()
     {
-        OtpVerifyResult::Success { target } => assert_eq!(target, "alice@example.com"),
+        OtpVerifyResult::Success { target, .. } => assert_eq!(target, "alice@example.com"),
         other => panic!("expected Success, got {other:?}"),
     }
     assert!(matches!(
@@ -986,6 +986,59 @@ async fn resent_code_replaces_the_current_one() {
             .unwrap(),
         OtpVerifyResult::Success { .. }
     ));
+}
+
+/// The assignment an account's code was requested under is answered with the
+/// code's one success, also after a resend, which goes to the same mailbox.
+/// Bug prevented: a resend renewing the assignment of a code requested before
+/// the account changed hands.
+#[tokio::test]
+async fn a_resent_code_keeps_the_assignment_of_its_request() {
+    let store = store().await;
+    let service = replica(&store);
+    let assignment = PrincipalAssignmentFence {
+        principal: sid_core::models::PrincipalId::new(),
+        profile: sid_core::models::ProfileId::generate(),
+        revision: 4,
+    };
+    let (result, _) = service
+        .request_otp(
+            OtpPurpose::SignIn,
+            "key@example.com",
+            CodeDestination::Account {
+                mailbox: "Box@example.com",
+                assignment,
+            },
+        )
+        .await
+        .unwrap();
+    owed_mails(&store).await;
+    let (_, code) = service
+        .resend_otp(OtpPurpose::SignIn, &result.session_id)
+        .await
+        .unwrap()
+        .expect("the session is live");
+    let issue = issue_of(&owed_mails(&store).await[0]);
+    let pending = service
+        .pending_delivery(result.session_id, issue, Timestamp::now())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(pending.destination, "Box@example.com");
+    match service
+        .verify_otp(OtpPurpose::SignIn, &result.session_id, &code)
+        .await
+        .unwrap()
+    {
+        OtpVerifyResult::Success {
+            target,
+            assignment: kept,
+        } => {
+            assert_eq!(target, "key@example.com");
+            assert_eq!(kept, Some(assignment));
+        }
+        other => panic!("{other:?}"),
+    }
 }
 
 /// A resend counts as a request against its address's limit.

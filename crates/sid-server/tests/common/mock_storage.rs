@@ -1523,6 +1523,12 @@ impl MockStorageInner {
                     ));
                 }
             }
+            // This double keeps no upstream links: none is current.
+            (Some(sid_core::models::SignInProof::UpstreamLink(_)), _) => {
+                return Err(sid_core::Error::Fenced(
+                    "the upstream link the sign-in resolved was removed before its session".into(),
+                ));
+            }
             (_, Some((fence, kept))) => {
                 let current = fence.profile == session.profile_id
                     && self.claims(fence.principal).any(|p| {

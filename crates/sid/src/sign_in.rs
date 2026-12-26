@@ -43,7 +43,7 @@ use sid_core::models::session::AuthLevel;
 use sid_core::models::{
     ActorFence, AuditEntry, Credential, CredentialData, CredentialFence, MutationContext,
     OperationCompletion, OperationKey, PrincipalAssignmentFence, Profile, ProfileId, Session,
-    SessionEnd, SessionId, SignInProof,
+    SessionEnd, SessionId, SignInProof, UpstreamLinkFence,
 };
 use sid_ids::OpaqueLoginId;
 use sid_plugin::CredentialStore;
@@ -65,8 +65,8 @@ pub enum SignInError {
     /// The sign-in rules refused it, or ask for something first.
     #[error("sign-in refused: {0:?}")]
     Rules(SignInRefusal),
-    /// The credential it proved or the login policy it was admitted under
-    /// changed before the session committed, or the pending context it
+    /// The credential, upstream link or assignment it proved, or the login
+    /// policy it was admitted under, changed before the session committed, or the pending context it
     /// completes ended: it completes nothing and is started again.
     #[error("the sign-in's proof or policy changed")]
     Fenced,
@@ -143,6 +143,25 @@ fn factor_failure(e: FactorError) -> SignInError {
 pub struct AttemptContext<'a> {
     pub captcha_pass: Option<&'a str>,
     pub user_agent: Option<&'a str>,
+}
+
+/// What a first factor proved, as the sign-in read it: its session, or what
+/// its pending context completes into, commits only while that still holds.
+#[derive(Debug, Clone, Copy)]
+pub enum ProvedFirstFactor<'a> {
+    /// A credential the account holds.
+    Credential(&'a CredentialFence),
+    /// The link of the account an upstream provider verified.
+    UpstreamLink(&'a UpstreamLinkFence),
+}
+
+impl<'a> ProvedFirstFactor<'a> {
+    fn proof(self) -> SignInProof<'a> {
+        match self {
+            Self::Credential(fence) => SignInProof::Credential(fence),
+            Self::UpstreamLink(link) => SignInProof::UpstreamLink(link),
+        }
+    }
 }
 
 /// How a full sign-in authenticated.
@@ -954,6 +973,32 @@ impl SignIn {
         Ok(resolve_handle(self.shared.storage.as_ref(), &handle).await?)
     }
 
+    /// The account [`Self::resolve_profile`] finds, with the assignment that
+    /// routed `identifier` to it, for a sign-in that commits only under that
+    /// assignment.
+    pub async fn resolve_assigned(
+        &self,
+        identifier: &str,
+    ) -> Result<Option<(Profile, PrincipalAssignmentFence)>, SignInError> {
+        let handle = sid_authn::normalize::normalize_principal(identifier)
+            .map_err(|e| SignInError::InvalidIdentifier(e.to_string()))?;
+        let storage = self.shared.storage.as_ref();
+        // Read before the account it routes to: an assignment that changes in
+        // between is refused at the commit, never taken for the one resolved.
+        let assignment = storage
+            .get_principal_by_value(
+                handle.principal_type.to_principal_type(),
+                &handle.normalized,
+            )
+            .await?
+            .as_ref()
+            .and_then(PrincipalAssignmentFence::of);
+        let profile = resolve_handle(storage, &handle).await?;
+        Ok(profile
+            .zip(assignment)
+            .filter(|(profile, assignment)| assignment.profile == profile.id))
+    }
+
     /// The OPAQUE password file of `credential`, opened, with its curve and
     /// setup, and
     /// the credential's data as the store holds it afterwards.
@@ -1020,7 +1065,7 @@ impl SignIn {
         profile: &Profile,
         client: CeremonyClient,
         native_key: Option<&str>,
-        proved_by: Option<&CredentialFence>,
+        proved_by: Option<ProvedFirstFactor<'_>>,
         decision: FirstFactor<ProfileId>,
     ) -> Result<FirstFactorSignedIn, SignInError> {
         match decision {
@@ -1030,7 +1075,7 @@ impl SignIn {
                     admitted,
                     client,
                     native_key,
-                    proved_by.map(SignInProof::Credential),
+                    proved_by.map(ProvedFirstFactor::proof),
                     None,
                 )
                 .await?,
@@ -1050,11 +1095,24 @@ impl SignIn {
                 // Kept for as long as the context lives, with the step-up the
                 // decision owes; a completion that finds none completes
                 // nothing.
-                let kept = self
-                    .shared
-                    .first_factor_proofs
-                    .keep(&session, proved_by, requires_anomaly_step_up)
-                    .await?;
+                let proofs = &self.shared.first_factor_proofs;
+                let kept = match proved_by {
+                    Some(ProvedFirstFactor::UpstreamLink(link)) => {
+                        proofs
+                            .keep_upstream(&session, link, requires_anomaly_step_up)
+                            .await?
+                    }
+                    Some(ProvedFirstFactor::Credential(fence)) => {
+                        proofs
+                            .keep(&session, Some(fence), requires_anomaly_step_up)
+                            .await?
+                    }
+                    None => {
+                        proofs
+                            .keep(&session, None, requires_anomaly_step_up)
+                            .await?
+                    }
+                };
                 if !kept {
                     return Err(SignInError::Expired);
                 }
@@ -1063,7 +1121,7 @@ impl SignIn {
                         profile,
                         session,
                         client,
-                        proved_by.map(SignInProof::Credential),
+                        proved_by.map(ProvedFirstFactor::proof),
                         fence,
                         None,
                     )

@@ -36,10 +36,11 @@ pub trait GrantStore: Send + Sync {
     /// against its change: a credential still active with the fence's data
     /// (a sign-in whose credential a reset replaced meanwhile gets
     /// `Error::Fenced` and stores nothing; a reset committing after the
-    /// session ends it through its own revocation), or a principal still
-    /// assigned to the session's owner at the fence's revision. A store that
-    /// keeps no principals of its owners refuses an assignment proof with
-    /// `Error::Fenced`, never ignores it.
+    /// session ends it through its own revocation), an upstream account still
+    /// linked to the session's owner by the fence's link, or a principal
+    /// still assigned to that owner at the fence's revision. A store that
+    /// keeps no upstream links or principals of its owners refuses such a
+    /// proof with `Error::Fenced`, never ignores it.
     ///
     /// Returns the list of evicted session IDs (empty if under limit or unlimited).
     async fn create_session_atomic(

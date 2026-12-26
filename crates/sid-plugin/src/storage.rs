@@ -806,9 +806,12 @@ pub trait StorageBackend:
     /// `end`, and revoke its active PATs (by `revoked_by`), its active
     /// credentials and its active consents with their claim grants. Its open
     /// password resets and the unused links mailed to its login addresses
-    /// end too: none issued before signs in or sets a password after. Revoked
-    /// records are kept by status, never erased. The audit and the work in
-    /// `ctx` commit with it; nothing changes when any part fails. `None`,
+    /// end too: none issued before signs in or sets a password after. The
+    /// assignments of its login names stay, at their next revision: a code
+    /// mailed, or a sign-in that resolved the profile, before it commits no
+    /// session after. Revoked records are kept by status, never erased, and
+    /// its links to upstream accounts stay. The audit and the work in `ctx`
+    /// commit with it; nothing changes when any part fails. `None`,
     /// writing nothing, when the profile is gone or changed since it was read.
     async fn revoke_profile(
         &self,

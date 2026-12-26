@@ -1204,7 +1204,7 @@ impl ImportedPasswordUpgrades {
                     context,
                 },
                 None,
-                Some(&CredentialFence {
+                crate::sign_in::ProvedFirstFactor::Credential(&CredentialFence {
                     id: credential.id,
                     data: credential.data.clone(),
                 }),

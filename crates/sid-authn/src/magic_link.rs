@@ -23,8 +23,8 @@ use argon2::{
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use rand::TryRng;
 use sid_core::models::{
-    MAGIC_LINK_EMAIL_KIND, MAGIC_LINK_RATE_LIMIT_MAX, MagicLinkSession, NewWork, WorkKind,
-    magic_link_sealing_context,
+    MAGIC_LINK_EMAIL_KIND, MAGIC_LINK_RATE_LIMIT_MAX, MagicLinkSession, NewWork,
+    PrincipalAssignmentFence, PrincipalType, WorkKind, magic_link_sealing_context,
 };
 use sid_plugin::StorageBackend;
 use std::sync::Arc;
@@ -52,6 +52,9 @@ pub enum MagicLinkVerifyResult {
     Success {
         /// The email that was verified.
         email: String,
+        /// The assignment that routed the email to its account before the
+        /// link was consumed: a sign-in by the link commits only under it.
+        assignment: Option<PrincipalAssignmentFence>,
     },
     /// Token was invalid.
     InvalidToken,
@@ -217,6 +220,17 @@ impl MagicLinkService {
             return Ok(MagicLinkVerifyResult::InvalidToken);
         }
 
+        // Read before the link is consumed: a revocation consumes the unused
+        // links and advances the assignment together, so one committing in
+        // between ends either the link or the assignment read here.
+        let assignment = self
+            .storage
+            .get_principal_by_value(PrincipalType::Email, &session.email)
+            .await
+            .map_err(|e| MagicLinkError::Internal(e.to_string()))?
+            .as_ref()
+            .and_then(PrincipalAssignmentFence::of);
+
         // Atomically consume — prevents TOCTOU race between check and consume.
         // Only one instance wins; others get None (already consumed).
         let audit = sid_core::models::MutationContext::from(sid_core::models::AuditEntry::system(
@@ -232,6 +246,7 @@ impl MagicLinkService {
         Ok(match consumed {
             Some(consumed_session) => MagicLinkVerifyResult::Success {
                 email: consumed_session.email,
+                assignment,
             },
             // Another instance consumed it between our read and this atomic consume
             None => MagicLinkVerifyResult::AlreadyConsumed,

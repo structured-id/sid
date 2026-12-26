@@ -1490,6 +1490,7 @@ mod grant_store {
         a_pending_completion_binds_its_passkey_only_with_its_session,
         a_login_policy_fence_is_never_ignored,
         an_assignment_proof_is_never_ignored,
+        an_upstream_link_proof_is_never_ignored,
         a_session_commits_only_under_its_current_assignment,
         a_reference_session_commits_only_while_its_snapshot_holds,
         session_refused_after_its_password_changed,

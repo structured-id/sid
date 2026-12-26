@@ -702,7 +702,7 @@ async fn pending_context_keeps_first_factor_proof() {
             &profile,
             CeremonyClient::Native,
             None,
-            Some(&fence),
+            Some(ProvedFirstFactor::Credential(&fence)),
             decision,
         )
         .await

@@ -812,6 +812,13 @@ pub async fn issue_code(
     storage: &Arc<dyn StorageBackend>,
     address: &str,
 ) -> (sid_authn::otp::OtpRequestResult, String) {
+    let assignment = storage
+        .get_principal_by_value(sid_core::models::PrincipalType::Email, address)
+        .await
+        .unwrap()
+        .as_ref()
+        .and_then(sid_core::models::PrincipalAssignmentFence::of)
+        .expect("the address is an account's login name");
     sid_authn::otp::OtpService::new(
         storage.clone(),
         sid_authn::otp::CodeDelivery {
@@ -821,7 +828,10 @@ pub async fn issue_code(
     .request_otp(
         sid_authn::otp::OtpPurpose::SignIn,
         address,
-        sid_authn::otp::CodeDestination::Email(address),
+        sid_authn::otp::CodeDestination::Account {
+            mailbox: address,
+            assignment,
+        },
     )
     .await
     .expect("issue a sign-in code")

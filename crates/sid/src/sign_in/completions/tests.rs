@@ -38,6 +38,79 @@ fn assignment_of(profile: ProfileId) -> PrincipalAssignmentFence {
     }
 }
 
+/// An outside account linked to `profile`, as a sign-in reads its link.
+async fn linked(
+    storage: &sid_storage::sqlite::SqliteBackend,
+    profile: ProfileId,
+) -> UpstreamLinkFence {
+    use sid_core::models::{AuditEntry, UpstreamIdentity, UpstreamProtocol, UpstreamProvider};
+    let provider = UpstreamProvider::new(
+        "idp",
+        UpstreamProtocol::Oidc,
+        "client",
+        sid_keys::EncryptedField {
+            ciphertext: vec![7; 32],
+            nonce: [3; 12],
+            key_version: 1,
+            context: "upstream:test".into(),
+        },
+    );
+    let ctx = || AuditEntry::system("test", "link").into();
+    storage
+        .create_upstream_provider(&provider, ctx())
+        .await
+        .unwrap();
+    let link = UpstreamIdentity::new(profile, provider.id, "outside-account");
+    storage
+        .create_upstream_identity(&link, ctx())
+        .await
+        .unwrap();
+    UpstreamLinkFence::of(&link)
+}
+
+// An upstream sign-in whose link was removed after it was read signs nobody
+// in, and a pending context keeps the link it was started by, so its
+// completion commits under it too. Bug prevented: an outside account signing
+// in once more after it was unlinked.
+#[tokio::test]
+async fn upstream_sign_in_ends_with_its_link() {
+    use crate::test_support::stored_credential;
+    use sid_core::models::{AuditEntry, CredentialType};
+    let storage = storage().await;
+    let sign_in = sign_in(storage.clone());
+    let id = stored_profile(storage.as_ref(), "ivan").await;
+    let profile = storage.get_profile(id).await.unwrap().unwrap();
+    let link = linked(&storage, id).await;
+    stored_credential(storage.as_ref(), id, CredentialType::Totp).await;
+
+    let started = sign_in
+        .upstream_sign_in(&fixed_policy(), &profile, &link, browser())
+        .await
+        .unwrap();
+    let pending = storage
+        .get_session(started.signed_in.session_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(pending.awaits_second_factor());
+    let kept = sign_in.first_factor_fence(&pending).await.unwrap();
+    assert!(matches!(kept, Some(FirstFactorFence::UpstreamLink(ref l)) if *l == link));
+
+    storage
+        .delete_upstream_identity(link.link, AuditEntry::system("test", "unlink").into())
+        .await
+        .unwrap();
+    let refused = sign_in
+        .upstream_sign_in(&fixed_policy(), &profile, &link, browser())
+        .await;
+    assert!(
+        matches!(refused, Err(SignInError::Fenced)),
+        "{:?}",
+        refused.err()
+    );
+    assert_eq!(storage.list_sessions(&id).await.unwrap().len(), 1);
+}
+
 // An upstream sign-in records the provider's verification as basic
 // assurance without an `amr` method SID did not verify, from the browser's
 // address, and delivers the IdP session cookie.
@@ -48,8 +121,9 @@ async fn upstream_sign_in_stores_a_basic_session_without_amr() {
     let id = stored_profile(storage.as_ref(), "alice").await;
     let profile = storage.get_profile(id).await.unwrap().unwrap();
 
+    let link = linked(&storage, id).await;
     let completed = sign_in
-        .upstream_sign_in(&fixed_policy(), &profile, browser())
+        .upstream_sign_in(&fixed_policy(), &profile, &link, browser())
         .await
         .unwrap();
     assert!(completed.second_factors.is_empty());
@@ -98,8 +172,9 @@ async fn upstream_sign_in_of_a_protected_account_awaits_its_second_factor() {
         .await
         .unwrap();
 
+    let link = linked(&storage, id).await;
     let pending = sign_in
-        .upstream_sign_in(&fixed_policy(), &profile, browser())
+        .upstream_sign_in(&fixed_policy(), &profile, &link, browser())
         .await
         .expect("the pending context, not a refusal");
 
@@ -215,8 +290,9 @@ async fn a_policy_written_before_the_commit_decides_the_sign_in_again() {
     let profile = storage.get_profile(id).await.unwrap().unwrap();
     let policy = WrittenAfterRead::new(storage.clone(), 1).await;
 
+    let link = linked(&storage, id).await;
     let signed_in = sign_in
-        .upstream_sign_in(&policy, &profile, browser())
+        .upstream_sign_in(&policy, &profile, &link, browser())
         .await
         .expect("decided again under the policy written");
     assert!(
@@ -240,7 +316,10 @@ async fn a_policy_written_before_the_commit_refuses_with_its_own_reason() {
     let policy = WrittenAfterRead::new(storage.clone(), 1).await;
     *policy.then_require.lock().unwrap() = Some("hwk".to_string());
 
-    let refused = sign_in.upstream_sign_in(&policy, &profile, browser()).await;
+    let link = linked(&storage, id).await;
+    let refused = sign_in
+        .upstream_sign_in(&policy, &profile, &link, browser())
+        .await;
     assert!(
         matches!(
             refused,
@@ -264,7 +343,10 @@ async fn a_policy_written_twice_fences_the_sign_in() {
     let profile = storage.get_profile(id).await.unwrap().unwrap();
     let policy = WrittenAfterRead::new(storage.clone(), 2).await;
 
-    let refused = sign_in.upstream_sign_in(&policy, &profile, browser()).await;
+    let link = linked(&storage, id).await;
+    let refused = sign_in
+        .upstream_sign_in(&policy, &profile, &link, browser())
+        .await;
     assert!(
         matches!(refused, Err(SignInError::Fenced)),
         "{:?}",
@@ -283,8 +365,9 @@ async fn upstream_sign_in_refuses_a_suspended_account() {
     let mut profile = storage.get_profile(id).await.unwrap().unwrap();
     profile.status = ProfileStatus::Suspended;
 
+    let link = linked(&storage, id).await;
     let refused = sign_in
-        .upstream_sign_in(&fixed_policy(), &profile, browser())
+        .upstream_sign_in(&fixed_policy(), &profile, &link, browser())
         .await;
 
     assert!(matches!(refused, Err(SignInError::AuthenticationFailed)));

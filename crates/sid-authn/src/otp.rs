@@ -25,7 +25,7 @@ use argon2::{
 };
 use jiff::{RoundMode, SignedDuration, Timestamp, TimestampRound, Unit};
 use rand::RngExt;
-use sid_core::models::{NewWork, WorkKind};
+use sid_core::models::{NewWork, PrincipalAssignmentFence, WorkKind};
 use sid_plugin::CeremonyStateStore;
 use std::sync::Arc;
 use std::time::Duration;
@@ -99,6 +99,9 @@ pub enum OtpVerifyResult {
     Success {
         /// The target that was verified.
         target: String,
+        /// The assignment that routed the target to its account when the
+        /// code was requested ([`CodeDestination::Account`]).
+        assignment: Option<PrincipalAssignmentFence>,
     },
     /// Code was invalid.
     InvalidCode {
@@ -129,13 +132,48 @@ pub enum OtpError {
     Internal(String),
 }
 
-/// Where a requested code goes: the account's stored mailbox it was bound
-/// to, or nowhere for an address that routes to no account (its session and
-/// its unsent mail work exist only so that no answer tells the two apart).
+/// Where a requested code goes: a mailbox, the stored mailbox of the account
+/// the target routes to, or nowhere for an address that routes to no account
+/// (its session and its unsent mail work exist only so that no answer tells
+/// the two apart).
 #[derive(Debug, Clone, Copy)]
 pub enum CodeDestination<'a> {
+    /// A mailbox the code confirms: it proves the address alone.
     Email(&'a str),
+    /// The account's mailbox, with the assignment that routed the target to
+    /// it at the request: a sign-in by the code commits only under it.
+    Account {
+        mailbox: &'a str,
+        assignment: PrincipalAssignmentFence,
+    },
     None,
+}
+
+/// A destination as the code's session keeps it: a resent code goes to the
+/// same mailbox under the same assignment.
+#[derive(Default)]
+struct Bound {
+    to: Option<String>,
+    assignment: Option<PrincipalAssignmentFence>,
+}
+
+impl From<CodeDestination<'_>> for Bound {
+    fn from(destination: CodeDestination<'_>) -> Self {
+        match destination {
+            CodeDestination::Email(address) => Self {
+                to: Some(address.to_owned()),
+                assignment: None,
+            },
+            CodeDestination::Account {
+                mailbox,
+                assignment,
+            } => Self {
+                to: Some(mailbox.to_owned()),
+                assignment: Some(assignment),
+            },
+            CodeDestination::None => Self::default(),
+        }
+    }
 }
 
 /// How requested codes are owed their email: the keys sealing each code to
@@ -181,6 +219,8 @@ struct StoredOtpSession {
     /// The request limit key the session was requested under; its resends
     /// count against it too.
     limit: String,
+    /// The assignment that routed the target to its account at the request.
+    assignment: Option<PrincipalAssignmentFence>,
     expires_at: Timestamp,
     /// The current code's issue: a resent code gets a new one.
     issue: Uuid,
@@ -254,12 +294,8 @@ impl OtpService {
     ) -> Result<(OtpRequestResult, String), OtpError> {
         self.admit_request(target).await?;
         let session_id = Uuid::now_v7();
-        let destination = match destination {
-            CodeDestination::Email(address) => Some(address.to_string()),
-            CodeDestination::None => None,
-        };
         let (session, code) = self
-            .issue(purpose, session_id, target, target, destination)
+            .issue(purpose, session_id, target, target, destination.into())
             .await?;
         let data = serde_json::to_vec(&session).map_err(|e| OtpError::Internal(e.to_string()))?;
         let email = Self::email(session_id, &session);
@@ -302,12 +338,8 @@ impl OtpService {
         destination: CodeDestination<'_>,
         record: impl FnOnce(&OtpRequestResult) -> sid_core::models::MutationContext,
     ) -> Result<Issuance, OtpError> {
-        let destination = match destination {
-            CodeDestination::Email(address) => Some(address.to_string()),
-            CodeDestination::None => None,
-        };
         let (session, _code) = self
-            .issue(purpose, session_id, target, limit, destination)
+            .issue(purpose, session_id, target, limit, destination.into())
             .await?;
         let data = serde_json::to_vec(&session).map_err(|e| OtpError::Internal(e.to_string()))?;
         let requested = Self::requested(session_id);
@@ -392,10 +424,20 @@ impl OtpService {
         };
         let previous = &current.session;
         self.admit_request(&previous.limit).await?;
-        // The new code goes to the mailbox the request bound.
-        let to = self.open_delivery(*session_id, previous).await?.to;
+        // The new code goes to the mailbox the request bound, under the
+        // assignment that routed it then: a resend renews neither.
+        let bound = Bound {
+            to: self.open_delivery(*session_id, previous).await?.to,
+            assignment: previous.assignment,
+        };
         let (session, code) = self
-            .issue(purpose, *session_id, &previous.target, &previous.limit, to)
+            .issue(
+                purpose,
+                *session_id,
+                &previous.target,
+                &previous.limit,
+                bound,
+            )
             .await?;
         let data = serde_json::to_vec(&session).map_err(|e| OtpError::Internal(e.to_string()))?;
         let email = Self::email(*session_id, &session);
@@ -496,7 +538,7 @@ impl OtpService {
         session_id: Uuid,
         target: &str,
         limit: &str,
-        destination: Option<String>,
+        bound: Bound,
     ) -> Result<(StoredOtpSession, String), OtpError> {
         let code = generate_otp_code();
         let code_hash =
@@ -505,7 +547,7 @@ impl OtpService {
         let delivery = zeroize::Zeroizing::new(
             serde_json::to_vec(&Delivery {
                 code: code.clone(),
-                to: destination,
+                to: bound.to,
             })
             .map_err(|e| OtpError::Internal(format!("encode the delivery: {e}")))?,
         );
@@ -536,6 +578,7 @@ impl OtpService {
                 code_hash,
                 target: target.to_string(),
                 limit: limit.to_string(),
+                assignment: bound.assignment,
                 expires_at,
                 issue,
                 sealed_delivery,
@@ -670,6 +713,7 @@ impl OtpService {
         if self.end(&key, &read).await? {
             return Ok(OtpVerifyResult::Success {
                 target: read.session.target,
+                assignment: read.session.assignment,
             });
         }
         match self.live(&key).await? {

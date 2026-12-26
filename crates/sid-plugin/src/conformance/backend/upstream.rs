@@ -3,14 +3,17 @@
 //! a provider updated only over the revision it was read at, a login counted
 //! in place.
 
-use sid_core::models::{UpstreamIdentity, UpstreamLogin, UpstreamProtocol, UpstreamProvider};
+use sid_core::models::{
+    SignInProof, UpstreamIdentity, UpstreamLinkFence, UpstreamLogin, UpstreamProtocol,
+    UpstreamProvider,
+};
 use sid_keys::EncryptedField;
 use sid_plugin::storage::StorageBackend;
 use uuid::Uuid;
 
-use super::{create_test_profile, test_audit};
+use super::{create_test_profile, create_test_session, test_audit};
 
-fn provider() -> UpstreamProvider {
+pub(super) fn provider() -> UpstreamProvider {
     let secret = EncryptedField {
         ciphertext: vec![7; 32],
         nonce: [3; 12],
@@ -149,6 +152,64 @@ pub async fn test_upstream_identity_never_relinked(backend: &dyn StorageBackend)
         .unwrap()
         .expect("link stored");
     assert_eq!(stored.profile_id, owner.id);
+}
+
+/// A session proved by an upstream link commits only while that link stands:
+/// not for another profile, not once it was removed, and not when the account
+/// was linked anew since, which is another link that proves its own sign-in.
+/// Bug prevented: a sign-in that read a link signing in after its removal.
+pub async fn test_a_session_commits_only_under_its_upstream_link(backend: &dyn StorageBackend) {
+    let idp = provider();
+    backend
+        .create_upstream_provider(&idp, test_audit())
+        .await
+        .unwrap();
+    let owner = create_test_profile("upstream_proof");
+    let other = create_test_profile("upstream_proof_other");
+    backend.create_profile(&owner, test_audit()).await.unwrap();
+    backend.create_profile(&other, test_audit()).await.unwrap();
+    let subject = format!("sub-{}", Uuid::now_v7().simple());
+    let link = UpstreamIdentity::new(owner.id, idp.id, &subject);
+    backend
+        .create_upstream_identity(&link, test_audit())
+        .await
+        .unwrap();
+    let commits = async |profile, fence: &UpstreamLinkFence, limit| {
+        let session = create_test_session(profile);
+        let proof = Some(SignInProof::UpstreamLink(fence));
+        let committed = match backend
+            .create_session_atomic(&session, limit, proof, test_audit())
+            .await
+        {
+            Ok(_) => true,
+            Err(sid_core::Error::Fenced(_)) => false,
+            Err(e) => panic!("{e:?}"),
+        };
+        let stored = backend.get_session(session.id).await.unwrap().is_some();
+        assert_eq!(stored, committed, "a refused session is not stored");
+        committed
+    };
+
+    let fence = UpstreamLinkFence::of(&link);
+    for limit in [0, 5] {
+        assert!(commits(owner.id, &fence, limit).await, "limit {limit}");
+        assert!(!commits(other.id, &fence, limit).await, "limit {limit}");
+    }
+
+    backend
+        .delete_upstream_identity(link.id, test_audit())
+        .await
+        .unwrap();
+    for limit in [0, 5] {
+        assert!(!commits(owner.id, &fence, limit).await, "limit {limit}");
+    }
+    let anew = UpstreamIdentity::new(owner.id, idp.id, &subject);
+    backend
+        .create_upstream_identity(&anew, test_audit())
+        .await
+        .unwrap();
+    assert!(!commits(owner.id, &fence, 0).await);
+    assert!(commits(owner.id, &UpstreamLinkFence::of(&anew), 0).await);
 }
 
 /// Concurrent logins through one link are all counted; a removed link

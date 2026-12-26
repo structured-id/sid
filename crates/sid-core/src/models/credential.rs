@@ -103,10 +103,35 @@ pub struct CredentialFence {
     pub data: CredentialData,
 }
 
-/// The principal assignment a federated sign-in resolved its Profile by, as
-/// the sign-in read it. A session that sign-in creates commits only while the
-/// principal is still assigned to that Profile at that revision: a released
-/// or moved assignment admits nothing.
+/// The link an upstream sign-in resolved its Profile by, as the sign-in read
+/// it: the account `subject` at `provider`. A session that sign-in creates
+/// commits only while that link still names that account and Profile: a
+/// removed one admits nothing, and one linked anew is another link.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpstreamLinkFence {
+    pub link: super::UpstreamIdentityId,
+    pub profile: super::ProfileId,
+    pub provider: super::UpstreamProviderId,
+    pub subject: String,
+}
+
+impl UpstreamLinkFence {
+    /// The link `identity` as it was read.
+    pub fn of(identity: &super::UpstreamIdentity) -> Self {
+        Self {
+            link: identity.id,
+            profile: identity.profile_id,
+            provider: identity.provider_id,
+            subject: identity.upstream_subject.clone(),
+        }
+    }
+}
+
+/// The principal assignment a federated or mailbox sign-in resolved its
+/// Profile by, as the sign-in read it. A session that sign-in creates commits
+/// only while the principal is still assigned to that Profile at that
+/// revision: a released or moved assignment, or one whose Profile's access
+/// was revoked since, admits nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrincipalAssignmentFence {
     pub principal: super::PrincipalId,
@@ -130,7 +155,10 @@ impl PrincipalAssignmentFence {
 pub enum SignInProof<'a> {
     /// A credential the account holds.
     Credential(&'a CredentialFence),
-    /// An assignment of the principal a trusted issuer's evidence named.
+    /// The link of the account an upstream provider verified.
+    UpstreamLink(&'a UpstreamLinkFence),
+    /// An assignment of the principal a trusted issuer's evidence named, or
+    /// whose mailbox the sign-in proved.
     Assignment(PrincipalAssignmentFence),
     /// That assignment, for a presentation that answered by reference to
     /// the held answer `kept` exactly as it was read: the session commits
@@ -144,7 +172,8 @@ pub enum SignInProof<'a> {
 
 impl<'a> SignInProof<'a> {
     /// The assignment this proof holds the commit to, with the kept snapshot
-    /// an answer by reference also holds it to; none for a credential.
+    /// an answer by reference also holds it to; none for a credential or an
+    /// upstream link.
     pub fn assignment(
         self,
     ) -> Option<(
@@ -152,7 +181,7 @@ impl<'a> SignInProof<'a> {
         Option<&'a super::admitted_disclosure::AdmittedDisclosure>,
     )> {
         match self {
-            Self::Credential(_) => None,
+            Self::Credential(_) | Self::UpstreamLink(_) => None,
             Self::Assignment(fence) => Some((fence, None)),
             Self::Reference { assignment, kept } => Some((assignment, Some(kept))),
         }

@@ -12,7 +12,7 @@ use sid_authn::otp::{CodeDestination, OtpError, OtpPurpose, OtpService, OtpVerif
 use sid_authn::sign_in_delivery::{CeremonyClient, SignedIn};
 use sid_authn::sign_in_security::AttemptAuthentication;
 use sid_core::Error as SidError;
-use sid_core::models::{Profile, ProfileType};
+use sid_core::models::{PrincipalAssignmentFence, Profile, ProfileType, SignInProof};
 use sid_proto::sid::v1::{
     RequestMagicLinkResponse, RequestOtpResponse, ResendOtpResponse, VerifyMagicLinkRequest,
     VerifyOtpRequest,
@@ -121,19 +121,22 @@ impl<'a> EmailSignIn<'a> {
         // (another mailbox where the key folds dots or tags) ever receives
         // the code. It leaves this service only inside that mail; it is
         // never logged or put into an event.
-        let destination = match self.sign_in.resolve_profile(normalized).await? {
-            Some(account) => {
-                self.sign_in
-                    .login_mail_destination(account.id, normalized)
-                    .await?
-            }
+        let account = match self.sign_in.resolve_assigned(normalized).await? {
+            Some((account, assignment)) => self
+                .sign_in
+                .login_mail_destination(account.id, normalized)
+                .await?
+                .map(|mailbox| (mailbox, assignment)),
             None => None,
         };
-        if destination.is_none() {
+        if account.is_none() {
             tracing::debug!("email code requested for an address with no login mailbox: no mail");
         }
-        let destination = match destination.as_deref() {
-            Some(mailbox) => CodeDestination::Email(mailbox),
+        let destination = match &account {
+            Some((mailbox, assignment)) => CodeDestination::Account {
+                mailbox,
+                assignment: *assignment,
+            },
             None => CodeDestination::None,
         };
         let (result, _code) = codes
@@ -168,9 +171,11 @@ impl<'a> EmailSignIn<'a> {
         })
     }
 
-    /// Verify a mailed code and sign the account it routes to in,
-    /// provisionally. A wrong code, and an address that routes nowhere,
-    /// answer `None` alike; wrong codes count against the client's address.
+    /// Verify a mailed code and sign the account it was mailed to in,
+    /// provisionally, while the address is still assigned to it as it was at
+    /// the request. A wrong code, an address that routes nowhere and one
+    /// whose assignment changed since answer `None` alike; wrong codes count
+    /// against the client's address.
     pub async fn verify_code(
         &self,
         codes: &OtpService,
@@ -183,11 +188,14 @@ impl<'a> EmailSignIn<'a> {
             .await
             .map_err(|e| internal("verify email code", e))?;
         match verified {
-            OtpVerifyResult::Success { target } => {
-                let Some(profile) = self.sign_in.resolve_profile(&target).await? else {
+            OtpVerifyResult::Success { target, assignment } => {
+                let Some((profile, current)) = self.sign_in.resolve_assigned(&target).await? else {
                     return Ok(None);
                 };
-                let signed_in = self.provisional(&profile, "otp", attempt).await?;
+                if assignment != Some(current) {
+                    return Ok(None);
+                }
+                let signed_in = self.provisional(&profile, current, "otp", attempt).await?;
                 info!("OTP verified for profile {}", profile.id);
                 Ok(Some(signed_in))
             }
@@ -297,14 +305,18 @@ impl<'a> EmailSignIn<'a> {
             .await
             .map_err(|e| internal("verify magic link", e))?;
         match verified {
-            MagicLinkVerifyResult::Success { email } => {
-                let profile = self
+            MagicLinkVerifyResult::Success { email, assignment } => {
+                let (profile, current) = self
                     .sign_in
-                    .resolve_profile(&email)
+                    .resolve_assigned(&email)
                     .await?
-                    .filter(|p| p.profile_type == ProfileType::Corporate)
+                    .filter(|(p, current)| {
+                        p.profile_type == ProfileType::Corporate && assignment == Some(*current)
+                    })
                     .ok_or(EmailSignInError::AuthenticationFailed)?;
-                let signed_in = self.provisional(&profile, "magic_link", attempt).await?;
+                let signed_in = self
+                    .provisional(&profile, current, "magic_link", attempt)
+                    .await?;
                 info!("Magic link verified for profile {}", profile.id);
                 Ok(signed_in)
             }
@@ -319,13 +331,15 @@ impl<'a> EmailSignIn<'a> {
     }
 
     /// Sign `profile` in by its proved mailbox (`method` names the
-    /// ceremony): the sign-in rules judge it, then a provisional session
+    /// ceremony), committing only while `assignment` still routes the address
+    /// to it: the sign-in rules judge it, then a provisional session
     /// (minutes, provisional scopes only) is delivered. Mailbox possession
     /// alone never grants a full session to an existing account, proves no
     /// stored credential and is not renewable.
     async fn provisional(
         &self,
         profile: &Profile,
+        assignment: PrincipalAssignmentFence,
         method: &str,
         attempt: Attempt<'_>,
     ) -> Result<SignedIn, EmailSignInError> {
@@ -343,7 +357,14 @@ impl<'a> EmailSignIn<'a> {
             .await?;
         Ok(self
             .sign_in
-            .sign_in(profile, admitted, attempt.client, None, None, None)
+            .sign_in(
+                profile,
+                admitted,
+                attempt.client,
+                None,
+                Some(SignInProof::Assignment(assignment)),
+                None,
+            )
             .await?)
     }
 }

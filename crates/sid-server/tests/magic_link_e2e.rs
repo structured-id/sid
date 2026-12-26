@@ -73,7 +73,9 @@ async fn test_magic_link_happy_path() {
         .unwrap();
 
     match verify_result {
-        MagicLinkVerifyResult::Success { email: verified } => {
+        MagicLinkVerifyResult::Success {
+            email: verified, ..
+        } => {
             assert_eq!(verified, email);
         }
         other => panic!("expected Success, got {:?}", other),

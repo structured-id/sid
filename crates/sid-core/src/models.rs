@@ -143,7 +143,7 @@ pub use consent::{
 pub use credential::{
     ActiveCredential, Credential, CredentialData, CredentialFence, CredentialId,
     CredentialRevocation, CredentialType, PolicyEvidence, PrincipalAssignmentFence, SignInProof,
-    StoredUserHandle, WebAuthnUserHandle,
+    StoredUserHandle, UpstreamLinkFence, WebAuthnUserHandle,
 };
 pub use device::{Device, DeviceAssurance, DeviceId, DeviceTrustChange, DeviceType};
 pub use device_attestation::{
