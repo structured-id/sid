@@ -474,6 +474,30 @@ pub async fn an_assignment_proof_is_never_ignored<H: GrantHarness>(h: &H) {
     assert!(!exists(h, session.id).await);
 }
 
+/// Every store, whether or not it keeps its owners' upstream links, refuses a
+/// session proved by a link it does not hold and stores nothing: a link proof
+/// is checked or refused, never ignored.
+pub async fn an_upstream_link_proof_is_never_ignored<H: GrantHarness>(h: &H) {
+    let session = session(h.owner().await);
+    let unknown = sid_core::models::UpstreamLinkFence {
+        link: sid_core::models::UpstreamIdentityId(Uuid::now_v7()),
+        profile: sid_core::models::ProfileId::generate(),
+        provider: sid_core::models::UpstreamProviderId::generate(),
+        subject: "unknown".into(),
+    };
+    let created = h
+        .store()
+        .create_session_atomic(
+            &session,
+            0,
+            Some(sid_core::models::SignInProof::UpstreamLink(&unknown)),
+            ctx(),
+        )
+        .await;
+    assert!(matches!(created, Err(Error::Fenced(_))), "{created:?}");
+    assert!(!exists(h, session.id).await);
+}
+
 /// A session proved by a principal assignment commits only while that
 /// principal is still assigned to the session's owner at the revision the
 /// sign-in read: released (the association retired) or another owner's, it

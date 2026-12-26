@@ -760,7 +760,7 @@ impl Passkeys {
                 native_key,
                 // The asserting passkey, as it holds after this use, fences
                 // the session's commit (or the pending context's completion).
-                Some(&proved_by),
+                crate::sign_in::ProvedFirstFactor::Credential(&proved_by),
             )
             .await?;
         info!("WebAuthn login for profile {}", profile.id);

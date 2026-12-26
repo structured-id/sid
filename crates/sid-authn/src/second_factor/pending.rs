@@ -11,7 +11,7 @@ use jiff::Timestamp;
 use sid_core::models::session::AuthLevel;
 use sid_core::models::{
     BrowserSecretHash, Credential, CredentialFence, OperationKey, PrincipalAssignmentFence,
-    RevocationReason, Session, SessionEnd, SessionId, SignInProof,
+    RevocationReason, Session, SessionEnd, SessionId, SignInProof, UpstreamLinkFence,
 };
 use sid_keys::KeyManager;
 use sid_plugin::{CredentialStore, GrantStore, OperationResultStore};
@@ -62,9 +62,10 @@ pub enum PendingError {
 }
 
 /// What a pending context's first factor proved: a credential (its id and
-/// the SHA-256 of the data it held then), or the principal assignment a
-/// trusted issuer's evidence resolved the account by, with the continuation
-/// that admitted sign-in was returning to. Only this form is read: a
+/// the SHA-256 of the data it held then), the link of the account an
+/// upstream provider verified, or the principal assignment a trusted
+/// issuer's evidence resolved the account by, with the continuation that
+/// admitted sign-in was returning to. Only this form is read: a
 /// context kept in another lives at most one sign-in's lifetime, and the
 /// sign-in it belongs to starts again.
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -73,6 +74,7 @@ enum FirstFactorProof {
         credential: uuid::Uuid,
         digest: [u8; 32],
     },
+    UpstreamLink(UpstreamLinkFence),
     Assignment {
         assignment: PrincipalAssignmentFence,
         continuation: String,
@@ -101,11 +103,12 @@ fn proves<O>((id, digest): (uuid::Uuid, [u8; 32]), credential: &Credential<O>) -
 }
 
 /// What a pending context's first factor proved, as its completion commits
-/// under it: the credential as it holds now, or the assignment, which the
-/// commit checks still holds.
+/// under it: the credential as it holds now, or the upstream link or the
+/// assignment, which the commit checks still holds.
 #[derive(Debug, Clone)]
 pub enum FirstFactorFence {
     Credential(CredentialFence),
+    UpstreamLink(UpstreamLinkFence),
     Assignment(PrincipalAssignmentFence),
 }
 
@@ -114,6 +117,7 @@ impl FirstFactorFence {
     pub fn proof(&self) -> SignInProof<'_> {
         match self {
             Self::Credential(fence) => SignInProof::Credential(fence),
+            Self::UpstreamLink(link) => SignInProof::UpstreamLink(link),
             Self::Assignment(assignment) => SignInProof::Assignment(*assignment),
         }
     }
@@ -297,6 +301,19 @@ impl FirstFactorProofs {
             .await
     }
 
+    /// Keep `link`, which an upstream sign-in resolved `pending`'s account
+    /// by, as [`Self::keep`] keeps a credential.
+    pub async fn keep_upstream<O>(
+        &self,
+        pending: &Session<O>,
+        link: &UpstreamLinkFence,
+        requires_anomaly_step_up: bool,
+    ) -> Result<bool, PendingError> {
+        let proof = Some(FirstFactorProof::UpstreamLink(link.clone()));
+        self.insert(pending, proof, requires_anomaly_step_up, None)
+            .await
+    }
+
     /// Keep `assignment`, which an admitted sign-in returning to
     /// `continuation` for the application `client_id` (none: under the
     /// organization's requirements) resolved `pending`'s account by, as
@@ -384,7 +401,8 @@ impl FirstFactorProofs {
     }
 
     /// What `pending`'s first factor proved: the credential, while it still
-    /// holds in `credentials`, or the assignment, which the commit checks.
+    /// holds in `credentials`, or the upstream link or the assignment, which
+    /// the commit checks.
     /// It commits with what the context completes, as in a sign-in that
     /// needs no second factor. A credential replaced or revoked since
     /// completes nothing (`Fenced`), and a context whose proof is gone has
@@ -404,6 +422,9 @@ impl FirstFactorProofs {
             None => return Ok(None),
             Some(FirstFactorProof::Assignment { assignment, .. }) => {
                 return Ok(Some(FirstFactorFence::Assignment(assignment)));
+            }
+            Some(FirstFactorProof::UpstreamLink(link)) => {
+                return Ok(Some(FirstFactorFence::UpstreamLink(link)));
             }
             Some(FirstFactorProof::Credential { credential, digest }) => (credential, digest),
         };
@@ -1053,7 +1074,8 @@ pub async fn complete_registration<H: PendingSignInHost>(
                     Some(FirstFactorFence::Credential(fence)) => {
                         Some(FactorSpend::still_held(fence).spend)
                     }
-                    Some(FirstFactorFence::Assignment(_)) | None => None,
+                    Some(FirstFactorFence::UpstreamLink(_) | FirstFactorFence::Assignment(_))
+                    | None => None,
                 },
             };
             return Ok(RegistrationCompletion::BindAlone { condition, unmet });

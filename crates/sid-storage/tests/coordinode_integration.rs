@@ -438,6 +438,7 @@ capability!(grant_store:
     auth_code_commits_only_under_the_current_login_policy,
     a_policy_write_serializes_with_its_sessions,
     an_assignment_proof_is_never_ignored,
+    an_upstream_link_proof_is_never_ignored,
     a_session_commits_only_under_its_current_assignment,
     a_reference_session_commits_only_while_its_snapshot_holds,
     session_refused_after_its_password_changed,

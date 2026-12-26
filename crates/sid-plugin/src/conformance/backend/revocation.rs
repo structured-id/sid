@@ -8,8 +8,9 @@ use sid_core::models::consent::{ClaimType, ConsentMode, ConsentRecord, ConsentSt
 use sid_core::models::credential::CredentialStatus;
 use sid_core::models::{
     Credential, CredentialType, MagicLinkSession, PasswordResetSession, PatStatus,
-    PersonalAccessToken, Principal, Profile, ProfileId, ProfileStatus, ResetSessionId,
-    ResetSessionStatus,
+    PersonalAccessToken, Principal, PrincipalAssignmentFence, PrincipalType, Profile, ProfileId,
+    ProfileStatus, ResetSessionId, ResetSessionStatus, SignInProof, UpstreamIdentity,
+    UpstreamLinkFence,
 };
 use sid_plugin::storage::StorageBackend;
 use uuid::Uuid;
@@ -257,6 +258,73 @@ pub async fn test_revoke_profile_ends_issued_links(backend: &dyn StorageBackend)
     let later = requested_reset(backend, h.profile.id, true).await;
     assert!(complete(later.id, h.profile.id, 3).await.is_some());
     assert!(active_password(backend, h.profile.id).await);
+}
+
+/// A sign-in that resolved the profile by its login name before a revocation
+/// commits no session after it; one that resolves it afterwards does, so the
+/// name still routes. Another profile's started sign-in goes on, and the
+/// accounts the profile linked at upstream providers stay linked.
+/// Bug prevented: a mailed code, or a sign-in under way, opening a session
+/// the revocation had ended the right to.
+pub async fn test_revoke_profile_ends_started_sign_ins(backend: &dyn StorageBackend) {
+    let h = holdings(backend).await;
+    let other = holdings(backend).await.profile;
+    let idp = super::upstream::provider();
+    backend
+        .create_upstream_provider(&idp, test_audit())
+        .await
+        .unwrap();
+    let linked = UpstreamIdentity::new(h.profile.id, idp.id, Uuid::now_v7().to_string());
+    backend
+        .create_upstream_identity(&linked, test_audit())
+        .await
+        .unwrap();
+    let assigned = async |profile: ProfileId| {
+        let address = format!("started{}@sid.example.com", Uuid::now_v7().simple());
+        backend
+            .save_principal(&Principal::new_email(profile, &address), test_audit())
+            .await
+            .unwrap();
+        address
+    };
+    let resolve = async |address: &str| {
+        let principal = backend
+            .get_principal_by_value(PrincipalType::Email, address)
+            .await
+            .unwrap()
+            .expect("the login name is kept");
+        PrincipalAssignmentFence::of(&principal).expect("the login name routes")
+    };
+    let commits = async |proof: SignInProof<'_>, profile| {
+        let session = create_test_session(profile);
+        match backend
+            .create_session_atomic(&session, 0, Some(proof), test_audit())
+            .await
+        {
+            Ok(_) => true,
+            Err(sid_core::Error::Fenced(_)) => false,
+            Err(e) => panic!("{e:?}"),
+        }
+    };
+    let (address, others) = (assigned(h.profile.id).await, assigned(other.id).await);
+    let (started, others_started) = (resolve(&address).await, resolve(&others).await);
+
+    backend
+        .revoke_profile(&h.profile, &test_session_end(), "admin", test_audit())
+        .await
+        .unwrap()
+        .expect("revoked over the revision it read");
+
+    assert!(
+        !commits(SignInProof::Assignment(started), h.profile.id).await,
+        "a sign-in started before the revocation committed"
+    );
+    let current = resolve(&address).await;
+    assert_eq!(current.profile, h.profile.id);
+    assert!(commits(SignInProof::Assignment(current), h.profile.id).await);
+    assert!(commits(SignInProof::Assignment(others_started), other.id).await);
+    let link = UpstreamLinkFence::of(&linked);
+    assert!(commits(SignInProof::UpstreamLink(&link), h.profile.id).await);
 }
 
 /// Whether `profile` holds a password it can sign in with.

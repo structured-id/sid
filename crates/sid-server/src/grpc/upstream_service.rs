@@ -13,7 +13,7 @@ use sid_authn::challenge_store::ChallengeStore;
 use sid_authn::jwt::TokenVerifier;
 use sid_authn::revocation_cache::RevocationCache;
 use sid_authn::upstream::oidc::OidcProviderClient;
-use sid_core::models::{AuditEntry, Profile, UpstreamIdentity, UpstreamLogin};
+use sid_core::models::{AuditEntry, Profile, UpstreamIdentity, UpstreamLinkFence, UpstreamLogin};
 use sid_infra::authn::caller::authenticate;
 use sid_infra::authn::ceremony::Respond;
 use sid_infra::authn::operation::context;
@@ -363,9 +363,10 @@ impl UpstreamService for UpstreamServiceImpl {
                 .map_err(storage_failure)?
                 // The linked Profile is gone: nobody is signed in.
                 .ok_or_else(changed_concurrently)?;
+            let link = UpstreamLinkFence::of(&upstream_identity);
             let signed_in = self
                 .auth
-                .complete_upstream_sign_in(&profile, &ceremony)
+                .complete_upstream_sign_in(&profile, &link, &ceremony)
                 .await?;
 
             info!(
@@ -458,9 +459,10 @@ impl UpstreamService for UpstreamServiceImpl {
             .await
             .map_err(storage_failure)?;
 
+        let link = UpstreamLinkFence::of(&upstream_identity);
         let signed_in = self
             .auth
-            .complete_upstream_sign_in(&profile, &ceremony)
+            .complete_upstream_sign_in(&profile, &link, &ceremony)
             .await?;
 
         info!(

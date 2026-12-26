@@ -426,6 +426,7 @@ macro_rules! __storage_conformance {
             $crate::__storage_scenarios!($setup [$(super::$finish)?],revocation:
                 test_revoke_profile_ends_everything_in_one_transition
                 test_revoke_profile_ends_issued_links
+                test_revoke_profile_ends_started_sign_ins
                 test_reset_racing_a_revocation_leaves_no_password
                 test_revoke_profile_over_a_changed_profile_writes_nothing
                 test_concurrent_revocations_apply_once
@@ -462,6 +463,7 @@ macro_rules! __storage_conformance {
             $crate::__storage_scenarios!($setup [$(super::$finish)?],upstream:
                 test_upstream_provider_write_contract
                 test_upstream_identity_never_relinked
+                test_a_session_commits_only_under_its_upstream_link
                 test_record_upstream_login_counts_every_login
                 test_enabled_providers_and_identities_by_profile
             );

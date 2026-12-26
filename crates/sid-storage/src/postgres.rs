@@ -811,6 +811,29 @@ impl PostgresBackend {
                     ));
                 }
             }
+            (Some(SignInProof::UpstreamLink(link)), _) => {
+                // The same row lock orders the link's removal with this
+                // commit.
+                let current: Option<i32> = sqlx::query_scalar(
+                    "SELECT 1 FROM upstream_identities
+                     WHERE id = $1 AND profile_id = $2 AND provider_id = $3
+                       AND upstream_subject = $4
+                     FOR SHARE",
+                )
+                .bind(link.link.0)
+                .bind(session.profile_id)
+                .bind(link.provider)
+                .bind(&link.subject)
+                .fetch_optional(&mut **tx)
+                .await
+                .map_err(|e| SidError::Storage(format!("check session upstream link: {e}")))?;
+                if link.profile != session.profile_id || current.is_none() {
+                    return Err(SidError::Fenced(
+                        "the upstream link the sign-in resolved was removed before its session"
+                            .into(),
+                    ));
+                }
+            }
             (_, Some((fence, kept))) => {
                 // The same row lock orders the assignment's release or move
                 // with this commit.

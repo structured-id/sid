@@ -1534,7 +1534,8 @@ impl AuthServiceImpl {
     }
 
     /// Sign `profile` in after an upstream identity provider verified the
-    /// user, as every first factor completes: only an active Profile, after
+    /// account `link` links to it, committing only while that link holds. As
+    /// every first factor completes: only an active Profile, after
     /// the sign-in security rules for this client, with a session of this
     /// authority's lifetime and limit, or its pending context with the
     /// second factor it owes. The provider, not SID, verified the user: the
@@ -1542,11 +1543,17 @@ impl AuthServiceImpl {
     pub(crate) async fn complete_upstream_sign_in(
         &self,
         profile: &sid_core::models::Profile,
+        link: &sid_core::models::UpstreamLinkFence,
         ceremony: &UpstreamCeremony,
     ) -> Result<FirstFactorSignedIn, Status> {
         ceremony
             .sign_ins
-            .upstream_sign_in(self.oauth.login_policy(), profile, ceremony.completer())
+            .upstream_sign_in(
+                self.oauth.login_policy(),
+                profile,
+                link,
+                ceremony.completer(),
+            )
             .await
             .map_err(sign_in_refusal)
     }

@@ -18,16 +18,15 @@ use sid_authn::sign_in_security::{
 use sid_core::models::session::SessionAuthentication;
 use sid_core::models::{
     ActorFence, OperationKey, PrincipalAssignmentFence, Profile, ProfileId, Session, SignInProof,
+    UpstreamLinkFence,
 };
 use sid_ids::OpaqueLoginId;
 use sid_proto::sid::v1::authn::StepUpMethod;
 
-use sid_core::models::CredentialFence;
-
 use super::{
     ADMITTED_METHOD, ADMITTED_NAMESPACE, AttemptContext, FirstFactorSignedIn, LoginMethod,
-    RetainedSignIn, SignIn, SignInError, admitted_inputs, internal, organization_requirements,
-    requirements_for,
+    ProvedFirstFactor, RetainedSignIn, SignIn, SignInError, admitted_inputs, internal,
+    organization_requirements, requirements_for,
 };
 
 /// The host's keyed operation an admitted sign-in completes: a repeat of it
@@ -134,8 +133,8 @@ impl SignIn {
     /// because the login policy changed meanwhile is decided once more under
     /// the policy in force, which refuses it with its own reason or admits
     /// it, without recording the attempt twice and counting only a CAPTCHA
-    /// its first judgement answered; a credential changed after its check,
-    /// or a policy changed again, still fences it.
+    /// its first judgement answered; a credential or upstream link changed
+    /// after its check, or a policy changed again, still fences it.
     pub async fn sign_in_first_factor(
         &self,
         login_policy: &dyn LoginPolicySource,
@@ -143,7 +142,7 @@ impl SignIn {
         method: LoginMethod,
         completer: Completer<'_>,
         native_key: Option<&str>,
-        proved_by: Option<&CredentialFence>,
+        proved_by: ProvedFirstFactor<'_>,
     ) -> Result<FirstFactorSignedIn, SignInError> {
         sid_authn::sign_in_security::decide_and_commit(
             organization_requirements(login_policy).await?,
@@ -167,7 +166,7 @@ impl SignIn {
                         profile,
                         completer.client,
                         native_key,
-                        proved_by,
+                        Some(proved_by),
                         decision,
                     )
                     .await
@@ -208,7 +207,7 @@ impl SignIn {
                 LoginMethod::Password,
                 completer,
                 native_key,
-                Some(&verified.proved_by),
+                ProvedFirstFactor::Credential(&verified.proved_by),
             )
             .await?;
         tracing::info!("OPAQUE login for profile {}", profile.id);
@@ -216,7 +215,9 @@ impl SignIn {
     }
 
     /// Sign `profile` in after an upstream identity provider verified the
-    /// user, as every first factor completes: only an active Profile, after
+    /// account linked to it by `link`, as the sign-in read it: the session,
+    /// or what its pending context completes into, commits only while that
+    /// link holds. As every first factor completes: only an active Profile, after
     /// the sign-in rules under the organization's requirements and the
     /// account's enabled protection, with a session of this authority's
     /// lifetime and limit, or its pending context when a second factor is
@@ -226,6 +227,7 @@ impl SignIn {
         &self,
         login_policy: &dyn LoginPolicySource,
         profile: &Profile,
+        link: &UpstreamLinkFence,
         completer: Completer<'_>,
     ) -> Result<FirstFactorSignedIn, SignInError> {
         if !profile.status.can_authenticate() {
@@ -237,7 +239,7 @@ impl SignIn {
             LoginMethod::Upstream,
             completer,
             None,
-            None,
+            ProvedFirstFactor::UpstreamLink(link),
         )
         .await
     }
