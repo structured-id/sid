@@ -155,6 +155,7 @@ macro_rules! __storage_conformance {
                 test_approval_of_changed_values_is_stale
                 test_an_admitted_identitys_decision_reads_its_kept_disclosure
                 test_an_approval_commits_its_binding_disclosure
+                test_an_approval_of_the_client_stands_on_the_disclosure_shown
                 test_a_verified_decision_commits_its_binding_disclosure_once
                 test_disclosure_evidence_is_kept_in_its_own_revision
                 test_an_ended_disclosure_keeps_only_its_revision

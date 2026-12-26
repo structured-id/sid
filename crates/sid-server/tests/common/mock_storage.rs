@@ -2008,13 +2008,13 @@ impl sid_plugin::authorization_operation::AuthorizationOperationStore for MockSt
         decision: &sid_core::models::AuthorizationDecision,
         shown: &[(String, Option<sid_core::models::DisclosedValue>)],
         reviewed: Option<&sid_core::models::ConsentRecord>,
-        replacement: Option<&sid_core::models::binding_disclosure::BindingDisclosureReplacement>,
+        disclosure: Option<&sid_core::models::binding_disclosure::ApprovalDisclosure>,
         now: jiff::Timestamp,
         ctx: MutationContext,
     ) -> SidResult<sid_core::models::DecisionOutcome> {
         use sid_core::models::{AuthorizationDecision, DecisionOutcome, DecisionStep};
         assert!(
-            replacement.is_none(),
+            disclosure.is_none(),
             "a Binding's approved disclosure is tested against the real backends"
         );
         // The one lock orders it as the stores' row lock does.
@@ -2104,15 +2104,6 @@ impl sid_plugin::authorization_operation::AuthorizationOperationStore for MockSt
     ) -> SidResult<Option<sid_core::models::binding_disclosure::BindingDisclosure>> {
         // Never written here: see decide_authorization_operation.
         Ok(None)
-    }
-
-    async fn approved_absent_claims(
-        &self,
-        _: ProfileId,
-        _: &sid_core::models::BindingScope,
-    ) -> SidResult<Vec<sid_core::models::consent::ClaimRequest>> {
-        // Never written here: see decide_authorization_operation.
-        Ok(Vec::new())
     }
 
     async fn commit_binding_disclosure(

@@ -905,13 +905,6 @@ pub async fn test_an_ended_disclosure_keeps_only_its_revision(backend: &dyn Stor
             .unwrap()
             .is_none()
     );
-    assert!(
-        backend
-            .approved_absent_claims(profile, &recipient)
-            .await
-            .unwrap()
-            .is_empty()
-    );
     let former = BindingDisclosureDecisionId(Uuid::now_v7());
     assert!(
         !backend
@@ -1044,6 +1037,171 @@ pub async fn test_a_disclosure_commits_only_under_its_holders_assignment(
     );
 }
 
+/// An approval of the client alone commits only while the disclosure
+/// revision it was shown over is in force, and leaves it as it is: over a
+/// replaced revision, an ended approval or none it is
+/// [`DecisionOutcome::Stale`] and nothing is written; of one racing a
+/// replacement, either it commits first or it is stale. A denial reads no
+/// disclosure. Bug prevented: a client admitted over details the holder
+/// replaced between the review's last read and the commit.
+pub async fn test_an_approval_of_the_client_stands_on_the_disclosure_shown(
+    backend: &dyn StorageBackend,
+) {
+    use sid_core::models::BindingScope;
+    use sid_core::models::binding_disclosure::{
+        ApprovalDisclosure, BindingDisclosure, BindingDisclosureDecisionId,
+        BindingDisclosureReplacement, DisclosureCommit, EndedBindingDisclosure,
+    };
+    let scope =
+        || BindingScope::try_from(format!("org-{}", Uuid::now_v7().simple())).expect("a scope");
+    let recipient = scope();
+    let (first, session) = awaiting(backend).await;
+    let profile = first.profile_id;
+    let replace = |over: u64| {
+        let replacement = BindingDisclosureReplacement {
+            recipient: recipient.clone(),
+            reviewed_revision: over,
+            source: vec![1, 2, 3],
+            sealed: vec![7; 40],
+            absent: Vec::new(),
+        };
+        async move {
+            backend
+                .commit_binding_disclosure(
+                    profile,
+                    &replacement,
+                    BindingDisclosureDecisionId(Uuid::now_v7()),
+                    &[],
+                    Timestamp::now(),
+                    test_audit(),
+                )
+                .await
+                .unwrap()
+        }
+    };
+    let decide = |operation: &AuthorizationOperation,
+                  session: &Session,
+                  decision: AuthorizationDecision,
+                  (recipient, revision): (BindingScope, u64)| {
+        let (id, session) = (operation.id, session.id);
+        async move {
+            backend
+                .decide_authorization_operation(
+                    id,
+                    session,
+                    0,
+                    &decision,
+                    &reviewed(),
+                    None,
+                    Some(&ApprovalDisclosure::Unchanged {
+                        recipient,
+                        revision,
+                    }),
+                    Timestamp::now(),
+                    test_audit(),
+                )
+                .await
+                .unwrap()
+        }
+    };
+    let held = || async {
+        backend
+            .binding_disclosure(profile, &recipient)
+            .await
+            .unwrap()
+            .unwrap()
+    };
+
+    // None in force, then one replaced since it was shown: stale, and the
+    // operation still awaits its decision.
+    let shown = |revision| (recipient.clone(), revision);
+    assert_eq!(
+        decide(&first, &session, approve(), shown(1)).await,
+        DecisionOutcome::Stale
+    );
+    assert_eq!(replace(0).await, DisclosureCommit::Committed);
+    assert_eq!(replace(1).await, DisclosureCommit::Committed);
+    assert_eq!(
+        decide(&first, &session, approve(), shown(1)).await,
+        DecisionOutcome::Stale
+    );
+    assert_eq!(
+        backend
+            .authorization_operation(first.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        AuthorizationStatus::AwaitingConsent
+    );
+    assert!(
+        backend
+            .get_consent_by_client(profile, &first.client_id)
+            .await
+            .unwrap()
+            .is_none(),
+        "a stale approval admits no client"
+    );
+
+    // The revision in force: recorded, the disclosure untouched.
+    let before = held().await;
+    assert!(matches!(
+        decide(&first, &session, approve(), shown(2)).await,
+        DecisionOutcome::Recorded(_)
+    ));
+    assert_eq!(held().await, before);
+
+    // A denial is recorded whatever became of the disclosure.
+    let (denied, denied_session) = awaiting_for(backend, profile).await;
+    assert!(matches!(
+        decide(
+            &denied,
+            &denied_session,
+            AuthorizationDecision::Deny,
+            shown(1)
+        )
+        .await,
+        DecisionOutcome::Recorded(_)
+    ));
+
+    // The same revision, no longer in force: its approval ended.
+    let ended = scope();
+    backend
+        .import_binding_disclosure(
+            &BindingDisclosure::Ended(EndedBindingDisclosure {
+                profile_id: profile,
+                recipient: ended.clone(),
+                revision: 2,
+                ended_at: Timestamp::from_microsecond(Timestamp::now().as_microsecond()).unwrap(),
+            }),
+            test_audit(),
+        )
+        .await
+        .unwrap();
+    let (over_ended, ended_session) = awaiting_for(backend, profile).await;
+    assert_eq!(
+        decide(&over_ended, &ended_session, approve(), (ended, 2)).await,
+        DecisionOutcome::Stale
+    );
+
+    // Racing a replacement of the revision shown: the replacement commits
+    // either way, the approval before it or not at all.
+    let (racing, racing_session) = awaiting_for(backend, profile).await;
+    let (decided, replaced) = tokio::join!(
+        decide(&racing, &racing_session, approve(), shown(2)),
+        replace(2)
+    );
+    assert_eq!(replaced, DisclosureCommit::Committed);
+    assert!(
+        matches!(
+            decided,
+            DecisionOutcome::Recorded(_) | DecisionOutcome::Stale
+        ),
+        "{decided:?}"
+    );
+    assert_eq!(held().await.revision(), 3);
+}
+
 /// An approval commits the relationship's approved disclosure with it, one
 /// revision on, only over the revision its review read: a first approval
 /// makes revision 1, a stale one (another approval landed since) is
@@ -1055,7 +1213,8 @@ pub async fn test_a_disclosure_commits_only_under_its_holders_assignment(
 /// from the decision that authorized it.
 pub async fn test_an_approval_commits_its_binding_disclosure(backend: &dyn StorageBackend) {
     use sid_core::models::binding_disclosure::{
-        ApprovedBindingDisclosure, BindingDisclosure, BindingDisclosureReplacement,
+        ApprovalDisclosure, ApprovedBindingDisclosure, BindingDisclosure,
+        BindingDisclosureReplacement,
     };
     let replacement = |reviewed: u64, sealed: u8| BindingDisclosureReplacement {
         recipient: sid_core::models::BindingScope::try_from(format!(
@@ -1087,18 +1246,12 @@ pub async fn test_an_approval_commits_its_binding_disclosure(backend: &dyn Stora
             .unwrap()
             .is_none()
     );
-    assert!(
-        backend
-            .approved_absent_claims(profile, &recipient)
-            .await
-            .unwrap()
-            .is_empty()
-    );
     let decide = |operation: &AuthorizationOperation,
                   session: &Session,
                   decision: AuthorizationDecision,
                   replacement: Option<BindingDisclosureReplacement>| {
         let (id, session) = (operation.id, session.id);
+        let disclosure = replacement.map(ApprovalDisclosure::Replaced);
         async move {
             backend
                 .decide_authorization_operation(
@@ -1108,7 +1261,7 @@ pub async fn test_an_approval_commits_its_binding_disclosure(backend: &dyn Stora
                     &decision,
                     &reviewed(),
                     None,
-                    replacement.as_ref(),
+                    disclosure.as_ref(),
                     Timestamp::now(),
                     test_audit(),
                 )
@@ -1136,14 +1289,6 @@ pub async fn test_an_approval_commits_its_binding_disclosure(backend: &dyn Stora
         kept.absent[0].subscription,
         sid_core::models::ClaimSubscription::Preferred,
         "the absent claim keeps its conditions"
-    );
-    // Read alone, without the sealed snapshot, the same conditions.
-    assert_eq!(
-        backend
-            .approved_absent_claims(profile, &recipient)
-            .await
-            .unwrap(),
-        kept.absent
     );
 
     // Another operation of the same Profile, reviewed over nothing: stale,

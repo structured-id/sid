@@ -70,12 +70,15 @@ pub trait AuthorizationOperationStore: Send + Sync {
     /// [`DecisionOutcome::Conflict`]; an operation that is gone, expired or
     /// another session's is [`DecisionOutcome::NotFound`].
     ///
-    /// An approval carrying `replacement` commits, in the same commit, that
-    /// sealed snapshot as the approved disclosure of the operation's Profile
-    /// for its recipient, one revision on, decided by this operation. It
-    /// commits only while that disclosure is still at the revision the
-    /// review was built on; otherwise it is [`DecisionOutcome::Stale`] and
-    /// nothing is written. A denial carries none and changes no disclosure.
+    /// An approval of a replaced `disclosure` commits, in the same commit,
+    /// that sealed snapshot as the approved disclosure of the operation's
+    /// Profile for its recipient, one revision on, decided by this
+    /// operation. It commits only while that disclosure is still at the
+    /// revision the review was built on. An approval over an unchanged one
+    /// writes no disclosure and commits only while the revision shown is
+    /// still in force, held until the commit ends. Otherwise either is
+    /// [`DecisionOutcome::Stale`] and nothing is written. A denial changes
+    /// no disclosure and reads none.
     #[allow(clippy::too_many_arguments)]
     async fn decide_authorization_operation(
         &self,
@@ -85,7 +88,7 @@ pub trait AuthorizationOperationStore: Send + Sync {
         decision: &AuthorizationDecision,
         shown: &[(String, Option<sid_core::models::DisclosedValue>)],
         held: Option<&sid_core::models::ConsentRecord>,
-        replacement: Option<&sid_core::models::binding_disclosure::BindingDisclosureReplacement>,
+        disclosure: Option<&sid_core::models::binding_disclosure::ApprovalDisclosure>,
         now: Timestamp,
         ctx: MutationContext,
     ) -> Result<DecisionOutcome>;
@@ -153,15 +156,6 @@ pub trait AuthorizationOperationStore: Send + Sync {
             .and_then(|held| held.into_approved()))
     }
 
-    /// The claims that approval holds as reviewed without a value, with
-    /// their request conditions, without its sealed snapshot: what deciding
-    /// whether a request owes a review needs. Empty while none is in force.
-    async fn approved_absent_claims(
-        &self,
-        profile: sid_core::models::ProfileId,
-        recipient: &sid_core::models::BindingScope,
-    ) -> Result<Vec<sid_core::models::consent::ClaimRequest>>;
-
     /// Every disclosure `profile` holds, in force or ended, by recipient
     /// (instance transfer).
     async fn binding_disclosures_of(
@@ -180,8 +174,8 @@ pub trait AuthorizationOperationStore: Send + Sync {
     ) -> Result<bool>;
 
     /// Complete the decided operation `id` at the issuer, at `now`: an
-    /// approved one stores `code` in the same commit (which must be given),
-    /// a denied one stores nothing. Completes at most once: an operation
+    /// approved one stores its `code` in the same commit; a denied one, and
+    /// one whose values another operation presents, stores none. Completes at most once: an operation
     /// already completed, expired, or never decided is
     /// [`CompletionOutcome::NotDecided`] and nothing is written. `ctx`
     /// commits only with the completion.

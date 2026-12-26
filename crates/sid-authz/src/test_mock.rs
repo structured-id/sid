@@ -401,7 +401,7 @@ impl sid_plugin::authorization_operation::AuthorizationOperationStore for MockSt
         _: &sid_core::models::AuthorizationDecision,
         _: &[(String, Option<sid_core::models::DisclosedValue>)],
         _: Option<&sid_core::models::ConsentRecord>,
-        _: Option<&sid_core::models::binding_disclosure::BindingDisclosureReplacement>,
+        _: Option<&sid_core::models::binding_disclosure::ApprovalDisclosure>,
         _: jiff::Timestamp,
         _: MutationContext,
     ) -> Result<sid_core::models::DecisionOutcome> {
@@ -412,13 +412,6 @@ impl sid_plugin::authorization_operation::AuthorizationOperationStore for MockSt
         _: ProfileId,
         _: &sid_core::models::BindingScope,
     ) -> Result<Option<sid_core::models::binding_disclosure::BindingDisclosure>> {
-        unimplemented!()
-    }
-    async fn approved_absent_claims(
-        &self,
-        _: ProfileId,
-        _: &sid_core::models::BindingScope,
-    ) -> Result<Vec<sid_core::models::consent::ClaimRequest>> {
         unimplemented!()
     }
     async fn commit_binding_disclosure(

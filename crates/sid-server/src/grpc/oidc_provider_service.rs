@@ -216,21 +216,13 @@ impl OidcProviderServiceImpl {
             }
             Ok(BrowserAuthorization::NoInteraction(error)) => Ok(answer(&[("error", error)])),
             Ok(BrowserAuthorization::Denied) => Ok(answer(&[("error", "access_denied")])),
-            Ok(BrowserAuthorization::Consent { operation }) => {
-                let page = match self.sign_in_page.consent_page(&issuer).await {
-                    Ok(page) => page,
-                    Err(status) => return Ok(refused(status)),
-                };
-                Ok(
-                    match (
-                        page,
-                        operation_continuation(&issuer.canonical_url, &client_id, operation),
-                    ) {
-                        (Some(page), Some(back)) => oauth_http::consent(&page, operation, &back),
-                        _ => answer(&[("error", "interaction_required")]),
-                    },
-                )
-            }
+            Ok(BrowserAuthorization::Consent { operation }) => Ok(
+                match self.consent_page(&issuer, &client_id, operation).await {
+                    Ok(Some(page)) => page,
+                    Ok(None) => answer(&[("error", "interaction_required")]),
+                    Err(status) => refused(status),
+                },
+            ),
             Ok(BrowserAuthorization::SignIn { reference }) => {
                 let login = match self.sign_in_page.sign_in_page(&issuer, chosen).await {
                     Ok(login) => login,
@@ -297,8 +289,32 @@ impl OidcProviderServiceImpl {
                 _ => answer(&[("error", "server_error")]),
             },
             BrowserAuthorization::Denied => answer(&[("error", "access_denied")]),
-            _ => expired(),
+            // The client is admitted; the page presents what the approved
+            // disclosure answers, showing and asking nothing.
+            BrowserAuthorization::Consent { operation } => self
+                .consent_page(issuer, &continued.client_id, operation)
+                .await?
+                .unwrap_or_else(|| answer(&[("error", "interaction_required")])),
+            BrowserAuthorization::SignIn { .. } | BrowserAuthorization::NoInteraction(_) => {
+                expired()
+            }
         })
+    }
+
+    /// The browser sent to the consent page of `issuer` with `operation` of
+    /// `client_id`, which returns it to the issuer's own endpoint; none
+    /// where this deployment has no such page.
+    async fn consent_page(
+        &self,
+        issuer: &OidcIssuer,
+        client_id: &str,
+        operation: sid_core::models::AuthorizationOperationId,
+    ) -> Result<Option<Response<HttpBody>>, Status> {
+        let page = self.sign_in_page.consent_page(issuer).await?;
+        let back = operation_continuation(&issuer.canonical_url, client_id, operation);
+        Ok(page
+            .zip(back)
+            .map(|(page, back)| oauth_http::consent(&page, operation, &back)))
     }
 
     /// RP-Initiated Logout `request` at the issuer `handle` names: a 303 to

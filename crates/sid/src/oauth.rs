@@ -280,32 +280,60 @@ pub enum SealRefused {
     Unavailable(String),
 }
 
-/// The holder's decision for a recipient site's signed request, from the
-/// consent the holder gave that site here.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// How the recipient's approved disclosure answers its site's signed
+/// request: names only, each in the request's order; the values are the
+/// approved revision's.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SiteDisclosure {
-    /// What the proof discloses: each claim the site asked for that the
-    /// holder approved as the request admits it, with the approved value.
-    pub presented: Vec<sid_core::models::ClaimGrant>,
-    /// The whole disclosure the holder approved for that site, `presented`
-    /// included: a change of it is a confirmed replacement of the snapshot
-    /// the site holds, and an empty one a confirmed replacement with
-    /// nothing shared.
-    pub approved: Vec<sid_core::models::ClaimGrant>,
+    /// The claims whose value the holder approved as the request admits it.
+    pub presented: Vec<String>,
     /// The optional claims of the site's request the holder explicitly
-    /// declined, in the request's order: neither a missing value nor an
-    /// undecided claim.
+    /// declined: neither a missing value nor an undecided claim.
     pub declined: Vec<String>,
     /// Every claim the site's signed request names, values and
-    /// verifications alike, in its order: a presentation transfers the whole
-    /// approved disclosure only where this request names every claim that
-    /// disclosure decides and it answers each as decided.
+    /// verifications alike: a presentation transfers the whole approved
+    /// disclosure only where this request names every claim that disclosure
+    /// decides and it answers each as decided.
     pub requested: Vec<String>,
-    /// The claims of `presented` the site's request asks for with their
-    /// verification, in its order: a confirmation without the value, or a
-    /// value asked with its verification. Each is presented with the
-    /// source's statement of its confirmation.
+    /// The claims answered with the source's statement of their
+    /// confirmation: a confirmation without the value (not in `presented`),
+    /// or a value asked with its verification.
     pub verified: Vec<String>,
+    /// The claims the approved revision does not answer: never decided, or
+    /// decided for another type, form or sharing mode than the request
+    /// admits. One reviewed without a value under the same conditions is
+    /// answered by that absence and is not here.
+    pub undecided: Vec<String>,
+}
+
+impl SiteDisclosure {
+    /// The claims a proof carries evidence of, in ascending order: each
+    /// value, and each confirmation without one.
+    pub(crate) fn evidenced(&self) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .presented
+            .iter()
+            .chain(
+                self.verified
+                    .iter()
+                    .filter(|name| !self.presented.contains(name)),
+            )
+            .cloned()
+            .collect();
+        names.sort_unstable();
+        names
+    }
+
+    /// Whether the holder's client opens or places anything for it.
+    pub(crate) fn presents(&self) -> bool {
+        !self.presented.is_empty() || !self.verified.is_empty()
+    }
+}
+
+/// The recipient's approval in force, with how it answers one request.
+pub(crate) struct ApprovedAnswer {
+    pub(crate) held: sid_core::models::binding_disclosure::ApprovedBindingDisclosure,
+    pub(crate) disclosure: SiteDisclosure,
 }
 
 /// Why no proof was made for a sign-in.
@@ -331,6 +359,20 @@ pub enum PresentationRefused {
 #[async_trait::async_trait]
 pub trait OwnPresentations: Send + Sync {
     async fn present(&self, sign_in: PresentedSignIn<'_>) -> Result<Vec<u8>, PresentationRefused>;
+
+    /// How `held`, the recipient's approved disclosure of `profile` as
+    /// committed, answers `requested`, its site's signed request: judged on
+    /// the sealed revision alone, by each claim's type, verification,
+    /// sharing mode, refusal and recorded absence, whichever client or route
+    /// asked for the approval. Neither the Profile now nor a client's own
+    /// consent is read.
+    async fn held_answer(
+        &self,
+        profile: ProfileId,
+        recipient: OrgId,
+        held: &sid_core::models::binding_disclosure::ApprovedBindingDisclosure,
+        requested: &[sid_core::models::ClaimRequest],
+    ) -> Result<SiteDisclosure, PresentationRefused>;
 
     /// Whether the answer the holder approved for `query`'s request is
     /// exactly the one the site holds under its condition, decided from the
@@ -607,6 +649,63 @@ impl OAuth {
     ) -> Result<Option<sid_core::models::binding_disclosure::BindingDisclosure>, SidError> {
         let recipient = sid_authn::subject::binding_scope(client)?;
         self.storage.binding_disclosure(profile, &recipient).await
+    }
+
+    /// How `profile`'s approval in force for the organization of `client`
+    /// answers `requested`, from the owner of its evidence; none without
+    /// such an owner or an approval in force.
+    pub(crate) async fn approved_answer(
+        &self,
+        (client, issuer): (&OAuth2Client, &OidcIssuer),
+        profile: ProfileId,
+        requested: &[sid_core::models::ClaimRequest],
+    ) -> Result<Option<ApprovedAnswer>, PresentationRefused> {
+        let Some(owner) = self.evidence_owner(issuer) else {
+            return Ok(None);
+        };
+        let held = self
+            .disclosure_held_for(profile, client)
+            .await
+            .map_err(|e| PresentationRefused::Unavailable(e.to_string()))?
+            .and_then(|held| held.into_approved());
+        let Some(held) = held else {
+            return Ok(None);
+        };
+        let disclosure = owner
+            .held_answer(profile, issuer.recipient_org, &held, requested)
+            .await?;
+        Ok(Some(ApprovedAnswer { held, disclosure }))
+    }
+
+    /// Whether `disclosure`, the approved answer to `requested`, leaves
+    /// something for the holder to decide: a required claim it does not
+    /// answer, or another one `profile` has a value for now. A claim without
+    /// a value offers no choice, and its absence is no refusal
+    /// (authz/consent-flow.md, OIDC scope requests). The Profile is read
+    /// only where that changes the answer.
+    pub(crate) async fn disclosure_owed(
+        &self,
+        profile: ProfileId,
+        requested: &[sid_core::models::ClaimRequest],
+        disclosure: &SiteDisclosure,
+    ) -> Result<bool, SidError> {
+        let undecided: Vec<_> = requested
+            .iter()
+            .filter(|r| disclosure.undecided.contains(&r.claim_name))
+            .collect();
+        if undecided.is_empty() {
+            return Ok(false);
+        }
+        if undecided
+            .iter()
+            .any(|r| r.level == sid_core::models::ClaimLevel::Required)
+        {
+            return Ok(true);
+        }
+        let values = self.current_values(profile).await?;
+        Ok(undecided
+            .iter()
+            .any(|r| sid_core::models::consent::disclosed_for(r, &values).is_some()))
     }
 
     /// Refuse `profile_id` at the foreign recipient `issuer` serves when it

@@ -10,6 +10,7 @@
 use jiff::Timestamp;
 use sid_authn::browser_session::BrowserCsrf;
 use sid_core::Error as SidError;
+use sid_core::models::binding_disclosure::ApprovalDisclosure;
 use sid_core::models::{
     AuditEntry, AuthorizationDecision, AuthorizationOperation, AuthorizationOperationId,
     AuthorizationStatus, BrowserCsrfToken, ClaimChoice, ClaimLevel, ClaimRequest, ClaimSharing,
@@ -109,7 +110,9 @@ pub struct ConsentReview {
     /// never a refusal.
     pub unavailable: Vec<String>,
     /// For an operation awaiting a presentation: the held disclosure the
-    /// holder's client presents. Nothing else of the review applies then.
+    /// holder's client presents, and nothing else of the review applies. For
+    /// a review of the client alone: what that client receives of it once
+    /// approved, shown and not decided again.
     pub presentation: Option<crate::oauth::HeldPresentation>,
     /// The value a decision on this revision and these shown values carries.
     pub csrf: [u8; 64],
@@ -246,6 +249,10 @@ struct Reviewed {
     requests: Vec<ClaimRequest>,
     shown: Vec<(String, Option<DisclosedValue>)>,
     basis: Option<ReviewBasis>,
+    /// For a review of the client alone, what the recipient's approved
+    /// disclosure answers its site's request with: the approval leaves that
+    /// revision as it is.
+    rests_on: Option<crate::oauth::HeldPresentation>,
     /// What an approval presents is checked against.
     presentable: Option<Presentable>,
     /// See [`ConsentReview::unavailable`].
@@ -264,8 +271,10 @@ struct ReviewBasis {
 /// review's order, then the holder's consent to the client as it stood
 /// (consent-flow.md, decision, persistence and continuation: a delayed
 /// submission never undoes a later change), and for a foreign recipient the
-/// reviewed version and approved revision. A value changed, or a consent
-/// disconnected or revoked, after the review no longer matches.
+/// reviewed version and approved revision, or the approved revision alone
+/// where only the client was reviewed. A value changed, a disclosure
+/// replaced, or a consent disconnected or revoked, after the review no longer
+/// matches.
 fn shown_context(
     id: AuthorizationOperationId,
     revision: u64,
@@ -274,9 +283,13 @@ fn shown_context(
 ) -> Vec<u8> {
     let mut context = csrf_context(id, revision);
     context.extend_from_slice(&held_context(held));
-    match &reviewed.basis {
-        None => context.push(0),
-        Some(basis) => {
+    match (&reviewed.basis, &reviewed.rests_on) {
+        (None, None) => context.push(0),
+        (None, Some(held)) => {
+            context.push(2);
+            context.extend_from_slice(&held.revision.to_be_bytes());
+        }
+        (Some(basis), _) => {
             context.push(1);
             context.extend_from_slice(&basis.revision.to_be_bytes());
             context.extend_from_slice(&(basis.source.len() as u64).to_be_bytes());
@@ -331,6 +344,20 @@ fn held_context(held: Option<&ConsentRecord>) -> Vec<u8> {
 }
 
 use sid_core::models::consent::allowed_sharing;
+
+/// The interaction's outcome of the evidence owner's refusal to answer from
+/// or open the recipient's approved disclosure.
+fn refused_presentation(refused: crate::oauth::PresentationRefused) -> ConsentError {
+    match refused {
+        crate::oauth::PresentationRefused::Denied(reason) => {
+            tracing::info!(%reason, "no presentation for this recipient");
+            ConsentError::NotFound
+        }
+        crate::oauth::PresentationRefused::Unavailable(cause) => {
+            ConsentError::Store(SidError::Unavailable(cause))
+        }
+    }
+}
 
 /// The grants of `held`, the holder's consent, that a review counts as the
 /// disclosure held now: none when it is not active.
@@ -504,23 +531,43 @@ impl OAuth {
     /// recipient's approved disclosure: it is read over the version the
     /// owner of the Profile's evidence holds and the disclosure's committed
     /// revision. One of no claims (an entry by identity alone, even asked
-    /// to consent again) replaces nothing: a consent to the client is no
-    /// change of what the recipient holds.
+    /// to consent again, or a client asked about alone because the approved
+    /// disclosure answers its site's request) replaces nothing: a consent to
+    /// the client is no change of what the recipient holds. The latter stands
+    /// only while that disclosure answers the request.
     async fn reviewed(
         &self,
         issuer: &OidcIssuer,
         client: &OAuth2Client,
         operation: &AuthorizationOperation,
     ) -> Result<Reviewed, ConsentError> {
+        let owner = self.evidence_owner(issuer);
+        // No claim is reviewed: what the Profile holds now changes nothing
+        // here, so it is not read.
+        if operation.claim_requests.is_empty() {
+            let rests_on =
+                if owner.is_some() && operation.site_request.iter().flatten().next().is_some() {
+                    let answer = self.standing_answer(issuer, client, operation).await?;
+                    Some(self.opened_answer(issuer, operation, &answer).await?)
+                } else {
+                    None
+                };
+            return Ok(Reviewed {
+                requests: Vec::new(),
+                shown: Vec::new(),
+                basis: None,
+                rests_on,
+                presentable: None,
+                unavailable: Vec::new(),
+            });
+        }
         let values = self.current_values(operation.profile_id).await?;
-        let owner = self
-            .evidence_owner(issuer)
-            .filter(|_| !operation.claim_requests.is_empty());
         let Some(owner) = owner else {
             return Ok(Reviewed {
                 requests: operation.claim_requests.clone(),
                 shown: operation.shown(&values),
                 basis: None,
+                rests_on: None,
                 presentable: None,
                 unavailable: Vec::new(),
             });
@@ -537,15 +584,7 @@ impl OAuth {
         let version = owner
             .review(operation.profile_id, issuer.recipient_org, approved)
             .await
-            .map_err(|e| match e {
-                crate::oauth::PresentationRefused::Denied(reason) => {
-                    tracing::info!(%reason, "no review for this recipient");
-                    ConsentError::NotFound
-                }
-                crate::oauth::PresentationRefused::Unavailable(cause) => {
-                    ConsentError::Store(SidError::Unavailable(cause))
-                }
-            })?;
+            .map_err(refused_presentation)?;
         // The client's own requests, then each claim the disclosure decides
         // that the client does not ask about, with its conditions: the
         // holder reviews the whole replacement for the recipient.
@@ -597,6 +636,7 @@ impl OAuth {
                 source: version.source,
                 revision,
             }),
+            rests_on: None,
             presentable: Some(Presentable {
                 root: version.root,
                 openings,
@@ -670,123 +710,96 @@ impl OAuth {
     }
 
     /// What an operation awaiting a presentation presents: the recipient's
-    /// approved disclosure as committed, opened by its owner for exactly the
-    /// values the holder's consent presents to the site's request now, and
-    /// those names in ascending order. A consent changed so that nothing is
-    /// presented any more leaves nothing to present here.
+    /// approved disclosure as committed, opened by its owner for exactly what
+    /// that revision answers the site's request with, and those names in
+    /// ascending order. Only for a client the holder still admits; when
+    /// nothing is presented any more, there is nothing to present here.
     async fn held_presentation(
         &self,
         issuer: &OidcIssuer,
         client: &OAuth2Client,
         operation: &AuthorizationOperation,
     ) -> Result<(crate::oauth::HeldPresentation, Vec<String>), ConsentError> {
-        let owner = self.evidence_owner(issuer).ok_or(ConsentError::NotFound)?;
-        let (held, granted) = self.presented_from(client, operation).await?;
-        let presentation = owner
-            .held_presentation(operation.profile_id, issuer.recipient_org, &held, &granted)
-            .await
-            .map_err(|e| match e {
-                crate::oauth::PresentationRefused::Denied(reason) => {
-                    tracing::info!(%reason, "no presentation for this recipient");
-                    ConsentError::NotFound
-                }
-                crate::oauth::PresentationRefused::Unavailable(cause) => {
-                    ConsentError::Store(SidError::Unavailable(cause))
-                }
-            })?;
-        // The recipient's latest disclosure decides what is presented: a value
-        // or a confirmation the client's grant still names but a later whole
-        // replacement refused is omitted, and a required one refuses the
-        // entry. The owner opens or places nothing beyond what was asked, and
-        // a value travels only for a value claim of the signed request, a
-        // place only for a confirmation without value.
-        let requested = operation.site_request.as_deref().unwrap_or_default();
-        let kind = |name: &str| {
-            requested
-                .iter()
-                .find(|r| r.claim_name == name)
-                .map(|r| r.claim_type)
-        };
-        if presentation
-            .shared
-            .iter()
-            .any(|o| !granted.contains(&o.name) || kind(&o.name) != Some(ClaimType::Data))
-            || presentation.attested.iter().any(|i| {
-                !granted.contains(&i.name) || kind(&i.name) != Some(ClaimType::Attestation)
-            })
-        {
-            return Err(ConsentError::Presentation(
-                "the held disclosure presents what was not asked for".into(),
-            ));
-        }
-        let mut names: Vec<String> = presentation
-            .shared
-            .iter()
-            .map(|o| o.name.clone())
-            .chain(presentation.attested.iter().map(|i| i.name.clone()))
-            .collect();
-        names.sort_unstable();
-        let required_refused = operation.site_request.as_deref().is_some_and(|requested| {
-            requested.iter().any(|r| {
-                r.level == sid_core::models::ClaimLevel::Required
-                    && granted.contains(&r.claim_name)
-                    && !names.contains(&r.claim_name)
-            })
-        });
-        if required_refused {
-            tracing::info!(
-                client = %client.client_id,
-                "the latest disclosure refuses a required claim of the site's request"
-            );
+        self.storage
+            .get_consent_by_client(operation.profile_id, &operation.client_id)
+            .await?
+            .filter(|c| c.covers(operation.resource_id, &operation.scopes, &[]))
+            .ok_or(ConsentError::NotFound)?;
+        let answer = self.standing_answer(issuer, client, operation).await?;
+        let names = answer.disclosure.evidenced();
+        if names.is_empty() {
             return Err(ConsentError::NotFound);
         }
+        let presentation = self.opened_answer(issuer, operation, &answer).await?;
         Ok((presentation, names))
     }
 
-    /// The recipient's approved disclosure `operation` presents from and the
-    /// names of the values the holder's consent presents to the site's
-    /// request now, in ascending order; when none is presented any more,
-    /// there is nothing to present.
-    async fn presented_from(
+    /// `answer`'s approved revision opened by its owner for exactly what it
+    /// answers the site's request of `operation` with.
+    async fn opened_answer(
         &self,
+        issuer: &OidcIssuer,
+        operation: &AuthorizationOperation,
+        answer: &crate::oauth::ApprovedAnswer,
+    ) -> Result<crate::oauth::HeldPresentation, ConsentError> {
+        let owner = self.evidence_owner(issuer).ok_or(ConsentError::NotFound)?;
+        let names = answer.disclosure.evidenced();
+        let presentation = owner
+            .held_presentation(
+                operation.profile_id,
+                issuer.recipient_org,
+                &answer.held,
+                &names,
+            )
+            .await
+            .map_err(refused_presentation)?;
+        // One revision answered and opened: each value it shares, and the
+        // place of each confirmation without one, nothing more or less.
+        let shares = |name: &String| answer.disclosure.presented.contains(name);
+        if !presentation
+            .shared
+            .iter()
+            .map(|o| &o.name)
+            .eq(names.iter().filter(|n| shares(n)))
+            || !presentation
+                .attested
+                .iter()
+                .map(|i| &i.name)
+                .eq(names.iter().filter(|n| !shares(n)))
+        {
+            return Err(ConsentError::Presentation(
+                "the held disclosure is not opened as it answers the request".into(),
+            ));
+        }
+        Ok(presentation)
+    }
+
+    /// The recipient's approved disclosure and how it answers the site's
+    /// request of `operation` now; [`ConsentError::NotFound`] when none is
+    /// in force or it leaves something of that request for the holder to
+    /// decide, which this operation did not review.
+    async fn standing_answer(
+        &self,
+        issuer: &OidcIssuer,
         client: &OAuth2Client,
         operation: &AuthorizationOperation,
-    ) -> Result<
-        (
-            sid_core::models::binding_disclosure::ApprovedBindingDisclosure,
-            Vec<String>,
-        ),
-        ConsentError,
-    > {
+    ) -> Result<crate::oauth::ApprovedAnswer, ConsentError> {
         let requested = operation
             .site_request
             .as_deref()
             .ok_or(ConsentError::NotFound)?;
-        let consent = self
-            .storage
-            .get_consent_by_client(operation.profile_id, &operation.client_id)
-            .await?;
-        // Only an issuer with its own Profiles' evidence owner presents a
-        // held disclosure, and that owner presents verifications.
-        let disclosure =
-            Self::site_disclosure(consent.as_ref(), &client.client_id, requested, true)
-                .map_err(|_| ConsentError::NotFound)?
-                .ok_or(ConsentError::NotFound)?;
-        let mut names: Vec<String> = disclosure
-            .presented
-            .iter()
-            .map(|g| g.claim_name.clone())
-            .collect();
-        if names.is_empty() {
+        let answer = self
+            .approved_answer((client, issuer), operation.profile_id, requested)
+            .await
+            .map_err(refused_presentation)?
+            .ok_or(ConsentError::NotFound)?;
+        if self
+            .disclosure_owed(operation.profile_id, requested, &answer.disclosure)
+            .await?
+        {
             return Err(ConsentError::NotFound);
         }
-        names.sort_unstable();
-        let held = self
-            .disclosure_held_for(operation.profile_id, client)
-            .await?
-            .and_then(|held| held.into_approved())
-            .ok_or(ConsentError::NotFound)?;
-        Ok((held, names))
+        Ok(answer)
     }
 
     /// The operation `id` at `issuer`, for `session`, the browser's IdP
@@ -911,7 +924,7 @@ impl OAuth {
             shown: reviewed.shown,
             presentable: reviewed.presentable,
             unavailable: reviewed.unavailable,
-            presentation: None,
+            presentation: reviewed.rests_on,
             operation,
         })
     }
@@ -964,7 +977,7 @@ impl OAuth {
         {
             return Err(ConsentError::NotThisStep);
         }
-        let (decision, shown, held, replacement) = match decision {
+        let (decision, shown, held, disclosure) = match decision {
             SubmittedDecision::Deny => (AuthorizationDecision::Deny, Vec::new(), None, None),
             // The held disclosure, presented as it stands: bound to the same
             // revision and names its review showed, and exactly those values
@@ -1076,10 +1089,16 @@ impl OAuth {
                         )));
                     }
                 }
-                let replacement = match reviewed.basis {
-                    None => None,
+                let disclosure = match (reviewed.basis, &reviewed.rests_on) {
+                    (None, None) => None,
+                    // Checked again in the decision's commit: a replacement
+                    // landing after the read above makes this stale too.
+                    (None, Some(shown)) => Some(ApprovalDisclosure::Unchanged {
+                        recipient: sid_authn::subject::binding_scope(&client)?,
+                        revision: shown.revision,
+                    }),
                     // The absent claims with the conditions the review showed.
-                    Some(basis) => Some(
+                    (Some(basis), _) => Some(ApprovalDisclosure::Replaced(
                         self.sealed_replacement(
                             issuer,
                             &client,
@@ -1096,7 +1115,7 @@ impl OAuth {
                             basis,
                         )
                         .await?,
-                    ),
+                    )),
                 };
                 // The client is granted only what it asked for; the rest of
                 // the review replaced the recipient's disclosure alone. Both
@@ -1118,7 +1137,7 @@ impl OAuth {
                     },
                     reviewed.shown,
                     held,
-                    replacement,
+                    disclosure,
                 )
             }
         };
@@ -1137,7 +1156,7 @@ impl OAuth {
                 &decision,
                 &shown,
                 held.as_ref(),
-                replacement.as_ref(),
+                disclosure.as_ref(),
                 now,
                 ctx,
             )
