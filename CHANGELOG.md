@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.119](https://github.com/structured-id/sid/compare/v0.2.118...v0.2.119) - 2026-12-26
+
+### Fixed
+
+- *(ui)* name the details approved before at consent ([#1256](https://github.com/structured-id/sid/pull/1256))
+- *(oauth)* decide a client apart from the disclosure ([#1254](https://github.com/structured-id/sid/pull/1254))
+- *(disclosure)* end approvals with their holder ([#1251](https://github.com/structured-id/sid/pull/1251))
+
 ## [0.2.118](https://github.com/structured-id/sid/compare/v0.2.117...v0.2.118) - 2026-12-26
 
 ### Fixed
