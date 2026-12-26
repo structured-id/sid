@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.117](https://github.com/structured-id/sid/compare/v0.2.116...v0.2.117) - 2026-12-26
+
+### Fixed
+
+- *(auth)* end started sign-ins with revoked access ([#1246](https://github.com/structured-id/sid/pull/1246))
+- *(storage)* end issued links on access revocation ([#1243](https://github.com/structured-id/sid/pull/1243))
+
 ## [0.2.116](https://github.com/structured-id/sid/compare/v0.2.115...v0.2.116) - 2026-12-25
 
 ### Fixed
