@@ -223,6 +223,33 @@ fn an_enabled_host_service_reads_the_session_on_its_surface() {
     );
 }
 
+/// A host enables a service for its pages, which call it over gRPC-Web: every
+/// method of it admitting the caller's own session is on the surface, one
+/// declaring no HTTP binding included, and a method that admits no session is
+/// not. SID's built-in surface, named by nobody, keeps to the bound methods:
+/// the RPC form of authorization is no browser endpoint there.
+/// Bug prevented: a hosted edition's console refused its organization's own
+/// commands, declared for gRPC only, with "no such method under an issuer
+/// path", and an edge stripping the session from them.
+#[cfg(feature = "issuer-routes")]
+#[test]
+fn an_enabled_host_service_needs_no_http_binding() {
+    let surface = BrowserSurface::default()
+        .with_services(
+            sid_proto::FILE_DESCRIPTOR_SET,
+            &["sid.v1.authn.AuthService"],
+        )
+        .unwrap();
+    let unbound = "/sid.v1.authn.AuthService/OAuth2Authorize";
+    assert!(surface.admits_own_session(unbound));
+    assert_eq!(
+        surface.issuer_cookies(&format!("/api{unbound}")).session,
+        Some(SessionCookieUse::Read)
+    );
+    assert!(!surface.admits_own_session("/sid.v1.authn.AuthService/OAuth2Token"));
+    assert!(!BrowserSurface::builtin().admits_own_session(unbound));
+}
+
 /// A host's page registered on the surface as reading the session receives
 /// the issuer's session cookie and may set none; the same path on a surface
 /// without that registration, SID's built-in one included, receives nothing.

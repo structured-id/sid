@@ -261,11 +261,11 @@ pub fn issuer_cookies(endpoint: &str) -> IssuerCookies {
 
 /// The methods an installation's pages call on its issuer path in the
 /// browser's own session: SID's built-in ones and, explicitly enabled by the
-/// host, its own services' (an edition's console API). Each is a published
-/// method (it has an HTTP binding) whose access rule admits the caller's own
-/// session (`sid.v1.common.access`, `CREDENTIAL_KIND_OWN_SESSION`), read from
-/// the methods' own declarations. Describing a schema's access rules
-/// publishes none of its services: only a service named here is.
+/// host, its own services' (an edition's console API). Each is a method whose
+/// access rule admits the caller's own session (`sid.v1.common.access`,
+/// `CREDENTIAL_KIND_OWN_SESSION`), read from the methods' own declarations.
+/// Describing a schema's access rules publishes none of its services: only a
+/// service named here is.
 #[derive(Debug, Clone, Default)]
 pub struct BrowserSurface {
     own_session: std::collections::HashSet<String>,
@@ -287,7 +287,10 @@ impl BrowserSurface {
     }
 
     /// This surface with the services `services` of the descriptor set
-    /// `descriptors` enabled on it.
+    /// `descriptors` enabled on it: every method of theirs admitting the
+    /// caller's own session, one without an HTTP binding included. The pages
+    /// call over gRPC-Web; an annotation declares an HTTP form, not a
+    /// browser's access.
     #[cfg(feature = "issuer-routes")]
     pub fn with_services(
         mut self,
@@ -300,7 +303,7 @@ impl BrowserSurface {
             let service = pool
                 .get_service_by_name(name)
                 .ok_or_else(|| SurfaceError(format!("{name} is not in its descriptor set")))?;
-            own_session_methods(&pool, &service, &mut self.own_session);
+            own_session_methods(&pool, &service, |_| true, &mut self.own_session);
         }
         Ok(self)
     }
@@ -317,9 +320,7 @@ impl BrowserSurface {
     /// Whether the browser RPC `method` (its gRPC path) admits the caller's
     /// own session on this surface: a page acting in the browser's session
     /// (the administration console) calls it with the session cookie, so the
-    /// endpoint reads it. A method without an HTTP binding (the RPC form of
-    /// authorization, whose browser endpoint is `/oauth2/authorize`) is not
-    /// one.
+    /// endpoint reads it.
     pub fn admits_own_session(&self, method: &str) -> bool {
         self.own_session.contains(method)
     }
@@ -406,17 +407,27 @@ pub fn admits_own_session(method: &str) -> bool {
     BrowserSurface::builtin().admits_own_session(method)
 }
 
-/// SID's built-in surface: every built-in service's own-session methods,
-/// read once from the built-in descriptor set; empty without the route
-/// declarations.
+/// SID's built-in surface: every built-in service's own-session methods with
+/// an HTTP binding, read once from the built-in descriptor set; empty without
+/// the route declarations. No service is named for it, so a method declared
+/// for gRPC only (the RPC form of authorization, whose browser endpoint is
+/// `/oauth2/authorize`) stays off it.
 static BUILTIN_SURFACE: std::sync::LazyLock<BrowserSurface> = std::sync::LazyLock::new(|| {
     #[cfg(feature = "issuer-routes")]
     {
         let pool = prost_reflect::DescriptorPool::decode(sid_proto::FILE_DESCRIPTOR_SET)
             .expect("the built-in descriptor set decodes");
+        let http = pool
+            .get_extension_by_name("google.api.http")
+            .expect("the built-in set carries the HTTP annotations");
         let mut own_session = std::collections::HashSet::new();
         for service in pool.services() {
-            own_session_methods(&pool, &service, &mut own_session);
+            own_session_methods(
+                &pool,
+                &service,
+                |method| method.options().has_extension(&http),
+                &mut own_session,
+            );
         }
         BrowserSurface {
             own_session,
@@ -431,26 +442,23 @@ static BUILTIN_SURFACE: std::sync::LazyLock<BrowserSurface> = std::sync::LazyLoc
 #[cfg(feature = "issuer-routes")]
 const OWN_SESSION: i32 = 1;
 
-/// Add to `into` the gRPC paths of `service`'s methods (of `pool`) that have
-/// an HTTP binding and an access rule admitting the caller's own session.
+/// Add to `into` the gRPC paths of `service`'s methods (of `pool`) that
+/// `on_surface` selects and whose access rule admits the caller's own session.
 #[cfg(feature = "issuer-routes")]
 fn own_session_methods(
     pool: &prost_reflect::DescriptorPool,
     service: &prost_reflect::ServiceDescriptor,
+    on_surface: impl Fn(&prost_reflect::MethodDescriptor) -> bool,
     into: &mut std::collections::HashSet<String>,
 ) {
     use prost_reflect::Value;
-    let (Some(access), Some(http)) = (
-        pool.get_extension_by_name("sid.v1.common.access"),
-        pool.get_extension_by_name("google.api.http"),
-    ) else {
-        // A set without the access option or the HTTP annotations declares
-        // no method of either kind.
+    let Some(access) = pool.get_extension_by_name("sid.v1.common.access") else {
+        // A set without the access option declares no such rule.
         return;
     };
     for method in service.methods() {
         let options = method.options();
-        if !options.has_extension(&access) || !options.has_extension(&http) {
+        if !options.has_extension(&access) || !on_surface(&method) {
             continue;
         }
         let Value::Message(rule) = options.get_extension(&access).into_owned() else {

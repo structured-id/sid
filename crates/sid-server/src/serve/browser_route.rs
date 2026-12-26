@@ -98,12 +98,11 @@ pub const BROWSER_METHODS: &[&str] = &[
 
 /// Whether `method` (a gRPC path) is served under an issuer path of an
 /// installation whose browser surface is `surface`: the sign-in surface, and
-/// every published method admitting the browser's own session on that
-/// surface, which an installation reached only through its issuer path (a
-/// hosted site) answers there to its own pages. A host's own service is on
-/// the surface only where the host enabled it, so the others served beside
-/// SID's stay off the issuer path, and a method without an HTTP binding
-/// stays internal. The access guard still admits each call by its rule, the
+/// every method admitting the browser's own session on that surface, which an
+/// installation reached only through its issuer path (a hosted site) answers
+/// there to its own pages. A host's own service is on the surface only where
+/// the host enabled it, so the others served beside SID's stay off the issuer
+/// path. The access guard still admits each call by its rule, the
 /// installation's session and the page's origin.
 pub(crate) fn published(method: &str, surface: &BrowserSurface) -> bool {
     BROWSER_METHODS.contains(&method) || surface.admits_own_session(method)
