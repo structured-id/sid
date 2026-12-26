@@ -2770,12 +2770,14 @@ async fn a_direct_entry_follows_the_holders_decision_on_its_sites_request() {
         .continue_operation(&sign_in, &issuer, Some(session.clone()), id)
         .await
         .unwrap();
-    let recorded = presented.attested.lock().unwrap();
-    assert_eq!(recorded.len(), count + 1, "one proof made");
-    assert_eq!(
-        recorded.last().unwrap(),
-        &(vec!["email".to_owned()], vec!["email".to_owned()])
-    );
+    {
+        let recorded = presented.attested.lock().unwrap();
+        assert_eq!(recorded.len(), count + 1, "one proof made");
+        assert_eq!(
+            recorded.last().unwrap(),
+            &(vec!["email".to_owned()], vec!["email".to_owned()])
+        );
+    }
     assert!(
         !presented
             .opened
@@ -2787,7 +2789,6 @@ async fn a_direct_entry_follows_the_holders_decision_on_its_sites_request() {
             .any(|(name, _)| name == "email"),
         "the address is confirmed, not opened"
     );
-    drop(recorded);
 
     // A Profile whose former holder's approval ended with their access, at
     // revision 3: the next holder reviews exactly the site's request, over
