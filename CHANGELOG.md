@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.118](https://github.com/structured-id/sid/compare/v0.2.117...v0.2.118) - 2026-12-26
+
+### Fixed
+
+- *(server)* publish enabled host methods declared for gRPC only ([#1248](https://github.com/structured-id/sid/pull/1248))
+
 ## [0.2.117](https://github.com/structured-id/sid/compare/v0.2.116...v0.2.117) - 2026-12-26
 
 ### Fixed
