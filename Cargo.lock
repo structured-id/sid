@@ -501,7 +501,7 @@ dependencies = [
  "cexpr",
  "clang-sys",
  "log",
- "prettyplease 0.3.0",
+ "prettyplease 0.3.1",
  "proc-macro2",
  "quote",
  "regex",
@@ -633,7 +633,7 @@ checksum = "7b8a07831e6b0d9038b116b052b6534bfb96d7a2363c77dcb3a141368bec7b42"
 dependencies = [
  "darling 0.24.1",
  "ident_case",
- "prettyplease 0.3.0",
+ "prettyplease 0.3.1",
  "proc-macro2",
  "quote",
  "syn 3.0.10",
@@ -721,9 +721,9 @@ checksum = "37b2a672a2cb129a2e41c10b1224bb368f9f37a2b16b612598138befd7b37eb5"
 
 [[package]]
 name = "cc"
-version = "1.15.0"
+version = "1.16.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6bcc41d6ea6a5a81790848dd0b869637a838ca83a3947105d9d9e415cb25f915"
+checksum = "7739e4728d64ba8d226aaa7b43327ae0f9c96845bd55e846e2611132900b3be4"
 dependencies = [
  "find-msvc-tools",
  "jobserver",
@@ -1013,9 +1013,9 @@ checksum = "396de984970346b0d9e93d1415082923c679e5ae5c3ee3dcbd104f5610af126b"
 
 [[package]]
 name = "coordinode-client"
-version = "0.19.0"
+version = "0.20.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "855bdaa4dd9843bf822402dcc9b556d2c9519b1a63e9feddeebce32c6874bb7d"
+checksum = "e436201417c6fdb59fc0d8200391acd7c71dc7fdd8c36ef8fd5577c2c0af3826"
 dependencies = [
  "h2",
  "http-body",
@@ -1023,8 +1023,10 @@ dependencies = [
  "prost",
  "prost-types",
  "rand 0.10.5",
+ "rmp-serde",
  "rmpv",
  "rustls",
+ "serde",
  "sid-crypto",
  "thiserror 2.0.24",
  "tokio",
@@ -1037,9 +1039,9 @@ dependencies = [
 
 [[package]]
 name = "coordinode-cluster"
-version = "0.19.0"
+version = "0.20.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e276a7f50b4b22ebd76a2d588bc9da1151f20d86236c331bc7ef01775c1c1cc0"
+checksum = "7ef8b2724840bc608b6afbccc19de06e2f70ac7e807ba76eba3601bd6d2983aa"
 dependencies = [
  "coordinode-storage",
  "parking_lot 0.13.0",
@@ -1052,9 +1054,9 @@ dependencies = [
 
 [[package]]
 name = "coordinode-core"
-version = "0.19.0"
+version = "0.20.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c756494dddee022771e8103f7b15aef792529afa5440e4329fefaf8a3268d32e"
+checksum = "bae8193de41ccd4e40d3075626355ac01c226175c06cc21776b375da130624e4"
 dependencies = [
  "atomic-waker",
  "bytes",
@@ -1074,9 +1076,9 @@ dependencies = [
 
 [[package]]
 name = "coordinode-embed"
-version = "0.19.0"
+version = "0.20.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1d6fce1fd8de467656c63e3bc76c4cdddfd6a063b81d5de300aedc1b401ab61d"
+checksum = "b67cf6e348cb015fe15d3913acf7702475c6044e2ac209ff8341d1f80de59d2e"
 dependencies = [
  "coordinode-core",
  "coordinode-lsm-tree",
@@ -1100,9 +1102,9 @@ dependencies = [
 
 [[package]]
 name = "coordinode-lsm-tree"
-version = "8.1.3"
+version = "8.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ad481d391fffe79fef5b1d6ebe40593a81289ef22347a0828c9b9d21d69b1fae"
+checksum = "883f4b5ac821b6c29f872793c3f6ea213c39f52170ff01511707508e33de0494"
 dependencies = [
  "arc-swap",
  "cpufeatures 0.3.2",
@@ -1127,9 +1129,9 @@ dependencies = [
 
 [[package]]
 name = "coordinode-modality"
-version = "0.19.0"
+version = "0.20.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "13e74e8c52b9e42a35017f754bd4d3e5e02335778944432a65cca2f6cdc7641e"
+checksum = "e75222afebe66469921a6a17b18365d0376af51798bb86d50f55802afe0e7c49"
 dependencies = [
  "bytes",
  "coordinode-core",
@@ -1147,9 +1149,9 @@ dependencies = [
 
 [[package]]
 name = "coordinode-query"
-version = "0.19.0"
+version = "0.20.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "20bb7a6a9f1c89551fe98ff45bd0e1e0ad95ecfc5baecc4e2c676a0350df608f"
+checksum = "3121fa74fcf1975044171f4b9a7db153e6a3fb95325e8bdd9a86d0428cd7dfeb"
 dependencies = [
  "coordinode-cluster",
  "coordinode-core",
@@ -1180,9 +1182,9 @@ dependencies = [
 
 [[package]]
 name = "coordinode-replicate"
-version = "0.19.0"
+version = "0.20.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "574bffee981be9cc414aa38802b44e9c4899036550c7ce300c4ee21e5c8ab077"
+checksum = "16bcc1518fbb615c63149256140775cd07e10ac445c90ef8a1480b4b26cd3263"
 dependencies = [
  "coordinode-core",
  "coordinode-storage",
@@ -1196,15 +1198,16 @@ dependencies = [
 
 [[package]]
 name = "coordinode-search"
-version = "0.19.0"
+version = "0.20.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c1d8a7a87fae9f85a7002ffd202cec4a4e830928113d36c5ed385bd8332270cb"
+checksum = "0c741726443190bf034796943d4f1ce56ff4031608dfe4f904b97023b94a14c5"
 dependencies = [
  "aes-gcm",
  "coordinode-core",
  "coordinode-storage",
- "frostem 3.20261223.0",
+ "frostem 3.20261223.1",
  "hmac",
+ "parking_lot 0.13.0",
  "rand 0.10.5",
  "serde",
  "sha2 0.11.3",
@@ -1216,15 +1219,16 @@ dependencies = [
 
 [[package]]
 name = "coordinode-storage"
-version = "0.19.0"
+version = "0.20.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "43c9da52eb5657f94b0807e6e73c5a5ed90f1b9ee2cdd288c3d022a646497592"
+checksum = "b301623732e167ced636ad61dfdf7fae69807ce7138aecca6076044d653e8f35"
 dependencies = [
  "bytes",
  "coordinode-core",
  "coordinode-lsm-tree",
  "crc32c",
  "crc32fast",
+ "file-id",
  "flume",
  "fs4 1.1.1",
  "log",
@@ -1248,9 +1252,9 @@ dependencies = [
 
 [[package]]
 name = "coordinode-vector"
-version = "0.19.0"
+version = "0.20.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d66081522720c330dee30fd2ff7e8e9b745576c737903402560c7a8431385e40"
+checksum = "a6989c596f0c8d520e025ae94532b154565574e2660490fada145b6a15ee36f5"
 dependencies = [
  "coordinode-core",
  "coordinode-storage",
@@ -2149,6 +2153,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "64cd1e32ddd350061ae6edb1b082d7c54915b5c672c389143b9a63403a109f24"
 
 [[package]]
+name = "file-id"
+version = "0.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e1fc6a637b6dc58414714eddd9170ff187ecb0933d4c7024d1abbd23a3cc26e9"
+dependencies = [
+ "windows-sys 0.60.2",
+]
+
+[[package]]
 name = "find-msvc-tools"
 version = "0.1.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2261,9 +2274,9 @@ checksum = "9e2488a10218a17366ce6bd38b6d081b4387a9548d350029db9feddc9bb44d6d"
 
 [[package]]
 name = "frostem"
-version = "3.20261223.0"
+version = "3.20261223.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3fb54e52552acf7565af3364940f1a2805ed056a65ceaeb2e0c085c76829e7c1"
+checksum = "b0e4c068a86b0cdb49c2560ab6cde3d95e18dd2ac6e014fa59d51ecba6223c0f"
 
 [[package]]
 name = "fs4"
@@ -4679,9 +4692,9 @@ dependencies = [
 
 [[package]]
 name = "prettyplease"
-version = "0.3.0"
+version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2bfe0f4c752e450fc2faf62654f1c134747922825d5b04ca717b8874f41a40c0"
+checksum = "8028fe432c062400a200c8de24e184a5ef286b7430d4405f5bbf99d03bb1d642"
 dependencies = [
  "proc-macro2",
  "syn 3.0.10",
@@ -4725,9 +4738,9 @@ dependencies = [
 
 [[package]]
 name = "proc-macro2"
-version = "1.0.107"
+version = "1.0.109"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9"
+checksum = "34611df00ec4384840ce3db3961b9140195898b223594a99760834a95c39a2b0"
 dependencies = [
  "unicode-ident",
 ]
@@ -4788,7 +4801,7 @@ dependencies = [
  "log",
  "multimap",
  "petgraph",
- "prettyplease 0.3.0",
+ "prettyplease 0.3.1",
  "prost",
  "prost-types",
  "pulldown-cmark",
@@ -5492,9 +5505,9 @@ dependencies = [
 
 [[package]]
 name = "saa"
-version = "5.6.11"
+version = "5.6.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "be523773472ef1cc4a10345071a6ea2f9ca31d3711cce0be4ae99b0ac5b5d2d1"
+checksum = "f38ee1614d412d25c4d210d230b039b301bd8c0d45e17a0d26327826d9d0c37a"
 
 [[package]]
 name = "salsa20"
@@ -5657,9 +5670,9 @@ dependencies = [
 
 [[package]]
 name = "serde-saphyr"
-version = "3.1.0"
+version = "3.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5587fbafefea75483aab6909a20bb990d235b20b98e9d021e41c761cc9b38d02"
+checksum = "34d6267b8456f3b735f8b11b9ac358f269f18fddcc948ec588f0fa64cfc230fe"
 dependencies = [
  "annotate-snippets",
  "base64 0.23.1",
@@ -8324,9 +8337,9 @@ checksum = "aa04c955db05429d464c74d495c1ee677e1866e783a4c3747f9c0cef7756cabf"
 
 [[package]]
 name = "unicode-security"
-version = "0.1.3"
+version = "0.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4a23f3d0a5f302dbfdc8c5303c943c325e67cb478611bf1f44fb4c1520c64eb7"
+checksum = "d77c56c18e64402692271d77b6cd686a24aa9d3f66eaf185ca507858cae42d7d"
 dependencies = [
  "unicode-normalization",
  "unicode-script",
@@ -8779,7 +8792,7 @@ version = "0.52.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "282be5f36a8ce781fad8c8ae18fa3f9beff57ec1b52cb3de0789201425d9a33d"
 dependencies = [
- "windows-targets",
+ "windows-targets 0.52.6",
 ]
 
 [[package]]
@@ -8788,7 +8801,16 @@ version = "0.59.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1e38bc4d79ed67fd075bcc251a1c39b32a1776bbe92e5bef1f0bf1f8c531853b"
 dependencies = [
- "windows-targets",
+ "windows-targets 0.52.6",
+]
+
+[[package]]
+name = "windows-sys"
+version = "0.60.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f2f500e4d28234f72040990ec9d39e3a6b950f9f22d3dba18416c35882612bcb"
+dependencies = [
+ "windows-targets 0.53.5",
 ]
 
 [[package]]
@@ -8815,14 +8837,31 @@ version = "0.52.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9b724f72796e036ab90c1021d4780d4d3d648aca59e491e6b98e725b84e99973"
 dependencies = [
- "windows_aarch64_gnullvm",
- "windows_aarch64_msvc",
- "windows_i686_gnu",
- "windows_i686_gnullvm",
- "windows_i686_msvc",
- "windows_x86_64_gnu",
- "windows_x86_64_gnullvm",
- "windows_x86_64_msvc",
+ "windows_aarch64_gnullvm 0.52.6",
+ "windows_aarch64_msvc 0.52.6",
+ "windows_i686_gnu 0.52.6",
+ "windows_i686_gnullvm 0.52.6",
+ "windows_i686_msvc 0.52.6",
+ "windows_x86_64_gnu 0.52.6",
+ "windows_x86_64_gnullvm 0.52.6",
+ "windows_x86_64_msvc 0.52.6",
+]
+
+[[package]]
+name = "windows-targets"
+version = "0.53.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4945f9f551b88e0d65f3db0bc25c33b8acea4d9e41163edf90dcd0b19f9069f3"
+dependencies = [
+ "windows-link 0.2.1",
+ "windows_aarch64_gnullvm 0.53.1",
+ "windows_aarch64_msvc 0.53.1",
+ "windows_i686_gnu 0.53.1",
+ "windows_i686_gnullvm 0.53.1",
+ "windows_i686_msvc 0.53.1",
+ "windows_x86_64_gnu 0.53.1",
+ "windows_x86_64_gnullvm 0.53.1",
+ "windows_x86_64_msvc 0.53.1",
 ]
 
 [[package]]
@@ -8832,10 +8871,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32a4622180e7a0ec044bb555404c800bc9fd9ec262ec147edd5989ccd0c02cd3"
 
 [[package]]
+name = "windows_aarch64_gnullvm"
+version = "0.53.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a9d8416fa8b42f5c947f8482c43e7d89e73a173cead56d044f6a56104a6d1b53"
+
+[[package]]
 name = "windows_aarch64_msvc"
 version = "0.52.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "09ec2a7bb152e2252b53fa7803150007879548bc709c039df7627cabbd05d469"
+
+[[package]]
+name = "windows_aarch64_msvc"
+version = "0.53.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b9d782e804c2f632e395708e99a94275910eb9100b2114651e04744e9b125006"
 
 [[package]]
 name = "windows_i686_gnu"
@@ -8844,10 +8895,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8e9b5ad5ab802e97eb8e295ac6720e509ee4c243f69d781394014ebfe8bbfa0b"
 
 [[package]]
+name = "windows_i686_gnu"
+version = "0.53.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "960e6da069d81e09becb0ca57a65220ddff016ff2d6af6a223cf372a506593a3"
+
+[[package]]
 name = "windows_i686_gnullvm"
 version = "0.52.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0eee52d38c090b3caa76c563b86c3a4bd71ef1a819287c19d586d7334ae8ed66"
+
+[[package]]
+name = "windows_i686_gnullvm"
+version = "0.53.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fa7359d10048f68ab8b09fa71c3daccfb0e9b559aed648a8f95469c27057180c"
 
 [[package]]
 name = "windows_i686_msvc"
@@ -8856,10 +8919,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "240948bc05c5e7c6dabba28bf89d89ffce3e303022809e73deaefe4f6ec56c66"
 
 [[package]]
+name = "windows_i686_msvc"
+version = "0.53.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1e7ac75179f18232fe9c285163565a57ef8d3c89254a30685b57d83a38d326c2"
+
+[[package]]
 name = "windows_x86_64_gnu"
 version = "0.52.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "147a5c80aabfbf0c7d901cb5895d1de30ef2907eb21fbbab29ca94c5b08b1a78"
+
+[[package]]
+name = "windows_x86_64_gnu"
+version = "0.53.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9c3842cdd74a865a8066ab39c8a7a473c0778a3f29370b5fd6b4b9aa7df4a499"
 
 [[package]]
 name = "windows_x86_64_gnullvm"
@@ -8868,10 +8943,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "24d5b23dc417412679681396f2b49f3de8c1473deb516bd34410872eff51ed0d"
 
 [[package]]
+name = "windows_x86_64_gnullvm"
+version = "0.53.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0ffa179e2d07eee8ad8f57493436566c7cc30ac536a3379fdf008f47f6bb7ae1"
+
+[[package]]
 name = "windows_x86_64_msvc"
 version = "0.52.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
+
+[[package]]
+name = "windows_x86_64_msvc"
+version = "0.53.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d6bbff5f0aada427a1e5a6da5f1f98158182f26556f345ac9e04d36d0ebed650"
 
 [[package]]
 name = "winnow"
