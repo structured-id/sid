@@ -4041,6 +4041,8 @@ async fn test_admin_update_client_role() {
             backchannel_logout_retries: None,
             // Left out: the logout endpoint stays as it is.
             backchannel_logout: None,
+            // Left out: the client is no federation site's.
+            participant_admission: None,
         },
     );
 

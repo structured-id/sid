@@ -2710,13 +2710,16 @@ async fn stored_oauth2_client(backend: &dyn StorageBackend, prefix: &str) -> OAu
     backend.get_oauth2_client(&cid).await.unwrap().unwrap()
 }
 
-/// An update over the revision it read is stored and moves the revision on.
+/// An update over the revision it read is stored and moves the revision on,
+/// a replaced secret and a site's replaced evidence included.
 pub async fn test_oauth2_client_update(backend: &dyn StorageBackend) {
     let mut client = stored_oauth2_client(backend, "test-client-upd").await;
     let read = client.revision;
 
     client.active = false;
     client.client_name = "Updated Client".to_string();
+    client.client_secret_hash = Some(b"replaced secret's hash".to_vec());
+    client.participant_admission = Some(b"replaced evidence".to_vec());
     assert!(
         backend
             .update_oauth2_client(&client, test_audit())
@@ -2731,6 +2734,11 @@ pub async fn test_oauth2_client_update(backend: &dyn StorageBackend) {
         .unwrap();
     assert!(!retrieved.active);
     assert_eq!(retrieved.client_name, "Updated Client");
+    assert_eq!(retrieved.client_secret_hash, client.client_secret_hash);
+    assert_eq!(
+        retrieved.participant_admission,
+        client.participant_admission
+    );
     assert_eq!(retrieved.revision, read + 1);
 }
 

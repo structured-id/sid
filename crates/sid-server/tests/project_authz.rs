@@ -90,6 +90,15 @@ async fn test_project_rpcs_refuse_a_non_admin() {
             .await
             .err()
             .map(|e| e.code()),
+        p.rotate_client_secret(authed(
+            RotateClientSecretRequest {
+                client_id: "sid_any".to_string(),
+            },
+            &token,
+        ))
+        .await
+        .err()
+        .map(|e| e.code()),
         p.list_applications(authed(
             ListApplicationsRequest {
                 project_id: Some(ProjectId::SYSTEM.into()),

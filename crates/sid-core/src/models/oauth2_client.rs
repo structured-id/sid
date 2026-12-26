@@ -447,16 +447,23 @@ impl OAuth2Client {
         self.token_endpoint_auth_method == TokenEndpointAuthMethod::None
     }
 
+    /// Whether the client's registered method authenticates it with a secret,
+    /// rather than with its own keys or not at all.
+    pub fn authenticates_with_secret(&self) -> bool {
+        match self.token_endpoint_auth_method {
+            TokenEndpointAuthMethod::ClientSecretBasic
+            | TokenEndpointAuthMethod::ClientSecretPost => true,
+            TokenEndpointAuthMethod::None | TokenEndpointAuthMethod::PrivateKeyJwt => false,
+        }
+    }
+
     /// Why this client cannot authenticate by its registered method, if it
     /// cannot: a secret method needs a secret, `private_key_jwt` needs keys.
     pub fn credential_problem(&self) -> Option<&'static str> {
+        if self.authenticates_with_secret() && self.client_secret_hash.is_none() {
+            return Some("a secret-based token_endpoint_auth_method needs a client secret");
+        }
         match self.token_endpoint_auth_method {
-            TokenEndpointAuthMethod::ClientSecretBasic
-            | TokenEndpointAuthMethod::ClientSecretPost
-                if self.client_secret_hash.is_none() =>
-            {
-                Some("a secret-based token_endpoint_auth_method needs a client secret")
-            }
             TokenEndpointAuthMethod::PrivateKeyJwt if self.jwks.is_none() => {
                 Some("private_key_jwt needs the client's jwks")
             }

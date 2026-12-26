@@ -1004,6 +1004,58 @@ async fn secret_authenticates(svc: &TestServices, client_id: &str, secret: &str)
         .is_ok()
 }
 
+/// The service answers a client's replaced secret in the response, once: the
+/// retry of a lost answer names the same client with the field empty.
+#[tokio::test]
+async fn test_client_secret_rotation_answers_the_secret_once() {
+    let svc = TestServices::new(MockStorage::new().with_system_project());
+    let token = issue_admin_token(&svc.jwt, ProfileId::generate());
+    let created = svc
+        .project
+        .create_application(keyed(
+            CreateApplicationRequest {
+                project_id: Some(sid_core::models::ProjectId::SYSTEM.into()),
+                name: "app".into(),
+                client: Some(ClientRoleSettings {
+                    redirect_uris: vec!["https://app.sid.example.com/cb".into()],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            &token,
+            Some("op-app"),
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let client_id = created.application.unwrap().client.unwrap().client_id;
+    let rotate = || {
+        keyed(
+            RotateClientSecretRequest {
+                client_id: client_id.clone(),
+            },
+            &token,
+            Some("op-rotate-client"),
+        )
+    };
+    let first = svc
+        .project
+        .rotate_client_secret(rotate())
+        .await
+        .unwrap()
+        .into_inner();
+    let retry = svc
+        .project
+        .rotate_client_secret(rotate())
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!first.client_secret.is_empty());
+    assert_ne!(first.client_secret, created.client_secret);
+    assert!(retry.client_secret.is_empty());
+    assert_eq!(retry.application, first.application);
+}
+
 /// A rotation's response is lost and retried: the retry answers with the
 /// credentials it left, the new secret empty since only its verifier is
 /// kept, and rotates nothing again.
