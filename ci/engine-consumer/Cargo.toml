@@ -53,6 +53,8 @@ async-trait = "0.1"
 jiff = "1"
 secrecy = "0.10"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+# The host's log, where the engine's warnings go.
+tracing-subscriber = "0.3"
 url = "2"
 uuid = { version = "1", features = ["v7"] }
 

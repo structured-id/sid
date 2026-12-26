@@ -113,6 +113,50 @@ fn check(holds: bool, what: &str) -> Result<(), Failure> {
     }
 }
 
+/// Read until `done` holds for what was read, for at most ten seconds. When
+/// it never does, the failure tells the stored state last read apart from
+/// reads that failed or did not return.
+async fn until<T: std::fmt::Debug>(
+    what: &str,
+    mut read: impl AsyncFnMut() -> Result<T, Failure>,
+    done: impl Fn(&T) -> bool,
+) -> Result<(), Failure> {
+    let started = std::time::Instant::now();
+    let (mut answered, mut failed) = (0u32, 0u32);
+    let (mut last, mut last_failure) = (None, None);
+    let mut asked = started;
+    let reading = async {
+        loop {
+            asked = std::time::Instant::now();
+            match read().await {
+                Ok(value) if done(&value) => return,
+                Ok(value) => {
+                    answered += 1;
+                    last = Some((started.elapsed(), value));
+                }
+                Err(e) => {
+                    failed += 1;
+                    last_failure = Some((started.elapsed(), e.to_string()));
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    if tokio::time::timeout(Duration::from_secs(10), reading)
+        .await
+        .is_ok()
+    {
+        println!("verified: {what}");
+        return Ok(());
+    }
+    Err(format!(
+        "not verified: {what}: {answered} reads answered, the last {last:?}; {failed} failed, \
+         the last {last_failure:?}; the latest began {:?} ago",
+        asked.elapsed()
+    )
+    .into())
+}
+
 /// The host's files: the databases and the master key, under one directory.
 struct Host {
     dir: PathBuf,
@@ -1754,6 +1798,12 @@ impl HostStore for CoordinodeHost {
 
 #[tokio::main]
 async fn main() -> Result<(), Failure> {
+    // What the engine reports instead of returning (a claim or an outcome
+    // its store refused) goes to the host's log.
+    tracing_subscriber::fmt()
+        .with_max_level(tracing_subscriber::filter::LevelFilter::WARN)
+        .with_writer(std::io::stderr)
+        .init();
     // The host's selection: pure-Rust primitives, JWT and TLS providers.
     sid_crypto::jwt::rustcrypto::provider()
         .install_default()
@@ -2658,17 +2708,12 @@ async fn run<S: HostStore>() -> Result<(), Failure> {
     // The first start sends no mail and runs no federation site: the CE work
     // assembles without either and settles everything owed so far.
     let running = engine(&served, Capabilities::default(), vec![])?.start();
-    if tokio::time::timeout(Duration::from_secs(10), async {
-        while due_work(storage.as_ref()).await.map(|w| w.len()).ok() != Some(1) {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .is_err()
-    {
-        let owed = due_work(storage.as_ref()).await?;
-        return Err(format!("the CE handlers settle the CE work; still owed: {owed:?}").into());
-    }
+    until(
+        "the CE handlers settle the CE work",
+        async || due_work(storage.as_ref()).await,
+        |owed| owed.len() == 1,
+    )
+    .await?;
     running.drain().await?;
     let (completed, scheduled) = ce_work_settled(storage.as_ref(), &client.operations).await?;
     check(
@@ -2846,14 +2891,16 @@ async fn run<S: HostStore>() -> Result<(), Failure> {
         vec![Arc::new(Probe(kind))],
     )?
     .start();
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while work_state(target_storage.as_ref(), &work).await.ok() != Some(WorkState::Completed) {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .map_err(|_| "the restored engine completes the work the source left pending")?;
-    println!("verified: the restored engine completes the work the source left pending");
+    until(
+        "the restored engine completes the work the source left pending",
+        async || Ok(target_storage.get_work(work.id).await?),
+        |record| {
+            record
+                .as_ref()
+                .is_some_and(|r| r.state == WorkState::Completed)
+        },
+    )
+    .await?;
     running.drain().await?;
     check(
         due_work(target_storage.as_ref()).await?.is_empty(),
