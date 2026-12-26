@@ -211,6 +211,26 @@ fn consume(tx: &Statements<'_>, id: Uuid) -> SidResult<()> {
     Ok(())
 }
 
+/// End in `tx` the unused sign-in links to the login addresses of `profile`;
+/// none is mailed again.
+pub(super) fn end_unused_links(tx: &Statements<'_>, profile: ProfileId) -> SidResult<()> {
+    let addresses = tx.run(
+        "MATCH (p:SidPrincipal) WHERE p.assigned_profile_id = $id AND p.principal_type = 'email'
+         RETURN p.value AS value",
+        Params::default().with("id", Value::Binary(profile.as_bytes().to_vec())),
+    )?;
+    for address in &addresses {
+        tx.run(
+            "MATCH (l:SidMagicLink) WHERE l.email = $email AND l.consumed = false
+             SET l.consumed = true, l.sealed_token = $empty",
+            Params::default()
+                .with("email", Value::String(get_text(address, "value")?))
+                .with("empty", Value::Binary(Vec::new())),
+        )?;
+    }
+    Ok(())
+}
+
 /// Delete in `tx` the closure request and export jobs of `profile`.
 pub(super) fn delete_profile_records(tx: &Statements<'_>, profile: ProfileId) -> SidResult<()> {
     for query in [

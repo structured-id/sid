@@ -1536,6 +1536,8 @@ impl CoordinodeBackend {
             let sessions = end_profile_sessions(tx, stored.id, &end, &mut ctx)?;
             let pats = super::directory::revoke_active(tx, stored.id, &revoked_by)?;
             let credentials = super::credential::revoke_credentials_in(tx, stored.id)?;
+            super::reset::end_open_resets(tx, stored.id)?;
+            super::lifecycle::end_unused_links(tx, stored.id)?;
             let consents = super::consent::revoke_consents_in(tx, stored.id)?;
             let revocation = sid_core::models::ProfileRevocation {
                 sessions,
