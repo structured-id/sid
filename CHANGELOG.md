@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.121](https://github.com/structured-id/sid/compare/v0.2.120...v0.2.121) - 2026-12-26
+
+### Added
+
+- *(projects)* replace a client's secret and a site's admission ([#1264](https://github.com/structured-id/sid/pull/1264))
+
+### Other
+
+- *(deps)* move CoordiNode to 0.20 ([#1261](https://github.com/structured-id/sid/pull/1261))
+- update Cargo.lock dependencies
+
 ## [0.2.120](https://github.com/structured-id/sid/compare/v0.2.119...v0.2.120) - 2026-12-26
 
 ### Fixed
