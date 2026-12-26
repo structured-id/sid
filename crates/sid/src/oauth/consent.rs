@@ -527,13 +527,15 @@ impl OAuth {
         };
         // The composition and the revision come from one read of the
         // approved disclosure: a replacement committed since the operation
-        // was held is what this review replaces.
+        // was held is what this review replaces. An ended approval keeps
+        // nothing decided, only the revision the next one is built on.
         let held = self
-            .approved_disclosure(operation.profile_id, client)
+            .disclosure_held_for(operation.profile_id, client)
             .await?;
-        let revision = held.as_ref().map_or(0, |held| held.revision);
+        let revision = held.as_ref().map_or(0, |held| held.revision());
+        let approved = held.as_ref().and_then(|held| held.approved());
         let version = owner
-            .review(operation.profile_id, issuer.recipient_org, held.as_ref())
+            .review(operation.profile_id, issuer.recipient_org, approved)
             .await
             .map_err(|e| match e {
                 crate::oauth::PresentationRefused::Denied(reason) => {
@@ -780,8 +782,9 @@ impl OAuth {
         }
         names.sort_unstable();
         let held = self
-            .approved_disclosure(operation.profile_id, client)
+            .disclosure_held_for(operation.profile_id, client)
             .await?
+            .and_then(|held| held.into_approved())
             .ok_or(ConsentError::NotFound)?;
         Ok((held, names))
     }

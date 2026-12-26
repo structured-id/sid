@@ -130,37 +130,52 @@ pub trait AuthorizationOperationStore: Send + Sync {
         ctx: MutationContext,
     ) -> Result<bool>;
 
-    /// The approved disclosure the relationship of `profile` with
-    /// `recipient` holds now; none before the holder approved one.
+    /// What the relationship of `profile` with `recipient` holds of its
+    /// disclosure now: the approval in force, or the revision of one that
+    /// ended, read together so a review is built on both; none before the
+    /// first approval.
+    async fn binding_disclosure(
+        &self,
+        profile: sid_core::models::ProfileId,
+        recipient: &sid_core::models::BindingScope,
+    ) -> Result<Option<sid_core::models::binding_disclosure::BindingDisclosure>>;
+
+    /// The approved disclosure in force for the relationship of `profile`
+    /// with `recipient`; none before its holder approved one.
     async fn approved_binding_disclosure(
         &self,
         profile: sid_core::models::ProfileId,
         recipient: &sid_core::models::BindingScope,
-    ) -> Result<Option<sid_core::models::binding_disclosure::ApprovedBindingDisclosure>>;
+    ) -> Result<Option<sid_core::models::binding_disclosure::ApprovedBindingDisclosure>> {
+        Ok(self
+            .binding_disclosure(profile, recipient)
+            .await?
+            .and_then(|held| held.into_approved()))
+    }
 
-    /// The claims that disclosure holds as reviewed without a value, with
+    /// The claims that approval holds as reviewed without a value, with
     /// their request conditions, without its sealed snapshot: what deciding
-    /// whether a request owes a review needs. Empty before any approval.
+    /// whether a request owes a review needs. Empty while none is in force.
     async fn approved_absent_claims(
         &self,
         profile: sid_core::models::ProfileId,
         recipient: &sid_core::models::BindingScope,
     ) -> Result<Vec<sid_core::models::consent::ClaimRequest>>;
 
-    /// Every approved disclosure of `profile`, by recipient (instance
-    /// transfer).
+    /// Every disclosure `profile` holds, in force or ended, by recipient
+    /// (instance transfer).
     async fn binding_disclosures_of(
         &self,
         profile: sid_core::models::ProfileId,
-    ) -> Result<Vec<sid_core::models::binding_disclosure::ApprovedBindingDisclosure>>;
+    ) -> Result<Vec<sid_core::models::binding_disclosure::BindingDisclosure>>;
 
     /// Hold `disclosure` as moved from another installation, with its
-    /// revision and decision kept. `false` when that exact disclosure is
-    /// already held; another one held for the same Profile and recipient is
-    /// `Conflict` and nothing is written.
+    /// revision kept and its decision, or that it ended. `false` when that
+    /// exact disclosure is already held; another one held for the same
+    /// Profile and recipient is `Conflict` and nothing is written.
     async fn import_binding_disclosure(
         &self,
-        disclosure: &sid_core::models::binding_disclosure::ApprovedBindingDisclosure,
+        disclosure: &sid_core::models::binding_disclosure::BindingDisclosure,
         ctx: MutationContext,
     ) -> Result<bool>;
 

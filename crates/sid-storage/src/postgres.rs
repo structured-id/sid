@@ -524,6 +524,13 @@ impl PostgresBackend {
                 session_until =
                     Some(Self::check_session_fence(tx, session, profile, fresh_until).await?)
             }
+            Some(sid_core::models::ActorFence::Assignment(assignment)) => {
+                if !Self::assignment_stands_in_tx(tx, &assignment).await? {
+                    return Err(SidError::Fenced(
+                        "the assignment the holder acted by changed".into(),
+                    ));
+                }
+            }
             None => {}
         }
         // Then the completion: a keyed command another commit already
@@ -654,6 +661,27 @@ impl PostgresBackend {
         let until = fresh_until.map_or(expires_at, |fresh| fresh.min(expires_at));
         Self::session_fence_holds(until)?;
         Ok(until)
+    }
+
+    /// Whether `fence` is still the principal's assignment. Its row is
+    /// share-locked until the transaction ends, so a release or move either
+    /// waits for this commit or is seen by it.
+    async fn assignment_stands_in_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        fence: &sid_core::models::PrincipalAssignmentFence,
+    ) -> SidResult<bool> {
+        let current: Option<i32> = sqlx::query_scalar(
+            "SELECT 1 FROM principals
+             WHERE id = $1 AND assigned_profile_id = $2 AND assignment_revision = $3
+             FOR SHARE",
+        )
+        .bind(fence.principal.0)
+        .bind(fence.profile)
+        .bind(fence.revision)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(|e| SidError::Storage(format!("check assignment: {e}")))?;
+        Ok(current.is_some())
     }
 
     /// Fail with `Fenced` once the sign-in's authorization ended at `until`.
@@ -837,18 +865,9 @@ impl PostgresBackend {
             (_, Some((fence, kept))) => {
                 // The same row lock orders the assignment's release or move
                 // with this commit.
-                let current: Option<i32> = sqlx::query_scalar(
-                    "SELECT 1 FROM principals
-                     WHERE id = $1 AND assigned_profile_id = $2 AND assignment_revision = $3
-                     FOR SHARE",
-                )
-                .bind(fence.principal.0)
-                .bind(session.profile_id)
-                .bind(fence.revision)
-                .fetch_optional(&mut **tx)
-                .await
-                .map_err(|e| SidError::Storage(format!("check session assignment: {e}")))?;
-                if fence.profile != session.profile_id || current.is_none() {
+                if fence.profile != session.profile_id
+                    || !Self::assignment_stands_in_tx(tx, &fence).await?
+                {
                     return Err(SidError::Fenced(
                         "the assignment the sign-in resolved changed before its session".into(),
                     ));

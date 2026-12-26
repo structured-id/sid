@@ -396,8 +396,9 @@ pub struct Snapshot {
     pub admitted_disclosures: Vec<sid_core::models::admitted_disclosure::AdmittedDisclosure>,
 
     /// The disclosures the installation's Profiles approved for their
-    /// recipients, sealed by their owners.
-    pub binding_disclosures: Vec<sid_core::models::binding_disclosure::ApprovedBindingDisclosure>,
+    /// recipients, sealed by their owners, and the revisions of those that
+    /// ended.
+    pub binding_disclosures: Vec<sid_core::models::binding_disclosure::BindingDisclosure>,
 
     /// The login policy epoch: a decision taken under an earlier policy
     /// never commits after the move.
@@ -459,7 +460,7 @@ pub struct SnapshotMetadata {
 
 /// The snapshot format this build writes and reads. A snapshot of another
 /// format is refused, never converted: its contents are not this format's.
-pub const FORMAT_VERSION: u32 = 28;
+pub const FORMAT_VERSION: u32 = 29;
 
 impl Snapshot {
     /// `json` as a snapshot of [`FORMAT_VERSION`]; another format is refused

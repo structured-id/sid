@@ -2770,12 +2770,14 @@ async fn a_direct_entry_follows_the_holders_decision_on_its_sites_request() {
         .continue_operation(&sign_in, &issuer, Some(session.clone()), id)
         .await
         .unwrap();
-    let recorded = presented.attested.lock().unwrap();
-    assert_eq!(recorded.len(), count + 1, "one proof made");
-    assert_eq!(
-        recorded.last().unwrap(),
-        &(vec!["email".to_owned()], vec!["email".to_owned()])
-    );
+    {
+        let recorded = presented.attested.lock().unwrap();
+        assert_eq!(recorded.len(), count + 1, "one proof made");
+        assert_eq!(
+            recorded.last().unwrap(),
+            &(vec!["email".to_owned()], vec!["email".to_owned()])
+        );
+    }
     assert!(
         !presented
             .opened
@@ -2787,6 +2789,56 @@ async fn a_direct_entry_follows_the_holders_decision_on_its_sites_request() {
             .any(|(name, _)| name == "email"),
         "the address is confirmed, not opened"
     );
+
+    // A Profile whose former holder's approval ended with their access, at
+    // revision 3: the next holder reviews exactly the site's request, over
+    // that revision, and their approval commits revision 4. Bug prevented:
+    // a review built on revision 0, which no commit accepts, or on what the
+    // former holder decided.
+    let (profile, session) = holder("next-holder", Some("Dmitry")).await;
+    i.storage
+        .import_binding_disclosure(
+            &sid_core::models::binding_disclosure::BindingDisclosure::Ended(
+                sid_core::models::binding_disclosure::EndedBindingDisclosure {
+                    profile_id: profile.id,
+                    recipient: sid_authn::subject::binding_scope(&client).unwrap(),
+                    revision: 3,
+                    ended_at: jiff::Timestamp::now(),
+                },
+            ),
+            AuditEntry::system("test", "ended").into(),
+        )
+        .await
+        .unwrap();
+    let held = owed(
+        oauth
+            .authorize_with(&client, &issuer, &session, request("s-24").await, false)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(held.claim_requests, claims);
+    let id = oauth.hold_for_consent(&held).await.unwrap();
+    decide(
+        id,
+        session.clone(),
+        approve(vec![("given_name", ClaimSharing::Static)]),
+    )
+    .await
+    .unwrap();
+    oauth
+        .continue_operation(&sign_in, &issuer, Some(session), id)
+        .await
+        .unwrap();
+    let (revision, sealed) = presented
+        .approved
+        .lock()
+        .unwrap()
+        .last()
+        .cloned()
+        .flatten()
+        .unwrap();
+    assert_eq!(revision, 4);
+    assert!(sealed.ends_with(b"\ngiven_name;"), "{sealed:?}");
 }
 
 // The host that provisions the installation enrolls its site without an

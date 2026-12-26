@@ -457,8 +457,9 @@ impl SqliteBackend {
 
     /// End, in a host's own write transaction, everything the user of
     /// `profile_id` holds: its sessions, PATs, credentials and consents, its
-    /// links to upstream accounts, and the reset and sign-in links already
-    /// issued; a sign-in that resolved the Profile before commits no session.
+    /// links to upstream accounts, its approved disclosures (their revisions
+    /// stay), and the reset and sign-in links already issued; a sign-in that
+    /// resolved the Profile before commits no session.
     /// The Profile, its status and its login names stay, so another user can
     /// enroll in it. What each ended session owes
     /// under `end` is added to `ctx`, which the host finalizes the
@@ -478,6 +479,8 @@ impl SqliteBackend {
             .execute(&mut **tx)
             .await
             .map_err(storage("remove upstream links"))?;
+        // Nor is what this one approved to be disclosed.
+        super::binding_disclosure::end_in_tx(tx, profile_id).await?;
         revoke_access(tx, profile_id, end, revoked_by, ctx).await
     }
 }

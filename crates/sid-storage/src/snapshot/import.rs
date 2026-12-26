@@ -1433,7 +1433,7 @@ pub async fn import(
                 disclosure,
                 audit(
                     "import_binding_disclosure",
-                    &disclosure.profile_id.to_string(),
+                    &disclosure.profile_id().to_string(),
                 ),
             )
             .await?

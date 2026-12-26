@@ -1174,12 +1174,14 @@ CREATE TABLE binding_disclosures (
     profile_id uuid NOT NULL,
     recipient text NOT NULL,
     revision bigint NOT NULL,
-    source bytea NOT NULL,
-    sealed bytea NOT NULL,
-    absent jsonb NOT NULL,
-    decided_by uuid NOT NULL,
+    source bytea,
+    sealed bytea,
+    absent jsonb,
+    decided_by uuid,
     updated_at timestamp with time zone NOT NULL,
     CONSTRAINT binding_disclosures_revision_check CHECK ((revision > 0)),
+    -- An ended approval keeps its revision and nothing it approved.
+    CONSTRAINT binding_disclosures_approval_check CHECK ((num_nulls(source, sealed, absent, decided_by) IN (0, 4))),
     CONSTRAINT binding_disclosures_pkey PRIMARY KEY (profile_id, recipient),
     CONSTRAINT binding_disclosures_profile_id_fkey FOREIGN KEY (profile_id) REFERENCES profiles(id) ON DELETE CASCADE
 );

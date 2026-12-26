@@ -2097,11 +2097,11 @@ impl sid_plugin::authorization_operation::AuthorizationOperationStore for MockSt
         Ok(DecisionOutcome::Recorded(decided))
     }
 
-    async fn approved_binding_disclosure(
+    async fn binding_disclosure(
         &self,
         _: ProfileId,
         _: &sid_core::models::BindingScope,
-    ) -> SidResult<Option<sid_core::models::binding_disclosure::ApprovedBindingDisclosure>> {
+    ) -> SidResult<Option<sid_core::models::binding_disclosure::BindingDisclosure>> {
         // Never written here: see decide_authorization_operation.
         Ok(None)
     }
@@ -2141,13 +2141,13 @@ impl sid_plugin::authorization_operation::AuthorizationOperationStore for MockSt
     async fn binding_disclosures_of(
         &self,
         _: ProfileId,
-    ) -> SidResult<Vec<sid_core::models::binding_disclosure::ApprovedBindingDisclosure>> {
+    ) -> SidResult<Vec<sid_core::models::binding_disclosure::BindingDisclosure>> {
         Ok(Vec::new())
     }
 
     async fn import_binding_disclosure(
         &self,
-        _: &sid_core::models::binding_disclosure::ApprovedBindingDisclosure,
+        _: &sid_core::models::binding_disclosure::BindingDisclosure,
         _: MutationContext,
     ) -> SidResult<bool> {
         unimplemented!("instance transfer is tested against the real backends")

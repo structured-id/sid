@@ -267,6 +267,9 @@ fn finalize(tx: &Statements<'_>, chain: &str, ctx: MutationContext) -> SidResult
             profile,
             fresh_until,
         }) => session::check_fence(tx, session, profile, fresh_until)?,
+        Some(sid_core::models::ActorFence::Assignment(assignment)) => {
+            principal::check_fence(tx, &assignment)?
+        }
         None => {}
     }
     // Then the completion: a keyed command another commit already completed

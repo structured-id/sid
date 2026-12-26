@@ -1409,19 +1409,39 @@ async fn activity(source: &SqliteBackend, installation: &Installation, profile: 
     assert!(
         source
             .import_binding_disclosure(
-                &sid_core::models::binding_disclosure::ApprovedBindingDisclosure {
-                    profile_id: profile.id,
-                    recipient: BindingScope::try_from("recipient-org".to_owned()).unwrap(),
-                    revision: 2,
-                    source: vec![0x31; 32],
-                    sealed: vec![0x5d; 96],
-                    absent: vec![sid_core::models::consent::ClaimRequest::optional(
-                        "middle_name",
-                        sid_core::models::consent::ClaimType::Data,
-                    )],
-                    decided_by: AuthorizationOperationId::generate().into(),
-                    updated_at: trunc(Timestamp::now(), jiff::Unit::Microsecond),
-                },
+                &sid_core::models::binding_disclosure::BindingDisclosure::Approved(
+                    sid_core::models::binding_disclosure::ApprovedBindingDisclosure {
+                        profile_id: profile.id,
+                        recipient: BindingScope::try_from("recipient-org".to_owned()).unwrap(),
+                        revision: 2,
+                        source: vec![0x31; 32],
+                        sealed: vec![0x5d; 96],
+                        absent: vec![sid_core::models::consent::ClaimRequest::optional(
+                            "middle_name",
+                            sid_core::models::consent::ClaimType::Data,
+                        )],
+                        decided_by: AuthorizationOperationId::generate().into(),
+                        updated_at: trunc(Timestamp::now(), jiff::Unit::Microsecond),
+                    }
+                ),
+                ctx(),
+            )
+            .await
+            .unwrap()
+    );
+    // One whose approval ended keeps its revision at the next installation.
+    assert!(
+        source
+            .import_binding_disclosure(
+                &sid_core::models::binding_disclosure::BindingDisclosure::Ended(
+                    sid_core::models::binding_disclosure::EndedBindingDisclosure {
+                        profile_id: profile.id,
+                        recipient: BindingScope::try_from("former-recipient-org".to_owned())
+                            .unwrap(),
+                        revision: 4,
+                        ended_at: trunc(Timestamp::now(), jiff::Unit::Microsecond),
+                    }
+                ),
                 ctx(),
             )
             .await

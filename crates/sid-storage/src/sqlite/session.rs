@@ -355,17 +355,9 @@ impl SqliteBackend {
                 }
             }
             (_, Some((fence, kept))) => {
-                let current: Option<i64> = sqlx::query_scalar(
-                    "SELECT 1 FROM principals
-                     WHERE id = ? AND assigned_profile_id = ? AND assignment_revision = ?",
-                )
-                .bind(fence.principal.0)
-                .bind(session.profile_id)
-                .bind(fence.revision)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(storage)?;
-                if fence.profile != session.profile_id || current.is_none() {
+                if fence.profile != session.profile_id
+                    || !super::assignment_stands_in_tx(&mut tx, &fence).await?
+                {
                     return Err(SidError::Fenced(
                         "the assignment the sign-in resolved changed before its session".into(),
                     ));

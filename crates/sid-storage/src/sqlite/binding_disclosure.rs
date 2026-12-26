@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! A Binding's approved disclosure for the SQLite backend: one row per
 //! Profile and recipient, replaced only by an approval over the revision
-//! its review read.
+//! its review read. An ended approval leaves its row with the revision alone.
 
 use jiff::Timestamp;
 use sid_core::models::binding_disclosure::{
-    ApprovedBindingDisclosure, BindingDisclosureDecisionId, BindingDisclosureReplacement,
-    DisclosureCommit, commit_standing,
+    ApprovedBindingDisclosure, BindingDisclosure, BindingDisclosureDecisionId,
+    BindingDisclosureReplacement, DisclosureCommit, EndedBindingDisclosure, commit_standing,
 };
 use sid_core::models::consent::ClaimRequest;
 use sid_core::models::{BindingScope, ProfileId};
@@ -48,7 +48,7 @@ pub(super) async fn replace_in_tx(
 ) -> SidResult<DisclosureCommit> {
     replacement.check()?;
     let profile_bytes = profile.into_uuid().as_bytes().to_vec();
-    let held: Option<(i64, Vec<u8>)> = sqlx::query_as(
+    let held: Option<(i64, Option<Vec<u8>>)> = sqlx::query_as(
         "SELECT revision, decided_by FROM binding_disclosures
          WHERE profile_id = ? AND recipient = ?",
     )
@@ -61,9 +61,9 @@ pub(super) async fn replace_in_tx(
         .map(|(revision, by)| {
             Ok::<_, SidError>((
                 u64::try_from(revision).map_err(|_| corrupt_disclosure("revision"))?,
-                BindingDisclosureDecisionId(
-                    uuid::Uuid::from_slice(&by).map_err(|_| corrupt_disclosure("decided_by"))?,
-                ),
+                by.map(|by| uuid::Uuid::from_slice(&by).map(BindingDisclosureDecisionId))
+                    .transpose()
+                    .map_err(|_| corrupt_disclosure("decided_by"))?,
             ))
         })
         .transpose()?;
@@ -102,6 +102,22 @@ pub(super) async fn replace_in_tx(
     .await
     .map_err(storage("write a binding disclosure"))?;
     Ok(DisclosureCommit::Committed)
+}
+
+/// End in `tx`, which holds the write lock, every approval of `profile`:
+/// each keeps its revision and nothing it approved.
+pub(super) async fn end_in_tx(tx: &mut Tx, profile: ProfileId) -> SidResult<()> {
+    sqlx::query(
+        "UPDATE binding_disclosures
+         SET source = NULL, sealed = NULL, absent = NULL, decided_by = NULL, updated_at = ?
+         WHERE profile_id = ? AND decided_by IS NOT NULL",
+    )
+    .bind(fmt_dt(&Timestamp::now()))
+    .bind(profile.into_uuid().as_bytes().as_slice())
+    .execute(&mut **tx)
+    .await
+    .map_err(storage("end binding disclosures"))?;
+    Ok(())
 }
 
 impl SqliteBackend {
@@ -167,7 +183,7 @@ impl SqliteBackend {
     pub(crate) async fn binding_disclosures_of_impl(
         &self,
         profile: ProfileId,
-    ) -> SidResult<Vec<ApprovedBindingDisclosure>> {
+    ) -> SidResult<Vec<BindingDisclosure>> {
         let recipients: Vec<String> = sqlx::query_scalar(
             "SELECT recipient FROM binding_disclosures WHERE profile_id = ? ORDER BY recipient",
         )
@@ -179,10 +195,7 @@ impl SqliteBackend {
         for recipient in recipients {
             let recipient = BindingScope::try_from(recipient)
                 .map_err(|_| SidError::Storage("a binding disclosure's recipient".into()))?;
-            if let Some(disclosure) = self
-                .approved_binding_disclosure_impl(profile, &recipient)
-                .await?
-            {
+            if let Some(disclosure) = self.binding_disclosure_impl(profile, &recipient).await? {
                 held.push(disclosure);
             }
         }
@@ -191,9 +204,14 @@ impl SqliteBackend {
 
     pub(crate) async fn import_binding_disclosure_impl(
         &self,
-        disclosure: &ApprovedBindingDisclosure,
+        disclosure: &BindingDisclosure,
         ctx: sid_core::models::MutationContext,
     ) -> SidResult<bool> {
+        let approved = disclosure.approved();
+        let at = match disclosure {
+            BindingDisclosure::Approved(approved) => &approved.updated_at,
+            BindingDisclosure::Ended(ended) => &ended.ended_at,
+        };
         let mut tx = self.begin_write().await?;
         let written = sqlx::query(
             "INSERT INTO binding_disclosures
@@ -201,17 +219,17 @@ impl SqliteBackend {
              VALUES (?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT (profile_id, recipient) DO NOTHING",
         )
-        .bind(disclosure.profile_id.into_uuid().as_bytes().as_slice())
-        .bind(disclosure.recipient.as_str())
+        .bind(disclosure.profile_id().into_uuid().as_bytes().as_slice())
+        .bind(disclosure.recipient().as_str())
         .bind(
-            i64::try_from(disclosure.revision)
+            i64::try_from(disclosure.revision())
                 .map_err(|_| SidError::Validation("a disclosure revision".into()))?,
         )
-        .bind(&disclosure.source)
-        .bind(&disclosure.sealed)
-        .bind(absent_json(&disclosure.absent)?)
-        .bind(disclosure.decided_by.0.as_bytes().as_slice())
-        .bind(fmt_dt(&disclosure.updated_at))
+        .bind(approved.map(|a| a.source.as_slice()))
+        .bind(approved.map(|a| a.sealed.as_slice()))
+        .bind(approved.map(|a| absent_json(&a.absent)).transpose()?)
+        .bind(approved.map(|a| a.decided_by.0.as_bytes().as_slice()))
+        .bind(fmt_dt(at))
         .execute(&mut *tx)
         .await
         .map_err(storage("import a binding disclosure"))?;
@@ -220,13 +238,13 @@ impl SqliteBackend {
                 .await
                 .map_err(storage("roll back a binding disclosure import"))?;
             let held = self
-                .approved_binding_disclosure_impl(disclosure.profile_id, &disclosure.recipient)
+                .binding_disclosure_impl(disclosure.profile_id(), disclosure.recipient())
                 .await?;
             return crate::transfer_repeat(&held.as_ref(), &Some(disclosure), "binding disclosure");
         }
         Self::commit_mutation(
             tx,
-            &format!("profile:{}:binding_disclosure", disclosure.profile_id),
+            &format!("profile:{}:binding_disclosure", disclosure.profile_id()),
             ctx,
         )
         .await?;
@@ -238,7 +256,7 @@ impl SqliteBackend {
         profile: ProfileId,
         recipient: &BindingScope,
     ) -> SidResult<Vec<ClaimRequest>> {
-        let absent: Option<String> = sqlx::query_scalar(
+        let absent: Option<Option<String>> = sqlx::query_scalar(
             "SELECT absent FROM binding_disclosures WHERE profile_id = ? AND recipient = ?",
         )
         .bind(profile.into_uuid().as_bytes().as_slice())
@@ -247,20 +265,28 @@ impl SqliteBackend {
         .await
         .map_err(storage("read a binding disclosure's absent claims"))?;
         absent
+            .flatten()
             .map(|absent| serde_json::from_str(&absent))
             .transpose()
             .map_err(|_| SidError::Storage("stored binding disclosure: absent".into()))
             .map(Option::unwrap_or_default)
     }
 
-    pub(crate) async fn approved_binding_disclosure_impl(
+    pub(crate) async fn binding_disclosure_impl(
         &self,
         profile: ProfileId,
         recipient: &BindingScope,
-    ) -> SidResult<Option<ApprovedBindingDisclosure>> {
+    ) -> SidResult<Option<BindingDisclosure>> {
         // Revision, source, sealed, absent claims, deciding operation and
         // time, as stored.
-        type Row = (i64, Vec<u8>, Vec<u8>, String, Vec<u8>, String);
+        type Row = (
+            i64,
+            Option<Vec<u8>>,
+            Option<Vec<u8>>,
+            Option<String>,
+            Option<Vec<u8>>,
+            String,
+        );
         let row: Option<Row> = sqlx::query_as(
             "SELECT revision, source, sealed, absent, decided_by, updated_at
              FROM binding_disclosures WHERE profile_id = ? AND recipient = ?",
@@ -270,21 +296,36 @@ impl SqliteBackend {
         .fetch_optional(&self.pool)
         .await
         .map_err(storage("read a binding disclosure"))?;
-        let corrupt = |what: &str| SidError::Storage(format!("stored binding disclosure: {what}"));
+        let corrupt = corrupt_disclosure;
         row.map(
             |(revision, source, sealed, absent, decided_by, updated_at)| {
-                Ok(ApprovedBindingDisclosure {
-                    profile_id: profile,
-                    recipient: recipient.clone(),
-                    revision: u64::try_from(revision).map_err(|_| corrupt("revision"))?,
-                    source,
-                    sealed,
-                    absent: serde_json::from_str(&absent).map_err(|_| corrupt("absent"))?,
-                    decided_by: uuid::Uuid::from_slice(&decided_by)
-                        .map(BindingDisclosureDecisionId)
-                        .map_err(|_| corrupt("decided_by"))?,
-                    updated_at: updated_at.parse().map_err(|_| corrupt("updated_at"))?,
-                })
+                let revision = u64::try_from(revision).map_err(|_| corrupt("revision"))?;
+                let updated_at = updated_at.parse().map_err(|_| corrupt("updated_at"))?;
+                match (source, sealed, absent, decided_by) {
+                    (Some(source), Some(sealed), Some(absent), Some(decided_by)) => {
+                        Ok(BindingDisclosure::Approved(ApprovedBindingDisclosure {
+                            profile_id: profile,
+                            recipient: recipient.clone(),
+                            revision,
+                            source,
+                            sealed,
+                            absent: serde_json::from_str(&absent).map_err(|_| corrupt("absent"))?,
+                            decided_by: uuid::Uuid::from_slice(&decided_by)
+                                .map(BindingDisclosureDecisionId)
+                                .map_err(|_| corrupt("decided_by"))?,
+                            updated_at,
+                        }))
+                    }
+                    (None, None, None, None) => {
+                        Ok(BindingDisclosure::Ended(EndedBindingDisclosure {
+                            profile_id: profile,
+                            recipient: recipient.clone(),
+                            revision,
+                            ended_at: updated_at,
+                        }))
+                    }
+                    _ => Err(corrupt("half an approval")),
+                }
             },
         )
         .transpose()
