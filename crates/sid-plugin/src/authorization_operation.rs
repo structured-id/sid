@@ -153,15 +153,6 @@ pub trait AuthorizationOperationStore: Send + Sync {
             .and_then(|held| held.into_approved()))
     }
 
-    /// The claims that approval holds as reviewed without a value, with
-    /// their request conditions, without its sealed snapshot: what deciding
-    /// whether a request owes a review needs. Empty while none is in force.
-    async fn approved_absent_claims(
-        &self,
-        profile: sid_core::models::ProfileId,
-        recipient: &sid_core::models::BindingScope,
-    ) -> Result<Vec<sid_core::models::consent::ClaimRequest>>;
-
     /// Every disclosure `profile` holds, in force or ended, by recipient
     /// (instance transfer).
     async fn binding_disclosures_of(
@@ -180,8 +171,8 @@ pub trait AuthorizationOperationStore: Send + Sync {
     ) -> Result<bool>;
 
     /// Complete the decided operation `id` at the issuer, at `now`: an
-    /// approved one stores `code` in the same commit (which must be given),
-    /// a denied one stores nothing. Completes at most once: an operation
+    /// approved one stores its `code` in the same commit; a denied one, and
+    /// one whose values another operation presents, stores none. Completes at most once: an operation
     /// already completed, expired, or never decided is
     /// [`CompletionOutcome::NotDecided`] and nothing is written. `ctx`
     /// commits only with the completion.

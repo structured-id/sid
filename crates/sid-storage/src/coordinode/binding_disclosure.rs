@@ -313,28 +313,6 @@ impl CoordinodeBackend {
         .await
     }
 
-    pub(super) async fn approved_absent_claims(
-        &self,
-        profile: ProfileId,
-        recipient: &BindingScope,
-    ) -> SidResult<Vec<sid_core::models::consent::ClaimRequest>> {
-        let recipient = recipient.clone();
-        self.read(move |tx| {
-            let rows = tx.run(
-                "MATCH (d:SidBindingDisclosure) WHERE d.key = $key
-                 RETURN d.absent AS absent, d.decided_by AS decided_by",
-                Params::default().with("key", node_key(profile, &recipient)?),
-            )?;
-            match rows.first() {
-                Some(row) if super::get_opt_uuid(row, "decided_by")?.is_some() => {
-                    super::get_document(row, "absent")
-                }
-                _ => Ok(Vec::new()),
-            }
-        })
-        .await
-    }
-
     pub(super) async fn binding_disclosure(
         &self,
         profile: ProfileId,

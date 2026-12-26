@@ -251,27 +251,6 @@ impl SqliteBackend {
         Ok(true)
     }
 
-    pub(crate) async fn approved_absent_claims_impl(
-        &self,
-        profile: ProfileId,
-        recipient: &BindingScope,
-    ) -> SidResult<Vec<ClaimRequest>> {
-        let absent: Option<Option<String>> = sqlx::query_scalar(
-            "SELECT absent FROM binding_disclosures WHERE profile_id = ? AND recipient = ?",
-        )
-        .bind(profile.into_uuid().as_bytes().as_slice())
-        .bind(recipient.as_str())
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(storage("read a binding disclosure's absent claims"))?;
-        absent
-            .flatten()
-            .map(|absent| serde_json::from_str(&absent))
-            .transpose()
-            .map_err(|_| SidError::Storage("stored binding disclosure: absent".into()))
-            .map(Option::unwrap_or_default)
-    }
-
     pub(crate) async fn binding_disclosure_impl(
         &self,
         profile: ProfileId,

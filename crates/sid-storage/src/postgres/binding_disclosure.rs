@@ -340,27 +340,6 @@ impl PostgresBackend {
         Ok(true)
     }
 
-    pub(super) async fn approved_absent_claims_impl(
-        &self,
-        profile: ProfileId,
-        recipient: &BindingScope,
-    ) -> SidResult<Vec<ClaimRequest>> {
-        let absent: Option<Option<serde_json::Value>> = sqlx::query_scalar(
-            "SELECT absent FROM binding_disclosures WHERE profile_id = $1 AND recipient = $2",
-        )
-        .bind(profile)
-        .bind(recipient.as_str())
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(storage("read a binding disclosure's absent claims"))?;
-        absent
-            .flatten()
-            .map(serde_json::from_value)
-            .transpose()
-            .map_err(|e| SidError::Storage(format!("a binding disclosure's absent claims: {e}")))
-            .map(Option::unwrap_or_default)
-    }
-
     pub(super) async fn binding_disclosure_impl(
         &self,
         profile: ProfileId,

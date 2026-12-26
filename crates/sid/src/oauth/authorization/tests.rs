@@ -24,11 +24,11 @@ fn a_verification_is_presented_only_by_a_source_that_signs_it() {
     assert!(verifies(&alone) && verifies(&verified_value));
 }
 
-/// The holder's standing refusal of an optional verification is told to
-/// the site as declined on a direct entry, as the source tells it on a
-/// coordinated one; a verification never decided is not, and a required
-/// one is refused before anything. Bug prevented: a repeat entry reporting
-/// a declined verification as merely missing.
+/// From a source without an evidence owner, the holder's standing refusal
+/// of an optional verification is told to the site as declined; one never
+/// decided is not, a required one stays unanswered, and one approved is
+/// never presented as a bare value. Bug prevented: a repeat entry reporting
+/// a declined verification as merely missing, or an unproven one as given.
 #[test]
 fn a_standing_refusal_of_a_verification_is_declined() {
     use sid_core::models::ProfileId;
@@ -45,68 +45,26 @@ fn a_standing_refusal_of_a_verification_is_declined() {
     consent.grants.push(refused);
     let optional = ClaimRequest::optional("email", ClaimType::Attestation);
 
-    for verifiable in [false, true] {
-        let told = OAuth::site_disclosure(
-            Some(&consent),
-            "site",
-            std::slice::from_ref(&optional),
-            verifiable,
-        )
-        .unwrap()
-        .unwrap();
-        assert_eq!(told.declined, ["email"]);
-        assert!(told.presented.is_empty() && told.verified.is_empty());
+    let told = OAuth::site_disclosure(Some(&consent), std::slice::from_ref(&optional));
+    assert_eq!(told.declined, ["email"]);
+    assert!(!told.presents() && told.undecided.is_empty());
 
-        let undecided =
-            OAuth::site_disclosure(None, "site", std::slice::from_ref(&optional), verifiable)
-                .unwrap()
-                .unwrap();
-        assert!(undecided.declined.is_empty());
-    }
+    let undecided = OAuth::site_disclosure(None, std::slice::from_ref(&optional));
+    assert!(undecided.declined.is_empty());
+    assert_eq!(undecided.undecided, ["email"]);
 
     let required = ClaimRequest::required("email", ClaimType::Attestation);
-    assert!(OAuth::site_disclosure(Some(&consent), "site", &[required], false).is_err());
-}
+    let unanswered = OAuth::site_disclosure(Some(&consent), &[required]);
+    assert!(unanswered.declined.is_empty());
+    assert_eq!(unanswered.undecided, ["email"]);
 
-/// From a source that signs confirmations, an approved verification is
-/// presented and named as verified; a required one refused by the holder
-/// still refuses the entry. Bug prevented: a confirmation the holder
-/// approved left out of the presentation, or presented without its
-/// statement.
-#[test]
-fn an_approved_verification_is_presented_as_verified() {
-    use sid_core::models::ProfileId;
-    use sid_core::models::consent::{
-        ClaimGrant, ClaimType, ConsentMode, ConsentRecord, DisclosedValue,
-    };
-    let mut consent = ConsentRecord::new(ProfileId::generate(), "site");
-    consent.status = sid_core::models::consent::ConsentStatus::Active;
-    let mut approved = ClaimGrant::new(
-        consent.id,
-        "email",
-        ClaimType::Attestation,
-        ConsentMode::Static,
-    );
-    approved.disclosed = Some(DisclosedValue {
+    consent.grants[0].revoked_at = None;
+    consent.grants[0].disclosed = Some(sid_core::models::consent::DisclosedValue {
         value: "true".into(),
         verified: Some(true),
     });
-    consent.grants.push(approved);
-    let required = ClaimRequest::required("email", ClaimType::Attestation);
-
-    let presented = OAuth::site_disclosure(
-        Some(&consent),
-        "site",
-        std::slice::from_ref(&required),
-        true,
-    )
-    .unwrap()
-    .unwrap();
-    assert_eq!(presented.verified, ["email"]);
-    assert_eq!(presented.presented.len(), 1);
-
-    consent.grants[0].revoked_at = Some(jiff::Timestamp::now());
-    assert!(OAuth::site_disclosure(Some(&consent), "site", &[required], true).is_err());
+    let approved = OAuth::site_disclosure(Some(&consent), &[optional]);
+    assert!(!approved.presents());
 }
 
 /// A grant of a value approved unverified does not stand for a request that
@@ -136,44 +94,25 @@ fn an_unverified_grant_does_not_stand_for_a_verified_request() {
             ClaimRequest::required("email", ClaimType::Data).verified()
         }
     };
-    for asker in [Asker::Client, Asker::Site] {
-        for optional in [true, false] {
-            assert!(matches!(
-                standing(Some(&consent), &verified_request(optional), asker),
-                GrantStanding::Undecided
-            ));
-        }
-        assert!(matches!(
-            standing(
-                Some(&consent),
-                &ClaimRequest::optional("email", ClaimType::Data),
-                asker
-            ),
-            GrantStanding::Approved(_)
-        ));
-    }
-    consent.grants[0].disclosed.as_mut().unwrap().verified = Some(true);
-    // A client's request takes the verified value as its flag.
-    assert!(matches!(
-        standing(Some(&consent), &verified_request(true), Asker::Client),
-        GrantStanding::Approved(_)
-    ));
-    // A site's signed request presents the verification as the source's
-    // evidence: a verified address approved bare is no consent to present
-    // it, optional or required, until the holder approves that form. Bug
-    // prevented: the review skipped and the source left with no approved
-    // confirmation to present.
     for optional in [true, false] {
-        assert!(matches!(
-            standing(Some(&consent), &verified_request(optional), Asker::Site),
+        assert_eq!(
+            standing(Some(&consent), &verified_request(optional)),
             GrantStanding::Undecided
-        ));
+        );
     }
-    consent.grants[0].requires_verification = true;
-    assert!(matches!(
-        standing(Some(&consent), &verified_request(true), Asker::Site),
-        GrantStanding::Approved(_)
-    ));
+    assert_eq!(
+        standing(
+            Some(&consent),
+            &ClaimRequest::optional("email", ClaimType::Data)
+        ),
+        GrantStanding::Approved
+    );
+    // A client's request takes the verified value as its flag.
+    consent.grants[0].disclosed.as_mut().unwrap().verified = Some(true);
+    assert_eq!(
+        standing(Some(&consent), &verified_request(true)),
+        GrantStanding::Approved
+    );
 }
 
 /// Canonical SID ACR URNs and plain names each name their level.

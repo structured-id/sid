@@ -2106,15 +2106,6 @@ impl sid_plugin::authorization_operation::AuthorizationOperationStore for MockSt
         Ok(None)
     }
 
-    async fn approved_absent_claims(
-        &self,
-        _: ProfileId,
-        _: &sid_core::models::BindingScope,
-    ) -> SidResult<Vec<sid_core::models::consent::ClaimRequest>> {
-        // Never written here: see decide_authorization_operation.
-        Ok(Vec::new())
-    }
-
     async fn commit_binding_disclosure(
         &self,
         _: ProfileId,

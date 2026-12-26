@@ -603,7 +603,8 @@ fn fake_openings(
 impl crate::oauth::OwnPresentations for RecordedPresentations {
     // The sealed form here: the source's lines, then each refused claim as
     // `!name;`, each one reviewed without a value as `?name;`, then each
-    // shared one as `name;` (`+name;` when subscribed).
+    // shared one as `name;` (`+name;` when subscribed, `@name;` when only its
+    // confirmation is).
     async fn review(
         &self,
         profile: sid_core::models::ProfileId,
@@ -621,8 +622,15 @@ impl crate::oauth::OwnPresentations for RecordedPresentations {
         let tokens = || decisions.split(';').filter(|token| !token.is_empty());
         let kept = tokens()
             .map(|token| {
-                let name = token.trim_start_matches(['!', '+', '?']);
-                let mut request = ClaimRequest::optional(name, ClaimType::Data);
+                let name = token.trim_start_matches(['!', '+', '?', '@']);
+                let mut request = ClaimRequest::optional(
+                    name,
+                    if token.starts_with('@') {
+                        ClaimType::Attestation
+                    } else {
+                        ClaimType::Data
+                    },
+                );
                 if token.starts_with('+') {
                     request.subscription = ClaimSubscription::Preferred;
                 }
@@ -651,6 +659,42 @@ impl crate::oauth::OwnPresentations for RecordedPresentations {
             openings,
             confirmed,
         })
+    }
+
+    // The sealed decisions by name, sharing mode and confirmation alone; a
+    // value with its verification is never decided in this form.
+    async fn held_answer(
+        &self,
+        _: sid_core::models::ProfileId,
+        _: OrgId,
+        held: &sid_core::models::binding_disclosure::ApprovedBindingDisclosure,
+        requested: &[sid_core::models::consent::ClaimRequest],
+    ) -> Result<crate::oauth::SiteDisclosure, crate::oauth::PresentationRefused> {
+        use sid_core::models::consent::{ClaimLevel, ClaimType};
+        let sealed = String::from_utf8(held.sealed.clone()).unwrap();
+        let decisions = sealed.rsplit('\n').next().unwrap_or_default();
+        let decided = |token: String| decisions.split(';').any(|held| held == token);
+        let mut answer = crate::oauth::SiteDisclosure {
+            requested: requested.iter().map(|r| r.claim_name.clone()).collect(),
+            ..Default::default()
+        };
+        for request in requested {
+            let name = request.claim_name.clone();
+            let bare = request.claim_type == ClaimType::Data && !request.requires_verification;
+            if bare
+                && (decided(name.clone()) && request.admits(ClaimSharing::Static)
+                    || decided(format!("+{name}")) && request.admits(ClaimSharing::Subscribed))
+            {
+                answer.presented.push(name);
+            } else if request.claim_type == ClaimType::Attestation && decided(format!("@{name}")) {
+                answer.verified.push(name);
+            } else if bare && request.level != ClaimLevel::Required && decided(format!("!{name}")) {
+                answer.declined.push(name);
+            } else if !sid_core::models::binding_disclosure::holds_absent(&held.absent, request) {
+                answer.undecided.push(name);
+            }
+        }
+        Ok(answer)
     }
 
     // The sealed source's lines name each value of the approved version;
@@ -703,7 +747,9 @@ impl crate::oauth::OwnPresentations for RecordedPresentations {
             sealed.push(b';');
         }
         for grant in approval.approved.iter().filter(|g| g.is_active()) {
-            if grant.mode == sid_core::models::ConsentMode::Subscribed {
+            if grant.claim_type == sid_core::models::consent::ClaimType::Attestation {
+                sealed.push(b'@');
+            } else if grant.mode == sid_core::models::ConsentMode::Subscribed {
                 sealed.push(b'+');
             }
             sealed.extend_from_slice(grant.claim_name.as_bytes());
@@ -726,12 +772,7 @@ impl crate::oauth::OwnPresentations for RecordedPresentations {
         &self,
         query: crate::oauth::claim_freshness::FreshnessQuery<'_>,
     ) -> Result<sid_fed::claim_freshness::CopyFreshness, crate::oauth::PresentationRefused> {
-        let presented: Vec<String> = query
-            .disclosure
-            .presented
-            .iter()
-            .map(|grant| grant.claim_name.clone())
-            .collect();
+        let presented = query.disclosure.presented.clone();
         self.freshness_asked
             .lock()
             .unwrap()
@@ -761,25 +802,6 @@ impl crate::oauth::OwnPresentations for RecordedPresentations {
             .lock()
             .unwrap()
             .push(sign_in.offered.map(|offer| offer.condition));
-        let pairs = |grants: &[sid_core::models::ClaimGrant]| -> Vec<(String, String)> {
-            grants
-                .iter()
-                .map(|g| {
-                    (
-                        g.claim_name.clone(),
-                        g.disclosed
-                            .as_ref()
-                            .map(|v| v.value.clone())
-                            .unwrap_or_default(),
-                    )
-                })
-                .collect()
-        };
-        self.asked.lock().unwrap().push(
-            sign_in
-                .disclosure
-                .map(|d| (pairs(&d.presented), pairs(&d.approved))),
-        );
         // The latest committed disclosure, read by this owner itself.
         let scope =
             sid_core::models::BindingScope::try_from(sign_in.recipient.to_string()).unwrap();
@@ -791,6 +813,31 @@ impl crate::oauth::OwnPresentations for RecordedPresentations {
             )
             .await
             .unwrap();
+        // Each name with its value in that revision, in the revision's order.
+        let sealed = approved
+            .as_ref()
+            .map(|a| String::from_utf8(a.sealed.clone()).unwrap())
+            .unwrap_or_default();
+        let (lines, decisions) = sealed.rsplit_once('\n').unwrap_or_default();
+        let shared: Vec<(String, String)> = decisions
+            .split(';')
+            .map(|token| token.trim_start_matches('+'))
+            .filter_map(|name| {
+                lines
+                    .lines()
+                    .filter_map(|line| line.split_once('='))
+                    .find(|(held, _)| *held == name)
+                    .map(|(name, value)| (name.to_owned(), value.to_owned()))
+            })
+            .collect();
+        self.asked.lock().unwrap().push(sign_in.disclosure.map(|d| {
+            let presented = shared
+                .iter()
+                .filter(|(name, _)| d.presented.contains(name))
+                .cloned()
+                .collect();
+            (presented, shared.clone())
+        }));
         self.approved
             .lock()
             .unwrap()
@@ -836,10 +883,7 @@ impl crate::oauth::OwnPresentations for RecordedPresentations {
 // holder approved for another.
 #[tokio::test]
 async fn a_source_answers_only_a_question_its_client_may_ask() {
-    use sid_core::models::consent::{
-        ClaimGrant, ClaimRequest, ClaimType, ConsentMode, ConsentRecord, ConsentStatus,
-        DisclosedValue,
-    };
+    use sid_core::models::consent::{ClaimRequest, ClaimType, ConsentRecord, ConsentStatus};
     use sid_core::models::{BindingScope, Profile};
     use sid_fed::claim_freshness::CopyFreshness;
     use sid_plugin::claim_freshness::FreshnessRefused;
@@ -908,7 +952,9 @@ async fn a_source_answers_only_a_question_its_client_may_ask() {
         presented.clone(),
     );
 
-    // The holder gave the first client the given name alone.
+    // The holder approved the given name alone for that organization and
+    // admitted the first client, whose own consent grants no claim: the
+    // approval may have come through another application or route.
     let holder = Profile::new(Some("holder"));
     i.storage
         .create_profile(&holder, audit().into())
@@ -932,19 +978,27 @@ async fn a_source_answers_only_a_question_its_client_may_ask() {
     let elsewhere = bound(OrgId::generate().to_string()).await;
     let mut consent = ConsentRecord::new(holder.id, client.client_id.clone());
     consent.status = ConsentStatus::Active;
-    let mut grant = ClaimGrant::new(
-        consent.id,
-        "given_name",
-        ClaimType::Data,
-        ConsentMode::Static,
-    );
-    grant.disclosed = Some(DisclosedValue {
-        value: "Ann".into(),
-        verified: None,
-    });
-    consent.grants.push(grant);
     i.storage
         .create_consent(&consent, audit().into())
+        .await
+        .unwrap();
+    use sid_core::models::binding_disclosure::{
+        ApprovedBindingDisclosure, BindingDisclosure, BindingDisclosureDecisionId,
+    };
+    i.storage
+        .import_binding_disclosure(
+            &BindingDisclosure::Approved(ApprovedBindingDisclosure {
+                profile_id: holder.id,
+                recipient: BindingScope::try_from(i.organization.to_string()).unwrap(),
+                revision: 1,
+                source: b"given_name=Ann\n".to_vec(),
+                sealed: b"given_name=Ann\ngiven_name;".to_vec(),
+                absent: Vec::new(),
+                decided_by: BindingDisclosureDecisionId(uuid::Uuid::now_v7()),
+                updated_at: now,
+            }),
+            audit().into(),
+        )
         .await
         .unwrap();
 
@@ -1373,13 +1427,9 @@ async fn a_direct_entry_follows_the_holders_decision_on_its_sites_request() {
     // An entry the holder's consent covers that presents held values: the
     // holder's page presents them as the review opened them, without a
     // choice, and the issuer continues.
-    let present_held = |authorized: crate::oauth::authorization::Authorized, session: Session| {
+    let present_operation = |id: sid_core::models::AuthorizationOperationId, session: Session| {
         let (oauth, sign_in, issuer) = (&oauth, &sign_in, &issuer);
         async move {
-            let crate::oauth::authorization::Authorized::PresentationOwed(held) = authorized else {
-                panic!("the held disclosure is presented by the holder's page");
-            };
-            let id = oauth.hold_for_consent(&held).await.unwrap();
             let review = oauth
                 .review_consent(
                     sign_in,
@@ -1415,6 +1465,16 @@ async fn a_direct_entry_follows_the_holders_decision_on_its_sites_request() {
                 .continue_operation(sign_in, issuer, Some(session), id)
                 .await
                 .unwrap()
+        }
+    };
+    let present_held = |authorized: crate::oauth::authorization::Authorized, session: Session| {
+        let (oauth, present_operation) = (&oauth, &present_operation);
+        async move {
+            let crate::oauth::authorization::Authorized::PresentationOwed(held) = authorized else {
+                panic!("the held disclosure is presented by the holder's page");
+            };
+            let id = oauth.hold_for_consent(&held).await.unwrap();
+            present_operation(id, session).await
         }
     };
     let bindings = |profile: sid_core::models::ProfileId| {
@@ -2278,9 +2338,10 @@ async fn a_direct_entry_follows_the_holders_decision_on_its_sites_request() {
     // Y's review asked for again refuses the given name in a whole
     // replacement. X's consent still grants it, but the organization's
     // latest disclosure no longer shares it: X's next entry asking for it
-    // as optional presents it no more and completes, and one asking for it
-    // as required is refused. Bug prevented: X's entries failing for good
-    // because the presentation still demanded the refused value.
+    // as optional tells the site it is declined, with no page, and one asking
+    // for it as required is reviewed whole. Bug prevented: X's entries
+    // failing for good because the presentation still demanded the refused
+    // value, or the site never told of the refusal.
     let held = owed(
         oauth
             .authorize_with(
@@ -2335,53 +2396,44 @@ async fn a_direct_entry_follows_the_holders_decision_on_its_sites_request() {
         .continue_operation(&sign_in, &issuer, Some(session.clone()), id)
         .await
         .unwrap();
-    let continued = present_held(
-        oauth
-            .authorize_with(
-                &client,
-                &issuer,
-                &session,
-                request_for(
-                    "s-17",
-                    vec![ClaimRequest::optional("given_name", ClaimType::Data)],
-                )
-                .await,
-                false,
+    let refused = oauth
+        .authorize_with(
+            &client,
+            &issuer,
+            &session,
+            request_for(
+                "s-17",
+                vec![ClaimRequest::optional("given_name", ClaimType::Data)],
             )
-            .await
-            .unwrap(),
-        session.clone(),
-    )
-    .await;
+            .await,
+            false,
+        )
+        .await
+        .unwrap();
     assert!(matches!(
-        continued.outcome,
-        crate::oauth::authorization::BrowserAuthorization::Answer(_)
+        refused,
+        crate::oauth::authorization::Authorized::Code(_)
     ));
     assert_eq!(
         presented.opened.lock().unwrap().last().unwrap(),
         &Vec::<(String, String)>::new(),
         "the refused value is not presented"
     );
-    let required = oauth
-        .authorize_with(&client, &issuer, &session, request("s-18").await, false)
-        .await
-        .unwrap();
-    let crate::oauth::authorization::Authorized::PresentationOwed(held) = required else {
-        panic!("the held disclosure is presented by the holder's page");
-    };
-    let id = oauth.hold_for_consent(&held).await.unwrap();
-    assert!(
+    assert_eq!(
+        presented.declined.lock().unwrap().last().unwrap(),
+        &["given_name".to_owned()]
+    );
+    let held = owed(
         oauth
-            .review_consent(
-                &sign_in,
-                &issuer,
-                Some(&session),
-                crate::oauth::consent::Interaction::InProcess,
-                id,
-            )
+            .authorize_with(&client, &issuer, &session, request("s-18").await, false)
             .await
-            .is_err(),
-        "a required value the latest disclosure refuses is not presented"
+            .unwrap(),
+    );
+    assert!(
+        held.claim_requests
+            .iter()
+            .any(|r| r.claim_name == "given_name"),
+        "a required value the latest disclosure refuses is reviewed again"
     );
     let presented_count = presented.asked.lock().unwrap().len();
 
@@ -2839,6 +2891,256 @@ async fn a_direct_entry_follows_the_holders_decision_on_its_sites_request() {
         .unwrap();
     assert_eq!(revision, 4);
     assert!(sealed.ends_with(b"\ngiven_name;"), "{sealed:?}");
+
+    // Two clients of one recipient, in either order of first entry. The
+    // holder's approval belongs to the Profile and the recipient: the second
+    // client asks once whether it may sign the holder in, without the
+    // fields, and then presents the same revision, whatever the Profile
+    // holds by then. Refusing that client changes no disclosure. Bug
+    // prevented: the second route reviewing the fields again and advancing
+    // the revision.
+    use crate::oauth::authorization::{Authorized, BrowserAuthorization};
+    use sid_core::models::binding_disclosure::BindingDisclosure;
+    let recipient = sid_authn::subject::binding_scope(&client).unwrap();
+    let in_force = |profile: sid_core::models::ProfileId| {
+        let (storage, recipient) = (i.storage.clone(), recipient.clone());
+        async move {
+            storage
+                .binding_disclosure(profile, &recipient)
+                .await
+                .unwrap()
+                .and_then(BindingDisclosure::into_approved)
+                .map(|held| (held.revision, held.sealed))
+                .expect("an approval in force")
+        }
+    };
+    let ask = |client: &sid_core::models::OAuth2Client,
+               session: &Session,
+               state: String,
+               claims: Vec<ClaimRequest>,
+               prompted: bool| {
+        let (oauth, issuer, request_of) = (&oauth, &issuer, &request_of);
+        let (client, session) = (client.clone(), session.clone());
+        async move {
+            let request = request_of(client.clone(), &state, claims).await;
+            oauth
+                .authorize_with(&client, issuer, &session, request, prompted)
+                .await
+                .unwrap()
+        }
+    };
+    // The holder's decision on `operation`, continued at the issuer.
+    let decided = |operation: sid_core::models::AuthorizationOperation,
+                   session: &Session,
+                   decision: crate::oauth::consent::SubmittedDecision| {
+        let (oauth, sign_in, issuer, decide) = (&oauth, &sign_in, &issuer, &decide);
+        let session = session.clone();
+        async move {
+            let id = oauth.hold_for_consent(&operation).await.unwrap();
+            decide(id, session.clone(), decision).await.unwrap();
+            oauth
+                .continue_operation(sign_in, issuer, Some(session), id)
+                .await
+        }
+    };
+    let given = || approve(vec![("given_name", ClaimSharing::Static)]);
+    for (name, first, second) in [("first-then-y", &client, &y), ("y-then-first", &y, &client)] {
+        let (mut profile, session) = holder(name, Some("Dmitry")).await;
+        let held = owed(ask(first, &session, format!("{name}-1"), claims.clone(), false).await);
+        assert_eq!(held.claim_requests, claims);
+        decided(held, &session, given()).await.unwrap();
+        let approved = in_force(profile.id).await;
+        assert_eq!(approved.0, 1);
+        profile = i.storage.get_profile(profile.id).await.unwrap().unwrap();
+        profile.given_name = Some("Dima".into());
+        i.storage
+            .update_profile(&profile, AuditEntry::system("test", "edit").into())
+            .await
+            .unwrap();
+
+        // The client alone is asked about; refused, it changes nothing.
+        let held = owed(ask(second, &session, format!("{name}-2"), claims.clone(), false).await);
+        assert!(held.claim_requests.is_empty(), "{name}: no field reviewed");
+        assert_eq!(held.site_request.as_deref(), Some(claims.as_slice()));
+        let refused = decided(
+            held,
+            &session,
+            crate::oauth::consent::SubmittedDecision::Deny,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(refused.outcome, BrowserAuthorization::Denied));
+        assert_eq!(in_force(profile.id).await, approved);
+
+        // Admitted, its entry presents the approved revision as it stands.
+        let held = owed(ask(second, &session, format!("{name}-3"), claims.clone(), false).await);
+        let continued = decided(held, &session, approve(vec![])).await.unwrap();
+        let BrowserAuthorization::Consent { operation } = continued.outcome else {
+            panic!("{name}: the held values come from the holder's page");
+        };
+        let answered = present_operation(operation, session.clone()).await;
+        assert!(matches!(answered.outcome, BrowserAuthorization::Answer(_)));
+        assert_eq!(
+            presented.opened.lock().unwrap().last().unwrap(),
+            &vec![("given_name".to_owned(), "Dmitry".to_owned())]
+        );
+        assert_eq!(in_force(profile.id).await, approved, "{name}: no revision");
+        assert_eq!(bindings(profile.id).await, 1);
+        let admitted = i
+            .storage
+            .get_consent_by_client(profile.id, &second.client_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(admitted.grants.is_empty(), "{name}: no grant of another's");
+
+        // Both decisions stand now: no page asks anything of either client.
+        for (client, state) in [(second, "4"), (first, "5")] {
+            let state = format!("{name}-{state}");
+            let entry = ask(client, &session, state, claims.clone(), false).await;
+            present_held(entry, session.clone()).await;
+            assert_eq!(in_force(profile.id).await, approved);
+        }
+
+        // Asked to consent again, the second client reviews the whole
+        // disclosure; its replacement is what the first presents next.
+        let held = owed(ask(second, &session, format!("{name}-6"), claims.clone(), true).await);
+        assert_eq!(held.claim_requests, claims);
+        decided(held, &session, given()).await.unwrap();
+        assert_eq!(in_force(profile.id).await.0, 2);
+        let entry = ask(first, &session, format!("{name}-7"), claims.clone(), false).await;
+        present_held(entry, session.clone()).await;
+        assert_eq!(
+            presented.opened.lock().unwrap().last().unwrap(),
+            &vec![("given_name".to_owned(), "Dima".to_owned())]
+        );
+    }
+
+    // Both clients' first entries reviewed at once: one approval commits,
+    // the other is stale, and its client's next entry reuses that revision.
+    let (profile, session) = holder("at-once", Some("Dmitry")).await;
+    let mut reviewed = Vec::new();
+    for (client, state) in [(&client, "at-once-1"), (&y, "at-once-2")] {
+        let held = owed(ask(client, &session, state.into(), claims.clone(), false).await);
+        let id = oauth.hold_for_consent(&held).await.unwrap();
+        let review = oauth
+            .review_consent(
+                &sign_in,
+                &issuer,
+                Some(&session),
+                crate::oauth::consent::Interaction::InProcess,
+                id,
+            )
+            .await
+            .unwrap();
+        reviewed.push(review);
+    }
+    let submit = |review: &crate::oauth::consent::ConsentReview, decision| {
+        let decision = client_opened(review, decision);
+        oauth.submit_consent(
+            &sign_in,
+            &issuer,
+            Some(&session),
+            crate::oauth::consent::Interaction::InProcess,
+            crate::oauth::consent::Submission {
+                operation: review.operation.id,
+                revision: review.operation.revision,
+                csrf: review.csrf.to_vec(),
+                decision,
+            },
+        )
+    };
+    submit(&reviewed[0], given()).await.unwrap();
+    assert!(matches!(
+        submit(&reviewed[1], given()).await,
+        Err(crate::oauth::consent::ConsentError::Stale)
+    ));
+    let approved = in_force(profile.id).await;
+    assert_eq!(approved.0, 1);
+    let held = owed(ask(&y, &session, "at-once-3".into(), claims.clone(), false).await);
+    assert!(held.claim_requests.is_empty());
+
+    // The page of the second client is bound to the revision it stands on:
+    // one replaced before the decision makes it stale, and one replaced
+    // after it so that it no longer answers the site's required claim issues
+    // no code. Bug prevented: a delayed admission presenting an approval the
+    // holder has since narrowed.
+    let id = oauth.hold_for_consent(&held).await.unwrap();
+    let review = oauth
+        .review_consent(
+            &sign_in,
+            &issuer,
+            Some(&session),
+            crate::oauth::consent::Interaction::InProcess,
+            id,
+        )
+        .await
+        .unwrap();
+    assert!(review.requests.is_empty() && review.shown.is_empty());
+    assert!(review.presentable.is_none(), "nothing to choose");
+    // What the client receives once admitted is shown, not asked again.
+    // Bug prevented: a page saying no details are given before they are.
+    let given_before = review.presentation.as_ref().expect("the approved details");
+    assert_eq!(given_before.revision, 1);
+    assert_eq!(given_before.shared.len(), 1);
+    assert_eq!(given_before.shared[0].name, "given_name");
+    assert_eq!(given_before.shared[0].value, b"Dmitry");
+    let again = owed(ask(&client, &session, "at-once-4".into(), claims.clone(), true).await);
+    decided(again, &session, given()).await.unwrap();
+    assert!(matches!(
+        submit(&review, approve(vec![])).await,
+        Err(crate::oauth::consent::ConsentError::Stale)
+    ));
+    decide(id, session.clone(), approve(vec![])).await.unwrap();
+    let optional = vec![ClaimRequest::optional("given_name", ClaimType::Data)];
+    let narrowed = owed(ask(&client, &session, "at-once-5".into(), optional, true).await);
+    decided(
+        narrowed,
+        &session,
+        approve(vec![("given_name", ClaimSharing::None)]),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        oauth
+            .continue_operation(&sign_in, &issuer, Some(session.clone()), id)
+            .await
+            .map(|_| ()),
+        Err(crate::oauth::authorization::AuthorizationError::NotWaiting)
+    ));
+    // That request is not answered any more: its whole review is owed.
+    let entry = ask(&y, &session, "at-once-6".into(), claims.clone(), false).await;
+    let Authorized::ConsentOwed(held) = entry else {
+        panic!("an uncovered request is reviewed");
+    };
+    assert_eq!(held.claim_requests, claims);
+
+    // An approval ended with its former holder answers neither client; the
+    // next holder's one decision then answers both.
+    let (profile, session) = holder("after-the-former", Some("Dmitry")).await;
+    i.storage
+        .import_binding_disclosure(
+            &BindingDisclosure::Ended(
+                sid_core::models::binding_disclosure::EndedBindingDisclosure {
+                    profile_id: profile.id,
+                    recipient: recipient.clone(),
+                    revision: 9,
+                    ended_at: jiff::Timestamp::now(),
+                },
+            ),
+            AuditEntry::system("test", "ended").into(),
+        )
+        .await
+        .unwrap();
+    for (client, state) in [(&client, "ended-1"), (&y, "ended-2")] {
+        let held = owed(ask(client, &session, state.into(), claims.clone(), false).await);
+        assert_eq!(held.claim_requests, claims);
+    }
+    let held = owed(ask(&y, &session, "ended-3".into(), claims.clone(), false).await);
+    decided(held, &session, given()).await.unwrap();
+    assert_eq!(in_force(profile.id).await.0, 10);
+    let held = owed(ask(&client, &session, "ended-4".into(), claims.clone(), false).await);
+    assert!(held.claim_requests.is_empty());
 }
 
 // The host that provisions the installation enrolls its site without an

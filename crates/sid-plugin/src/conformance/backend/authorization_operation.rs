@@ -905,13 +905,6 @@ pub async fn test_an_ended_disclosure_keeps_only_its_revision(backend: &dyn Stor
             .unwrap()
             .is_none()
     );
-    assert!(
-        backend
-            .approved_absent_claims(profile, &recipient)
-            .await
-            .unwrap()
-            .is_empty()
-    );
     let former = BindingDisclosureDecisionId(Uuid::now_v7());
     assert!(
         !backend
@@ -1087,13 +1080,6 @@ pub async fn test_an_approval_commits_its_binding_disclosure(backend: &dyn Stora
             .unwrap()
             .is_none()
     );
-    assert!(
-        backend
-            .approved_absent_claims(profile, &recipient)
-            .await
-            .unwrap()
-            .is_empty()
-    );
     let decide = |operation: &AuthorizationOperation,
                   session: &Session,
                   decision: AuthorizationDecision,
@@ -1136,14 +1122,6 @@ pub async fn test_an_approval_commits_its_binding_disclosure(backend: &dyn Stora
         kept.absent[0].subscription,
         sid_core::models::ClaimSubscription::Preferred,
         "the absent claim keeps its conditions"
-    );
-    // Read alone, without the sealed snapshot, the same conditions.
-    assert_eq!(
-        backend
-            .approved_absent_claims(profile, &recipient)
-            .await
-            .unwrap(),
-        kept.absent
     );
 
     // Another operation of the same Profile, reviewed over nothing: stale,

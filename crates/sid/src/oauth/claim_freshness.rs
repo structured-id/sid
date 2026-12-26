@@ -17,7 +17,7 @@
 use std::time::SystemTime;
 
 use sid_core::models::consent::ClaimRequest;
-use sid_core::models::{BindingId, OrgId, ProfileId};
+use sid_core::models::{BindingId, ClaimLevel, OrgId, ProfileId};
 use sid_fed::claim_freshness::{CopyFreshness, FreshnessRequest};
 use sid_plugin::claim_freshness::{FreshnessRefused, refused, unavailable};
 
@@ -31,8 +31,8 @@ pub struct FreshnessQuery<'a> {
     pub profile: ProfileId,
     /// The organization that asks.
     pub recipient: OrgId,
-    /// What the holder's consent to the asking client gives for exactly the
-    /// claims asked about, as it stands now.
+    /// How the recipient's approved disclosure answers exactly the claims
+    /// asked about, as it stands now.
     pub disclosure: &'a SiteDisclosure,
     /// The verified question, naming the copy by its digest.
     pub request: &'a FreshnessRequest,
@@ -117,19 +117,27 @@ impl OAuth {
             return Err(refused("account"));
         }
 
-        // The holder's consent to this very client, as it stands now, for no
-        // more than it covers.
-        let consent = self
-            .storage
+        // The holder admits this very client now; what its site was given is
+        // the recipient's approved disclosure, whichever client asked for
+        // it, for no more than the claims this question names.
+        self.storage
             .get_consent_by_client(profile, &client.client_id)
             .await
             .map_err(store)?
             .filter(|consent| consent.status.is_active())
             .ok_or_else(|| refused("consent"))?;
         let claims: Vec<ClaimRequest> = request.claims.iter().map(Into::into).collect();
-        let disclosure = Self::site_disclosure(Some(&consent), &client.client_id, &claims, true)
-            .ok()
-            .flatten()
+        let disclosure = self
+            .approved_answer((&client, &issuer), profile, &claims)
+            .await
+            .map_err(evidence)?
+            .map(|answer| answer.disclosure)
+            .filter(|answer| {
+                !claims.is_empty()
+                    && !claims.iter().any(|r| {
+                        r.level == ClaimLevel::Required && answer.undecided.contains(&r.claim_name)
+                    })
+            })
             .ok_or_else(|| refused("claims"))?;
 
         presentations
@@ -141,11 +149,14 @@ impl OAuth {
                 at,
             })
             .await
-            .map_err(|e| match e {
-                PresentationRefused::Denied(reason) => refused(reason),
-                PresentationRefused::Unavailable(cause) => {
-                    unavailable("claim freshness evidence", cause)
-                }
-            })
+            .map_err(evidence)
+    }
+}
+
+/// The answer to the asker of the evidence owner's refusal.
+fn evidence(refusal: PresentationRefused) -> FreshnessRefused {
+    match refusal {
+        PresentationRefused::Denied(reason) => refused(reason),
+        PresentationRefused::Unavailable(cause) => unavailable("claim freshness evidence", cause),
     }
 }

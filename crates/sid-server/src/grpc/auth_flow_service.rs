@@ -125,9 +125,11 @@ fn inclusion_of(wire: &FieldInclusion) -> Result<Inclusion, Status> {
 }
 
 fn details(review: ConsentReview) -> ConsentDetails {
-    let step = match review.presentation {
-        Some(_) => AuthorizationStep::AwaitingPresentation,
-        None => AuthorizationStep::AwaitingConsent,
+    // Only the operation says which it awaits: a review of the client alone
+    // shows the held disclosure too.
+    let step = match review.operation.status {
+        AuthorizationStatus::AwaitingPresentation => AuthorizationStep::AwaitingPresentation,
+        _ => AuthorizationStep::AwaitingConsent,
     };
     let (root, openings, inclusions) = review
         .presentable
