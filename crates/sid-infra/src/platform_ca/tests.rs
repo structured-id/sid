@@ -1,30 +1,12 @@
 use super::*;
-use sid_proto::sid::v1::federation::platform_ca_service_server::{
-    PlatformCaService, PlatformCaServiceServer,
-};
-use sid_proto::sid::v1::{GetPlatformCasRequest, PlatformCa, PlatformCaState};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use crate::grpc_error::ErrorReason;
+use crate::peer::tests::{Encoded, HANDLE, Installation, stated};
+use sid_proto::sid::v1::{PlatformCa, PlatformCaState};
 
-/// The TLS provider an HTTPS client is built with, selected as a host
-/// selects it.
-fn select_tls() {
-    static PROVIDER: std::sync::Once = std::sync::Once::new();
-    PROVIDER.call_once(|| {
-        sid_crypto::tls::aws_lc::provider()
-            .install_default()
-            .expect("the test process's only TLS provider");
-    });
-}
-
-/// A client without TLS for the loopback servers of these tests, with the
-/// redirect policy of [`PlatformCaPublication::new`].
-fn loopback(endpoint: &str) -> PlatformCaPublication {
-    select_tls();
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .unwrap();
-    PlatformCaPublication::with_client(client, endpoint.parse().unwrap()).unwrap()
+/// The publication of the installation whose issuer is `issuer`.
+fn publication(issuer: &str) -> PlatformCaPublication {
+    let endpoint = format!("{issuer}{PUBLICATION_PATH}").parse().unwrap();
+    PlatformCaPublication::new(endpoint, &Peers::default()).unwrap()
 }
 
 #[path = "../../build_platform.rs"]
@@ -191,13 +173,20 @@ fn a_build_carries_the_publication_it_fetched() {
     let body = serde_json::to_vec(&dynamic).unwrap();
     assert_eq!(carried(&body).unwrap(), Some(set_of(published()).unwrap()));
     assert_eq!(carried(b"").unwrap(), None);
-    for other in [&b"<!doctype html><html></html>"[..], b"{\"revision\":"] {
-        assert!(matches!(
-            carried(other),
-            Err(PublicationError::Malformed(_))
-        ));
+    for other in [
+        &b"<!doctype html><html></html>"[..],
+        b"{\"revision\":",
+        b"{\"revision\":\"6\",\"unknownField\":1}",
+        b"{\"revision\":\"six\"}",
+        b"{\"revision\":\"6\"} {}",
+    ] {
+        assert!(
+            matches!(carried(other), Err(PublicationError::Malformed(_))),
+            "{}",
+            String::from_utf8_lossy(other)
+        );
     }
-    let oversized = vec![b' '; MAX_BODY + 1];
+    let oversized = vec![b' '; MAX_ANSWER + 1];
     assert!(matches!(
         carried(&oversized),
         Err(PublicationError::TooLarge)
@@ -209,7 +198,6 @@ fn a_build_carries_the_publication_it_fetched() {
 /// this is the check that the fetched publication is one.
 #[test]
 fn what_this_build_carries_is_a_set() {
-    select_tls();
     let platform = build_platform().unwrap();
     let carried = build_platform_cas().unwrap();
     // The run's record of which platform this very build was made for.
@@ -220,10 +208,10 @@ fn what_this_build_carries_is_a_set() {
             .unwrap()
             .as_ref()
             .map_or("none", |p| p.as_str()),
-        site_admission::PlatformAdmissions::of_build()
+        site_admission::PlatformAdmissions::of_build(&Peers::default())
             .unwrap()
             .as_ref()
-            .map_or("none", |p| p.endpoint()),
+            .map_or("none", |p| p.platform().as_str()),
         carried.as_ref().map_or(0, |set| set.generations.len()),
     );
     if let Some(set) = carried {
@@ -232,71 +220,61 @@ fn what_this_build_carries_is_a_set() {
     }
 }
 
-struct Publishing(PlatformCas);
-
 /// The DER bytes the test publication serves as generation 2's CRL.
 const SERVED_CRL: &[u8] = &[0x30, 0x82, 0xff, 0x00, 0x7f];
 
-#[tonic::async_trait]
-impl PlatformCaService for Publishing {
-    async fn get_platform_cas(
-        &self,
-        _: tonic::Request<GetPlatformCasRequest>,
-    ) -> Result<tonic::Response<PlatformCas>, tonic::Status> {
-        Ok(tonic::Response::new(self.0.clone()))
-    }
-
-    async fn get_platform_ca_crl(
-        &self,
-        request: tonic::Request<sid_proto::sid::v1::GetPlatformCaCrlRequest>,
-    ) -> Result<tonic::Response<sid_proto::google::api::HttpBody>, tonic::Status> {
-        if request.into_inner().generation != 2 {
-            return Err(tonic::Status::not_found("no such generation"));
-        }
-        Ok(tonic::Response::new(sid_proto::google::api::HttpBody {
-            content_type: CRL_TYPE.into(),
-            data: SERVED_CRL.to_vec(),
-            extensions: vec![],
-        }))
-    }
-}
-
-// The publication as the HTTP transcoder serves it (its proto3 JSON, the
-// 64-bit revision as a string, bytes as base64, enums by name) reads back to
-// exactly the published message.
+// The set and each generation's list are asked of the installation the
+// publication's address names, within its issuer's scope, and read as it
+// answered them; a generation it has none for is its refusal. Bug prevented:
+// an organization of a shared host read at the host's root, or a list
+// altered on its way to the holder that authenticates it.
 #[tokio::test]
 async fn the_served_publication_reads_back() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let bind = listener.local_addr().unwrap().to_string();
-    let proxy = crate::http::embedded_transcoder(&crate::http::listening_on(&bind), &[], |file| {
-        file == PUBLICATION_FILE
+    let served = Installation::answering(|call| {
+        if call.path.ends_with("/GetPlatformCas") {
+            return Ok(Encoded::of(&published()));
+        }
+        match call.message::<GetPlatformCaCrlRequest>().generation {
+            2 => Ok(Encoded::of(&sid_proto::google::api::HttpBody {
+                content_type: "application/pkix-crl".into(),
+                data: SERVED_CRL.to_vec(),
+                extensions: vec![],
+            })),
+            _ => Err(stated(ErrorReason::ResourceNotFound)),
+        }
     })
-    .unwrap();
-    let routes = tonic::service::Routes::new(PlatformCaServiceServer::new(Publishing(published())));
-    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-    let server = tokio::spawn(async move {
-        crate::http::serve_on(
-            &proxy,
-            routes,
-            listener,
-            async {
-                let _ = stopped.await;
-            },
-            Duration::from_secs(1),
-        )
-        .await
-    });
-    let publication = loopback(&format!("http://{bind}/.well-known/sid-ca/index.json"));
-    let fetched = publication.fetch().await.unwrap();
-    assert_eq!(fetched, published());
-    // A generation's CRL is read apart, as the DER the service answered.
-    assert_eq!(publication.fetch_crl(2).await.unwrap(), SERVED_CRL);
-    assert!(matches!(
-        publication.fetch_crl(7).await,
-        Err(PublicationError::Status(404))
-    ));
-    stop.send(()).unwrap();
-    server.await.unwrap().unwrap();
+    .await;
+    for (issuer, below, handle) in [
+        (served.issuer(), format!("/i/{HANDLE}/api/"), HANDLE),
+        (served.origin.clone(), "/".to_owned(), ""),
+    ] {
+        let publication = publication(&issuer);
+        assert_eq!(publication.fetch().await.unwrap(), published());
+        let call = served.calls().pop().unwrap();
+        assert_eq!(
+            call.path,
+            format!("{below}sid.v1.federation.PlatformCaService/GetPlatformCas")
+        );
+        assert_eq!(
+            call.message::<GetPlatformCasRequest>().issuer_handle,
+            handle
+        );
+
+        assert_eq!(publication.fetch_crl(2).await.unwrap(), SERVED_CRL);
+        let call = served.calls().pop().unwrap();
+        assert_eq!(
+            call.path,
+            format!("{below}sid.v1.federation.PlatformCaService/GetPlatformCaCrl")
+        );
+        assert_eq!(
+            call.message::<GetPlatformCaCrlRequest>().issuer_handle,
+            handle
+        );
+        assert!(matches!(
+            publication.fetch_crl(7).await,
+            Err(PublicationError::Call(CallFailure::Refused { .. }))
+        ));
+    }
 }
 
 // An installation's publication keeps its issuer's scope: an issuer at a
@@ -319,10 +297,6 @@ fn a_publication_keeps_its_issuers_scope() {
         rooted.as_str(),
         "https://sid.example.com/.well-known/sid-ca/index.json"
     );
-    assert_eq!(
-        crl_url(&scoped, 3).unwrap().as_str(),
-        "https://hosted.sid.example.com/i/0123456789abcdef/.well-known/sid-ca/3/crl"
-    );
     for refused in [
         "http://hosted.sid.example.com/i/0123456789abcdef",
         "https://hosted.sid.example.com/i/x?y=1",
@@ -335,110 +309,47 @@ fn a_publication_keeps_its_issuers_scope() {
     }
 }
 
-/// A server answering one request with `answer`, at the publication's path.
-async fn answering(answer: Vec<u8>) -> String {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let bind = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        let (mut stream, _) = listener.accept().await.unwrap();
-        let mut request = vec![0u8; 4096];
-        let _ = stream.read(&mut request).await;
-        stream.write_all(&answer).await.unwrap();
-        stream.shutdown().await.unwrap();
-    });
-    format!("http://{bind}/.well-known/sid-ca/index.json")
-}
-
-fn response(status: &str, headers: &str, body: &[u8]) -> Vec<u8> {
-    let mut raw = format!(
-        "HTTP/1.1 {status}\r\n{headers}content-length: {}\r\nconnection: close\r\n\r\n",
-        body.len()
-    )
-    .into_bytes();
-    raw.extend_from_slice(body);
-    raw
-}
-
-// Only an https endpoint is configured.
-#[test]
-fn an_endpoint_that_is_not_https_is_refused() {
-    assert!(matches!(
-        PlatformCaPublication::new(
-            "http://platform.sid.example.com/.well-known/sid-ca/index.json"
-                .parse()
-                .unwrap()
-        ),
-        Err(PublicationError::NotHttps)
-    ));
-}
-
-// A redirect is not followed: its target would be an endpoint the
-// deployment did not configure.
+// Only a publication's address, protected on its way, is asked.
 #[tokio::test]
-async fn a_redirect_is_not_followed() {
-    let endpoint = answering(response(
-        "302 Found",
-        "location: https://elsewhere.example/.well-known/sid-ca/index.json\r\n",
-        b"",
-    ))
-    .await;
+async fn only_a_publications_protected_address_is_asked() {
+    let at = |endpoint: &str| {
+        PlatformCaPublication::new(endpoint.parse().unwrap(), &Peers::default()).map(|_| ())
+    };
     assert!(matches!(
-        loopback(&endpoint).fetch().await,
-        Err(PublicationError::Status(302))
+        at("http://platform.sid.example.com/.well-known/sid-ca/index.json"),
+        Err(PublicationError::Peer(PeerError::Address(_)))
     ));
-}
-
-// An answer other than success carries its status.
-#[tokio::test]
-async fn a_failed_answer_carries_its_status() {
-    let endpoint = answering(response("503 Service Unavailable", "", b"")).await;
-    assert!(matches!(
-        loopback(&endpoint).fetch().await,
-        Err(PublicationError::Status(503))
-    ));
-}
-
-// An answer over the bound is refused, announced by its length or not.
-#[tokio::test]
-async fn an_oversized_answer_is_refused() {
-    let body = vec![b' '; MAX_BODY + 1];
-    let endpoint = answering(response("200 OK", "", &body)).await;
-    assert!(matches!(
-        loopback(&endpoint).fetch().await,
-        Err(PublicationError::TooLarge)
-    ));
-
-    let mut chunked =
-        b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n".to_vec();
-    chunked.extend_from_slice(format!("{:x}\r\n", body.len()).as_bytes());
-    chunked.extend_from_slice(&body);
-    chunked.extend_from_slice(b"\r\n0\r\n\r\n");
-    let endpoint = answering(chunked).await;
-    assert!(matches!(
-        loopback(&endpoint).fetch().await,
-        Err(PublicationError::TooLarge)
-    ));
-}
-
-// What is not the publication's JSON is refused: other JSON, a field the
-// message lacks, trailing content.
-#[tokio::test]
-async fn a_malformed_answer_is_refused() {
-    for body in [
-        &b"not json"[..],
-        b"{\"revision\":\"6\",\"unknownField\":1}",
-        b"{\"revision\":\"six\"}",
-        b"{\"revision\":\"6\"} {}",
+    for other in [
+        "https://platform.sid.example.com",
+        "https://platform.sid.example.com/.well-known/sid-ca/index.json?a=1",
+        "https://platform.sid.example.com/.well-known/sid-ca/2/crl",
     ] {
-        let endpoint = answering(response("200 OK", "", body)).await;
         assert!(
-            matches!(
-                loopback(&endpoint).fetch().await,
-                Err(PublicationError::Malformed(_))
-            ),
-            "{}",
-            String::from_utf8_lossy(body)
+            matches!(at(other), Err(PublicationError::NotAPublication(_))),
+            "{other}"
         );
+    }
+}
+
+// An installation that does not answer, or answers more than a set can be,
+// leaves the holder with what it has.
+#[tokio::test]
+async fn no_set_is_read_from_a_failed_or_oversized_answer() {
+    let away =
+        Installation::answering(|_| Err::<PlatformCas, _>(tonic::Status::unavailable("away")))
+            .await;
+    let oversized = Installation::answering(|_| {
+        Ok(PlatformCas {
+            roots: vec![vec![0; MAX_ANSWER]],
+            ..published()
+        })
+    })
+    .await;
+    for origin in [away.origin, oversized.origin] {
+        assert!(matches!(
+            publication(&origin).fetch().await,
+            Err(PublicationError::Call(CallFailure::Uncertain(_)))
+        ));
     }
 }
 
@@ -553,13 +464,10 @@ async fn the_records_are_read_beside_the_fetch_and_never_replace_it() {
         answer: Ok(Vec::new()),
         reads: std::sync::atomic::AtomicUsize::new(0),
     });
-    let source = PublishedPlatformCas::new().with_discovery(discovery.clone());
-    // Nothing listens on the discard port of the loopback.
-    let endpoint: url::Url = "https://127.0.0.1:9/.well-known/sid-ca/index.json"
+    let source = PublishedPlatformCas::new(&Peers::default()).with_discovery(discovery.clone());
+    let endpoint: url::Url = format!("{}{PUBLICATION_PATH}", crate::peer::tests::nobody().await)
         .parse()
         .unwrap();
-    // The process's TLS provider, as the other tests install it.
-    let _ = loopback(endpoint.as_str());
     assert!(source.fetch(&endpoint).await.is_err());
     assert_eq!(discovery.reads.load(std::sync::atomic::Ordering::SeqCst), 1);
 }

@@ -1,19 +1,23 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! The client of the platform's public CA publication
-//! (`GET /.well-known/sid-ca/index.json`, `sid.v1.federation.PlatformCaService`):
-//! the admitted platform CA set as the platform last published it, fetched
-//! from the one endpoint the deployment configured.
+//! (`sid.v1.federation.PlatformCaService`): the admitted platform CA set as
+//! the platform last published it, asked of the installation whose
+//! publication the deployment configured.
 //!
-//! The client transports and decodes. It follows no redirect and takes no
-//! endpoint from what it receives, and it bounds the time and the size of an
-//! answer. Whether the set is admitted (its revision, narrowing and
+//! The publication is named by its public address
+//! (`{issuer}/.well-known/sid-ca/index.json`), which the platform's
+//! discovery records name too; the installation itself is called over native
+//! gRPC. The client transports and decodes, and takes no address from what it
+//! receives. Whether the set is admitted (its revision, narrowing and
 //! withdrawal) is decided by the holder that applies it.
-
-use std::time::Duration;
 
 use prost::Message;
 use sid_plugin::platform_ca::{PlatformCa, PlatformCaSet, PlatformCaSource, PlatformCaState};
-use sid_proto::sid::v1::PlatformCas;
+use sid_proto::sid::v1::federation::platform_ca_service_client::PlatformCaServiceClient;
+use sid_proto::sid::v1::{GetPlatformCaCrlRequest, GetPlatformCasRequest, PlatformCas};
+
+use crate::deadline::IssuerChannel;
+use crate::peer::{CallFailure, MAX_ANSWER, Peer, PeerError, Peers, failure};
 
 pub mod claim_freshness;
 pub mod discovery;
@@ -24,12 +28,6 @@ pub mod site_admission;
 const PUBLICATION_FILE: &str = sid_proto::PLATFORM_CA_PROTO;
 /// The publication's message.
 const MESSAGE: &str = "sid.v1.federation.PlatformCas";
-/// The longest answer read: a few generations of hybrid certificates and
-/// their Roots, with ample room.
-pub const MAX_BODY: usize = 1 << 20;
-/// The longest wait for a connection, and for the whole answer.
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-const TIMEOUT: Duration = Duration::from_secs(15);
 
 /// The platform this build was made for: the origin of its public site,
 /// fixed by the build script from what the builder gave (the origin in
@@ -46,9 +44,6 @@ pub const PLATFORMS: [&str; 2] = ["https://structured.id", "https://dev.structur
 
 /// Where a platform publishes its admitted CA set, below its origin.
 const PUBLICATION_PATH: &str = "/.well-known/sid-ca/index.json";
-
-/// The media type of a DER CRL (RFC 2585 section 4.2).
-const CRL_TYPE: &str = "application/pkix-crl";
 
 /// The publication of the platform this build was made for; `None` for a
 /// build made for none, which then verifies no identity under a platform
@@ -98,7 +93,7 @@ fn carried(body: &[u8]) -> Result<Option<PlatformCaSet>, PublicationError> {
     if body.is_empty() {
         return Ok(None);
     }
-    if body.len() > MAX_BODY {
+    if body.len() > MAX_ANSWER {
         return Err(PublicationError::TooLarge);
     }
     let wire = decode(&publication_message()?, body)?;
@@ -156,11 +151,6 @@ fn platform_origin(platform: &str) -> Result<url::Url, PublicationError> {
 /// root of its host at the host's own path. A shared host's other
 /// installations are never read in its place.
 pub fn publication_at(issuer: &url::Url) -> Result<url::Url, PublicationError> {
-    below_issuer(issuer, PUBLICATION_PATH.trim_start_matches('/'))
-}
-
-/// `path` below the path of the issuer `issuer`, an `https` identifier.
-fn below_issuer(issuer: &url::Url, path: &str) -> Result<url::Url, PublicationError> {
     if issuer.scheme() != "https"
         || issuer.host_str().is_none()
         || issuer.query().is_some()
@@ -175,14 +165,8 @@ fn below_issuer(issuer: &url::Url, path: &str) -> Result<url::Url, PublicationEr
         let scoped = format!("{}/", scope.path());
         scope.set_path(&scoped);
     }
-    scope.join(path).map_err(|_| PublicationError::NotHttps)
-}
-
-/// Where generation `generation`'s CRL is read for the publication at
-/// `endpoint`: beside its index, in the same scope.
-fn crl_url(endpoint: &url::Url, generation: u32) -> Result<url::Url, PublicationError> {
-    endpoint
-        .join(&format!("{generation}/crl"))
+    scope
+        .join(PUBLICATION_PATH.trim_start_matches('/'))
         .map_err(|_| PublicationError::NotHttps)
 }
 
@@ -192,56 +176,39 @@ pub enum PublicationError {
     /// The configured endpoint is not an HTTPS URL.
     #[error("the platform CA publication endpoint must be an https URL")]
     NotHttps,
-    /// No HTTP client could be built (no TLS provider installed).
-    #[error("no HTTP client for the platform CA publication: {0}")]
-    Client(String),
-    /// The endpoint did not answer: connection, TLS or time.
-    #[error("the platform CA publication did not answer: {0}")]
-    Unreachable(String),
-    /// The endpoint answered with a status other than success; a redirect
-    /// is one of them.
-    #[error("the platform CA publication answered {0}")]
-    Status(u16),
-    /// The answer is larger than [`MAX_BODY`].
-    #[error("the platform CA publication is larger than {MAX_BODY} bytes")]
+    /// The configured endpoint is not a publication's address.
+    #[error("{0} is not the address of a platform CA publication")]
+    NotAPublication(url::Url),
+    /// The publishing installation cannot be called.
+    #[error("the platform CA publication: {0}")]
+    Peer(#[from] PeerError),
+    /// The publishing installation did not answer with it.
+    #[error("the platform CA publication was not answered: {0}")]
+    Call(CallFailure),
+    /// The set this build carries is larger than [`MAX_ANSWER`].
+    #[error("the platform CA publication is larger than {MAX_ANSWER} bytes")]
     TooLarge,
-    /// The answer is not the publication's JSON.
+    /// What is carried is not the publication's JSON.
     #[error("the platform CA publication is malformed: {0}")]
     Malformed(String),
 }
 
-/// The platform CA publication at one configured endpoint.
+/// The platform CA publication at one configured endpoint: that address
+/// names the publishing installation, which is asked over native gRPC.
+#[derive(Debug)]
 pub struct PlatformCaPublication {
-    client: reqwest::Client,
     endpoint: url::Url,
-    message: prost_reflect::MessageDescriptor,
+    peer: Peer,
 }
 
 impl PlatformCaPublication {
-    /// The publication at `endpoint`, which must be an `https` URL.
-    pub fn new(endpoint: url::Url) -> Result<Self, PublicationError> {
-        if endpoint.scheme() != "https" {
-            return Err(PublicationError::NotHttps);
-        }
-        let client = sid_plugin::client_builder()
-            .map_err(|e| PublicationError::Client(e.to_string()))?
-            .https_only(true)
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(CONNECT_TIMEOUT)
-            .timeout(TIMEOUT)
-            .build()
-            .map_err(|e| PublicationError::Client(e.to_string()))?;
-        Self::with_client(client, endpoint)
-    }
-
-    /// The publication at `endpoint` over `client`, whose bounds and
-    /// redirect policy are the caller's.
-    fn with_client(client: reqwest::Client, endpoint: url::Url) -> Result<Self, PublicationError> {
-        Ok(Self {
-            client,
-            endpoint,
-            message: publication_message()?,
-        })
+    /// The publication at `endpoint`, called over `peers`.
+    pub fn new(endpoint: url::Url, peers: &Peers) -> Result<Self, PublicationError> {
+        let peer = match endpoint.as_str().strip_suffix(PUBLICATION_PATH) {
+            Some(issuer) => peers.at(issuer)?,
+            None => return Err(PublicationError::NotAPublication(endpoint)),
+        };
+        Ok(Self { endpoint, peer })
     }
 
     /// The configured endpoint.
@@ -249,54 +216,33 @@ impl PlatformCaPublication {
         &self.endpoint
     }
 
+    fn client(&self) -> PlatformCaServiceClient<IssuerChannel> {
+        PlatformCaServiceClient::with_origin(self.peer.channel(), self.peer.origin())
+            .max_decoding_message_size(MAX_ANSWER)
+    }
+
     /// Fetch the publication: the set as the platform last published it.
     pub async fn fetch(&self) -> Result<PlatformCas, PublicationError> {
-        let body = self.read(self.endpoint.clone(), "application/json").await?;
-        decode(&self.message, &body)
+        self.client()
+            .get_platform_cas(GetPlatformCasRequest {
+                issuer_handle: self.peer.issuer_handle(),
+            })
+            .await
+            .map(tonic::Response::into_inner)
+            .map_err(|status| PublicationError::Call(failure(&status)))
     }
 
     /// Fetch the current CRL (DER) of generation `generation`, served apart
-    /// from the set at `{generation}/crl` beside the publication's index (at
-    /// `.../.well-known/sid-ca/{generation}/crl` within the publication's own
-    /// scope) as `application/pkix-crl` (RFC 2585 section 4.2). Only
-    /// transported: its holder authenticates it.
+    /// from the set. Only transported: its holder authenticates it.
     pub async fn fetch_crl(&self, generation: u32) -> Result<Vec<u8>, PublicationError> {
-        self.read(crl_url(&self.endpoint, generation)?, CRL_TYPE)
+        self.client()
+            .get_platform_ca_crl(GetPlatformCaCrlRequest {
+                generation,
+                issuer_handle: self.peer.issuer_handle(),
+            })
             .await
-    }
-
-    /// The body of a successful answer to `GET url` accepting `accept`, at
-    /// most [`MAX_BODY`] bytes; no redirect is followed.
-    async fn read(&self, url: url::Url, accept: &str) -> Result<Vec<u8>, PublicationError> {
-        let mut response = self
-            .client
-            .get(url)
-            .header(reqwest::header::ACCEPT, accept)
-            .send()
-            .await
-            .map_err(|e| PublicationError::Unreachable(e.to_string()))?;
-        let status = response.status();
-        if !status.is_success() {
-            return Err(PublicationError::Status(status.as_u16()));
-        }
-        if response
-            .content_length()
-            .is_some_and(|length| length > MAX_BODY as u64)
-        {
-            return Err(PublicationError::TooLarge);
-        }
-        let mut body = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|e| PublicationError::Unreachable(e.to_string()))?
-        {
-            if body.len() + chunk.len() > MAX_BODY {
-                return Err(PublicationError::TooLarge);
-            }
-            body.extend_from_slice(&chunk);
-        }
-        Ok(body)
+            .map(|crl| crl.into_inner().data)
+            .map_err(|status| PublicationError::Call(failure(&status)))
     }
 }
 
@@ -372,22 +318,25 @@ impl DiscoverySource for discovery::DiscoveryResolver {
 }
 
 /// The configured publication as the source an installation refreshes its
-/// platform CA set from: the set is fetched over HTTPS from exactly the
-/// configured endpoint, and with discovery configured the platform's DNS
-/// records are read alongside. A set the records announce exactly is taken
-/// on the DNS step; records that are not usable or do not match reject that
-/// candidate, and the set is taken on the HTTPS step from the configured
-/// endpoint. Either way its holder applies it under the same rules, so
-/// neither step can bring back an older set or a withdrawn generation.
-#[derive(Default)]
+/// platform CA set from: the set is asked of exactly the configured
+/// publication's installation, and with discovery configured the platform's
+/// DNS records are read alongside. A set the records announce exactly is
+/// taken on the DNS step; records that are not usable or do not match reject
+/// that candidate, and the set is taken on the publication step. Either way
+/// its holder applies it under the same rules, so neither step can bring back
+/// an older set or a withdrawn generation.
 pub struct PublishedPlatformCas {
+    peers: Peers,
     discovery: Option<std::sync::Arc<dyn DiscoverySource>>,
 }
 
 impl PublishedPlatformCas {
-    /// The source over HTTPS alone.
-    pub fn new() -> Self {
-        Self::default()
+    /// The source asking the publications alone, over `peers`.
+    pub fn new(peers: &Peers) -> Self {
+        Self {
+            peers: peers.clone(),
+            discovery: None,
+        }
     }
 
     /// The source reading the platform's discovery records through
@@ -411,7 +360,7 @@ impl PublishedPlatformCas {
                 Err(mismatch) => {
                     tracing::warn!(
                         %mismatch,
-                        "platform CA discovery candidate rejected; the HTTPS publication supplies the set"
+                        "platform CA discovery candidate rejected; the publication alone supplies the set"
                     );
                     RefreshStep::Publication
                 }
@@ -419,7 +368,7 @@ impl PublishedPlatformCas {
             Some(Err(reason)) => {
                 tracing::warn!(
                     %reason,
-                    "platform CA discovery not usable; the HTTPS publication supplies the set"
+                    "platform CA discovery not usable; the publication alone supplies the set"
                 );
                 RefreshStep::Publication
             }
@@ -434,7 +383,7 @@ pub enum RefreshStep {
     /// The platform's DNSSEC-secure discovery records announced exactly the
     /// fetched set.
     Discovery,
-    /// The configured HTTPS publication alone: no discovery is configured,
+    /// The configured publication alone: no discovery is configured,
     /// its records were not usable, or they did not match the set.
     Publication,
 }
@@ -443,7 +392,7 @@ pub enum RefreshStep {
 impl PlatformCaSource for PublishedPlatformCas {
     async fn fetch(&self, endpoint: &url::Url) -> Result<PlatformCaSet, String> {
         let publication =
-            PlatformCaPublication::new(endpoint.clone()).map_err(|e| e.to_string())?;
+            PlatformCaPublication::new(endpoint.clone(), &self.peers).map_err(|e| e.to_string())?;
         let (records, wire) = match &self.discovery {
             Some(discovery) => {
                 let (records, wire) =
@@ -458,7 +407,7 @@ impl PlatformCaSource for PublishedPlatformCas {
     }
 
     async fn crl(&self, endpoint: &url::Url, generation: u32) -> Result<Vec<u8>, String> {
-        PlatformCaPublication::new(endpoint.clone())
+        PlatformCaPublication::new(endpoint.clone(), &self.peers)
             .map_err(|e| e.to_string())?
             .fetch_crl(generation)
             .await

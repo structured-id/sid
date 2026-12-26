@@ -1,72 +1,77 @@
-use super::*;
+use tonic::Status;
 
-fn refusal(reason: &str) -> Vec<u8> {
-    serde_json::to_vec(&serde_json::json!({
-        "code": 9,
-        "message": "refused",
-        "details": [{
-            "@type": "type.googleapis.com/google.rpc.ErrorInfo",
-            "reason": reason,
-            "domain": "sid.example.com",
-        }],
-    }))
-    .unwrap()
+use super::*;
+use crate::peer::tests::{Installation, nobody, stated};
+
+fn at(origin: &str) -> PlatformAdmissions {
+    PlatformAdmissions::at(url::Url::parse(origin).unwrap(), &Peers::default())
 }
 
-// The platform's answers read as the publication needs them: taken, a
-// newer revision or other conditions at this revision already standing
-// (not taken, nothing to retry), a platform that is away or does not serve
-// the route yet (ask again), and a refusal of the statement itself (final).
+// The statement goes to the platform as signed, at the service's own path.
+#[tokio::test]
+async fn a_statement_is_published_to_the_platform() {
+    let served = Installation::answering(|_| Ok(())).await;
+    assert_eq!(
+        at(&served.origin).publish(b"the statement").await.unwrap(),
+        Published::Held
+    );
+    let call = served.only_call();
+    assert!(
+        call.path
+            .ends_with(".SiteAdmissionService/PublishSiteAdmission"),
+        "{}",
+        call.path
+    );
+    assert_eq!(
+        call.message::<PublishSiteAdmissionRequest>().statement,
+        b"the statement"
+    );
+}
+
+// The platform's answers read as the publication needs them: a newer
+// revision or other conditions at this revision already standing (not taken,
+// nothing to retry), a platform that is away or does not serve the method
+// yet (ask again), and a refusal of the statement itself (final).
 // Bug prevented: a superseded statement retried for two weeks, a revision
 // conflict lost as a generic refusal so the site never learns its settings
 // were not taken, or an unreachable platform read as a final refusal.
-#[test]
-fn answers_read_as_the_publication_needs_them() {
-    use reqwest::StatusCode;
-    assert_eq!(answer(StatusCode::OK, b"{}").unwrap(), Published::Held);
+#[tokio::test]
+async fn answers_read_as_the_publication_needs_them() {
+    let answered = |status: Status| async move {
+        let served = Installation::answering(move |_| Err::<(), _>(status.clone())).await;
+        at(&served.origin).publish(b"statement").await
+    };
     assert_eq!(
-        answer(
-            StatusCode::BAD_REQUEST,
-            &refusal("SITE_ADMISSION_SUPERSEDED")
-        )
-        .unwrap(),
+        answered(stated(ErrorReason::SiteAdmissionSuperseded))
+            .await
+            .unwrap(),
         Published::Superseded
     );
     assert_eq!(
-        answer(
-            StatusCode::BAD_REQUEST,
-            &refusal("SITE_ADMISSION_REVISION_CONFLICT")
-        )
-        .unwrap(),
+        answered(stated(ErrorReason::SiteAdmissionRevisionConflict))
+            .await
+            .unwrap(),
         Published::RevisionConflict
     );
+    let refused = ErrorReason::SiteAdmissionNotAuthentic;
+    assert!(matches!(
+        answered(stated(refused)).await,
+        Err(PublishError::Refused(why)) if why == refused.as_str()
+    ));
     for away in [
-        StatusCode::SERVICE_UNAVAILABLE,
-        StatusCode::BAD_GATEWAY,
-        StatusCode::TOO_MANY_REQUESTS,
-        StatusCode::NOT_FOUND,
+        Status::unavailable("away"),
+        Status::resource_exhausted("busy"),
+        Status::unimplemented("not served"),
+        Status::permission_denied("a gateway"),
     ] {
+        let read = answered(away.clone()).await;
         assert!(
-            matches!(answer(away, b""), Err(PublishError::Unavailable(_))),
-            "{away}"
+            matches!(read, Err(PublishError::Unavailable(_))),
+            "{away:?}: {read:?}"
         );
     }
-    let refused = "SITE_ADMISSION_NOT_AUTHENTIC";
     assert!(matches!(
-        answer(StatusCode::FORBIDDEN, &refusal(refused)),
-        Err(PublishError::Refused(why)) if why.contains(refused)
+        at(&nobody().await).publish(b"statement").await,
+        Err(PublishError::Unavailable(_))
     ));
-}
-
-// The endpoint is the platform's public API route, under its origin, and
-// only over https.
-#[test]
-fn the_endpoint_is_under_the_platforms_api() {
-    assert_eq!(
-        endpoint_of(&url::Url::parse("https://sid.example.com").unwrap())
-            .unwrap()
-            .as_str(),
-        "https://sid.example.com/api/v1/federation/site-admissions"
-    );
-    assert!(endpoint_of(&url::Url::parse("http://sid.example.com").unwrap()).is_err());
 }

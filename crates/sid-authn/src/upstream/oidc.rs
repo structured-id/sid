@@ -273,28 +273,8 @@ impl OidcProviderClient {
     }
 }
 
-/// The discovery document of the issuer whose identifier is exactly `issuer`
-/// (OpenID Connect Discovery 1.0 §4): it must name that issuer (§4.3) and
-/// its JWK Set, the keys its ID Tokens are verified under.
-pub async fn discover(http: &Client, issuer: &str) -> SidResult<OidcDiscovery> {
-    let base = issuer.strip_suffix('/').unwrap_or(issuer);
-    let discovery = fetch_discovery(http, &format!("{base}{DISCOVERY_SUFFIX}")).await?;
-    if discovery.issuer != issuer {
-        return Err(SidError::Validation(format!(
-            "the discovery document of {issuer} names issuer {}",
-            discovery.issuer
-        )));
-    }
-    if discovery.jwks_uri.is_none() {
-        return Err(SidError::Validation(format!(
-            "the discovery document of {issuer} names no jwks_uri"
-        )));
-    }
-    Ok(discovery)
-}
-
-/// The JWK Set at `jwks_uri`: an issuer's current signing keys.
-pub async fn fetch_key_set(http: &Client, jwks_uri: &str) -> SidResult<JwkSet> {
+/// The JWK Set at `jwks_uri`: a provider's current signing keys.
+async fn fetch_key_set(http: &Client, jwks_uri: &str) -> SidResult<JwkSet> {
     let resp = http
         .get(jwks_uri)
         .send()

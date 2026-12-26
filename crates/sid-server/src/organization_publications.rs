@@ -14,6 +14,7 @@ use std::sync::Arc;
 
 use sid_fed::participant::Mount;
 use sid_fed::recipient::{OrganizationPublications, PublishedIssuer};
+use sid_infra::peer::Peers;
 use sid_infra::platform_ca::{PlatformCaPublication, publication_at, set_of};
 use sid_plugin::entry_connection::EntryConnectionStore;
 use uuid::Uuid;
@@ -22,11 +23,24 @@ use uuid::Uuid;
 /// entry connections.
 pub struct ConnectedPublications {
     connections: Arc<dyn EntryConnectionStore>,
+    peers: Peers,
 }
 
 impl ConnectedPublications {
-    pub fn new(connections: Arc<dyn EntryConnectionStore>) -> Self {
-        Self { connections }
+    /// The publications of `connections`' installations, called over `peers`.
+    pub fn new(connections: Arc<dyn EntryConnectionStore>, peers: &Peers) -> Self {
+        Self {
+            connections,
+            peers: peers.clone(),
+        }
+    }
+
+    /// The publication at the installation whose issuer is `issuer`.
+    fn publication(&self, issuer: &str) -> Result<PlatformCaPublication, String> {
+        let issuer = url::Url::parse(issuer).map_err(|e| e.to_string())?;
+        publication_at(&issuer)
+            .and_then(|endpoint| PlatformCaPublication::new(endpoint, &self.peers))
+            .map_err(|e| e.to_string())
     }
 
     /// The publications at the installations of the connections registered
@@ -53,7 +67,7 @@ impl ConnectedPublications {
         connections.sort_by_key(|c| !c.enabled);
         Ok(connections
             .iter()
-            .map(|connection| publication(&connection.issuer))
+            .map(|connection| self.publication(&connection.issuer))
             .collect())
     }
 }
@@ -74,7 +88,7 @@ impl OrganizationPublications for ConnectedPublications {
                 read_listing(
                     discovered
                         .iter()
-                        .map(|mount| publication(mount.as_str()))
+                        .map(|mount| self.publication(mount.as_str()))
                         .collect(),
                     issuer,
                 )
@@ -86,7 +100,8 @@ impl OrganizationPublications for ConnectedPublications {
     }
 
     async fn authorities(&self, issuer: &str) -> Result<Vec<Vec<u8>>, String> {
-        let wire = publication(issuer)?
+        let wire = self
+            .publication(issuer)?
             .fetch()
             .await
             .map_err(|e| e.to_string())?;
@@ -197,13 +212,6 @@ async fn first_listing<C>(
         }
     }
     failed.map_or(Ok(None), Err)
-}
-
-/// The publication at the installation whose issuer is `issuer`.
-fn publication(issuer: &str) -> Result<PlatformCaPublication, String> {
-    let issuer = url::Url::parse(issuer).map_err(|e| e.to_string())?;
-    PlatformCaPublication::new(publication_at(&issuer).map_err(|e| e.to_string())?)
-        .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]

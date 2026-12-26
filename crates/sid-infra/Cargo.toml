@@ -48,8 +48,12 @@ base64 = { workspace = true, optional = true }
 http-body = { version = "1", optional = true }
 bytes = { version = "1", optional = true }
 tower = { workspace = true, optional = true }
-# The platform CA publication's client (`platform-ca` feature).
-reqwest = { workspace = true, optional = true }
+# The connections to other installations and the TLS provider the host selected
+# for them (`peer-client` feature).
+parking_lot = { workspace = true, optional = true }
+rustls = { workspace = true, optional = true }
+# The key set a peer's tokens are verified under (`peer-client` feature).
+jsonwebtoken = { workspace = true, optional = true }
 # The discovery record's fingerprints (`platform-ca`) and its validating
 # resolver (`platform-ca-dns`).
 sha2 = { workspace = true, optional = true }
@@ -118,16 +122,22 @@ http = [
     "dep:prost-reflect",
     "dep:anyhow",
 ]
-# The client of the platform's public CA publication, from its configured
-# HTTPS endpoint.
-platform-ca = [
-    "dep:sid-proto",
-    "dep:prost",
-    "dep:prost-reflect",
+# The clients of another installation: its issuers, over native gRPC and TLS.
+peer-client = [
+    "issuer-client",
+    "grpc",
     "dep:url",
-    "dep:reqwest",
+    "dep:parking_lot",
+    "dep:rustls",
+    "dep:jsonwebtoken",
+    "tonic/tls-native-roots",
+]
+# The client of the platform's public CA publication, and of what a site
+# tells its platform.
+platform-ca = [
+    "peer-client",
+    "dep:prost-reflect",
     "dep:sha2",
-    "dep:base64",
 ]
 # The discovery record read from the platform's DNS, DNSSEC-validated from
 # the root. It links aws-lc for the signatures, so only a binary that wants

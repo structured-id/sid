@@ -59,7 +59,7 @@ async fn an_organization_is_read_only_where_it_is_connected() {
         )
         .await
         .unwrap();
-    let publications = ConnectedPublications::new(store.clone());
+    let publications = ConnectedPublications::new(store.clone(), &Peers::default());
     let issuer = [0x30, 0x00];
     assert_eq!(
         publications
@@ -71,7 +71,10 @@ async fn an_organization_is_read_only_where_it_is_connected() {
     // Registered for the organization at an origin that does not answer.
     store
         .create_entry_connection(
-            &connection("https://127.0.0.1:1/i/0123456789abcdef", Some(source)),
+            &connection(
+                "https://127.0.0.1:1/i/0123456789abcdef0123456789abcdef",
+                Some(source),
+            ),
             audit(),
         )
         .await
@@ -232,7 +235,10 @@ async fn a_connection_without_a_publication_does_not_hide_the_others() {
     );
     let audit = || AuditEntry::system("test", "entry_connection").into();
     let source = OrgId::generate();
-    let mut development = connection("http://127.0.0.1:8080/i/0123456789abcdef", Some(source));
+    let mut development = connection(
+        "http://127.0.0.1:8080/i/0123456789abcdef0123456789abcdef",
+        Some(source),
+    );
     development.enabled = false;
     store
         .create_entry_connection(&development, audit())
@@ -241,14 +247,14 @@ async fn a_connection_without_a_publication_does_not_hide_the_others() {
     store
         .create_entry_connection(
             &connection(
-                "https://source.sid.example.com/i/0123456789abcdef",
+                "https://source.sid.example.com/i/0123456789abcdef0123456789abcdef",
                 Some(source),
             ),
             audit(),
         )
         .await
         .unwrap();
-    let candidates = ConnectedPublications::new(store)
+    let candidates = ConnectedPublications::new(store, &Peers::default())
         .publications(source.into_uuid())
         .await
         .expect("the organization's connections are read");

@@ -1,61 +1,72 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! StartFederatedEntry chooses what an entry carries by the purpose the
 //! issuer registered the connection's client for, over a real store, a real
-//! site enrollment and an issuer answering its discovery: a federation
+//! site enrollment and issuers answering their metadata: a federation
 //! site's client carries the enrolled site's signed request, even for an
 //! entry asking for nothing, and is not started at all while the site cannot
 //! sign; an ordinary client carries no request and needs no site.
 
 mod common;
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use common::{test_key_manager, test_revocation};
 use sid::entry_connections::{EntryConnections, PlatformScope};
 use sid::federation_site::FederationSite;
+use sid_authn::federated_entry::{
+    EntryCode, EntryIssuers, IssuerMetadata, Redemption, TrustedIssuer,
+};
 use sid_core::models::entry_connection::credential_context;
 use sid_core::models::{
     AuditEntry, ClientCredential, ClientRegistration, ConnectionOwner, EntryConnection,
-    EntryHandle, OidcIssuer,
+    EntryHandle, IssuerHandle, OidcIssuer,
 };
 use sid_fed::recipient::{ClassicalVerdict, Recipient};
 use sid_fed::test_support::{enroll, hold_platform};
 use sid_keys::KeyManager;
 use sid_plugin::StorageBackend;
-use sid_proto::sid::v1::StartFederatedEntryRequest;
+use sid_proto::google::api::HttpBody;
 use sid_proto::sid::v1::federated_entry_service_server::FederatedEntryService;
+use sid_proto::sid::v1::{CompleteFederatedEntryRequest, StartFederatedEntryRequest};
 use sid_server::grpc::federated_entry_service::FederatedEntryServiceImpl;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tonic::Request;
+use tonic::{Request, Response};
 use uuid::Uuid;
 
-/// An issuer answering only its discovery, at a local address.
-async fn issuer() -> String {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let issuer = format!("http://{}/i/source", listener.local_addr().unwrap());
-    let discovery = serde_json::json!({
-        "issuer": issuer,
-        "authorization_endpoint": format!("{issuer}/oauth2/authorize"),
-        "token_endpoint": format!("{issuer}/oauth2/token"),
-        "jwks_uri": format!("{issuer}/jwks"),
-        "id_token_signing_alg_values_supported": ["ES256"],
-    })
-    .to_string();
-    tokio::spawn(async move {
-        loop {
-            let Ok((mut socket, _)) = listener.accept().await else {
-                return;
-            };
-            let mut head = [0u8; 4096];
-            let _ = socket.read(&mut head).await;
-            let response = format!(
-                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{discovery}",
-                discovery.len()
-            );
-            let _ = socket.write_all(response.as_bytes()).await;
-        }
-    });
-    issuer
+/// The issuers of other installations: each answers its metadata at its own
+/// address, and a redemption with what the test set.
+#[derive(Default)]
+struct Sources {
+    redemption: Mutex<Option<fn() -> Redemption>>,
+    redeemed: AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl EntryIssuers for Sources {
+    async fn metadata(&self, issuer: &str) -> Result<IssuerMetadata, String> {
+        Ok(IssuerMetadata {
+            issuer: issuer.to_owned(),
+            authorization_endpoint: format!("{issuer}/oauth2/authorize"),
+            id_token_algorithms: vec!["EdDSA".into()],
+        })
+    }
+
+    async fn keys(&self, _: &str) -> Result<jsonwebtoken::jwk::JwkSet, String> {
+        Err("no token is answered here".into())
+    }
+
+    async fn redeem(&self, _: &TrustedIssuer, _: &EntryCode<'_>) -> Redemption {
+        self.redeemed.fetch_add(1, Ordering::SeqCst);
+        self.redemption.lock().unwrap().expect("a redemption")()
+    }
+}
+
+/// An issuer of another installation, one of its own each time.
+fn issuer() -> String {
+    format!(
+        "https://source.sid.example.com/i/{}",
+        IssuerHandle::generate()
+    )
 }
 
 /// An installation at `https://b.sid.example.com` with its federation
@@ -68,6 +79,7 @@ struct Installed {
     /// The held site certificate and the participant it certifies, as an
     /// issuer reads them from the site's admission.
     enrollment: Option<(Vec<u8>, sid_fed::participant::Participant)>,
+    sources: Arc<Sources>,
 }
 
 async fn installed(enrolled: bool) -> Installed {
@@ -169,22 +181,15 @@ async fn installed(enrolled: bool) -> Installed {
         ),
         PlatformScope::default(),
     ));
-    // The client the composition builds, over the process's TLS provider
-    // the server installs at start.
-    static PROVIDER: std::sync::Once = std::sync::Once::new();
-    PROVIDER.call_once(|| {
-        sid_crypto::tls::aws_lc::provider()
-            .install_default()
-            .expect("the test process's only TLS provider");
-    });
-    let http = sid_plugin::client_builder().unwrap().build().unwrap();
+    let sources = Arc::new(Sources::default());
+    let issuers: Arc<dyn EntryIssuers> = sources.clone();
     let ceremonies: Arc<dyn sid_plugin::CeremonyStateStore> = storage.clone();
     let entry_keys = keys.clone();
     let entries: sid_server::grpc::federated_entry_service::Entries =
         Arc::new(move |trusted, issuer| {
             sid_authn::federated_entry::FederatedEntry::new(
                 trusted,
-                http.clone(),
+                issuers.clone(),
                 ceremonies.clone(),
                 entry_keys.clone(),
                 sid_authn::browser_session::BrowserCookie::for_issuer(&issuer.handle),
@@ -200,6 +205,7 @@ async fn installed(enrolled: bool) -> Installed {
         issuer,
         svc,
         enrollment,
+        sources,
     }
 }
 
@@ -251,10 +257,9 @@ impl Installed {
     }
 
     /// Start an entry through `connection` continuing a host page: the
-    /// authorization URL it redirects to, if it started.
-    async fn start(&self, connection: EntryHandle) -> Option<url::Url> {
-        let response = self
-            .svc
+    /// answer to the browser.
+    async fn started(&self, connection: EntryHandle) -> Response<HttpBody> {
+        self.svc
             .start_federated_entry(Request::new(StartFederatedEntryRequest {
                 issuer_handle: self.issuer.handle.to_string(),
                 connection: connection.to_string(),
@@ -266,11 +271,14 @@ impl Installed {
                 ),
             }))
             .await
-            .unwrap();
-        let location = response
-            .metadata()
-            .get("location")
-            .map(|location| url::Url::parse(location.to_str().unwrap()).unwrap());
+            .unwrap()
+    }
+
+    /// The authorization URL an entry through `connection` redirects to, if
+    /// it started.
+    async fn start(&self, connection: EntryHandle) -> Option<url::Url> {
+        let response = self.started(connection).await;
+        let location = location(&response);
         if location.is_none() {
             // The page answered instead, for the failure report.
             eprintln!(
@@ -280,6 +288,92 @@ impl Installed {
         }
         location
     }
+
+    /// The return of the entry `started`, from `issuer` with a code, in the
+    /// browser that started it.
+    async fn returned(&self, started: &Response<HttpBody>, issuer: &str) -> Response<HttpBody> {
+        let mut request = Request::new(CompleteFederatedEntryRequest {
+            issuer_handle: self.issuer.handle.to_string(),
+            code: "the-code".into(),
+            state: state_of(&location(started).expect("the entry started")),
+            error: String::new(),
+            iss: issuer.to_owned(),
+        });
+        let set = started.metadata().get("set-cookie").unwrap();
+        let cookie = set.to_str().unwrap().split(';').next().unwrap();
+        request
+            .metadata_mut()
+            .insert("cookie", cookie.parse().unwrap());
+        self.svc.complete_federated_entry(request).await.unwrap()
+    }
+}
+
+/// Where `response` sends the browser, if anywhere.
+fn location(response: &Response<HttpBody>) -> Option<url::Url> {
+    response
+        .metadata()
+        .get("location")
+        .map(|location| url::Url::parse(location.to_str().unwrap()).unwrap())
+}
+
+fn state_of(authorization: &url::Url) -> String {
+    authorization
+        .query_pairs()
+        .find(|(name, _)| name == "state")
+        .map(|(_, state)| state.into_owned())
+        .unwrap()
+}
+
+/// The HTTP status `response` is answered with, and whether it ends the
+/// entry's correlation cookie.
+fn page(response: &Response<HttpBody>) -> (&str, bool) {
+    let metadata = response.metadata();
+    (
+        metadata.get("x-http-code").unwrap().to_str().unwrap(),
+        metadata
+            .get_all("set-cookie")
+            .iter()
+            .any(|set| set.to_str().unwrap().contains("Max-Age=0")),
+    )
+}
+
+// A return tells the browser what became of its code. Unsent: the entry
+// stays and the same return is tried again. Refused: the entry is over, not
+// offered for a retry that could only find it gone. Of unknown outcome: the
+// code is never redeemed again and a new authorization starts at once.
+// Bug prevented: a refusal answered as an outage, keeping the cookie of an
+// entry already removed; or a possibly spent code redeemed twice.
+#[tokio::test]
+async fn a_return_answers_by_what_became_of_its_code() {
+    let i = installed(false).await;
+    let issuer = issuer();
+    let connection = i.connection(&issuer, ClientRegistration::Ordinary).await;
+    let answers = |redemption: fn() -> Redemption| {
+        *i.sources.redemption.lock().unwrap() = Some(redemption);
+    };
+    let redeemed = || i.sources.redeemed.load(Ordering::SeqCst);
+
+    let started = i.started(connection).await;
+    answers(|| Redemption::NotSent("no connection".into()));
+    for _ in 0..2 {
+        assert_eq!(page(&i.returned(&started, &issuer).await), ("503", false));
+    }
+    assert_eq!(redeemed(), 2);
+    answers(|| Redemption::Refused("INVALID_FIELD_VALUE".into()));
+    assert_eq!(page(&i.returned(&started, &issuer).await), ("403", true));
+    assert_eq!(page(&i.returned(&started, &issuer).await), ("403", true));
+    assert_eq!(redeemed(), 3);
+
+    let started = i.started(connection).await;
+    answers(|| Redemption::Unknown("no answer".into()));
+    for _ in 0..2 {
+        let anew = i.returned(&started, &issuer).await;
+        assert_eq!(page(&anew), ("303", true));
+        let anew = location(&anew).unwrap();
+        assert!(anew.as_str().starts_with(&issuer), "{anew}");
+        assert_ne!(state_of(&anew), state_of(&location(&started).unwrap()));
+    }
+    assert_eq!(redeemed(), 4);
 }
 
 /// Whether the authorization request carries a site's signed request.
@@ -347,7 +441,7 @@ impl Installed {
 #[tokio::test]
 async fn a_site_client_is_started_signed_and_an_ordinary_one_unsigned() {
     let i = installed(true).await;
-    let issuer = issuer().await;
+    let issuer = issuer();
     let site = i
         .connection(&issuer, ClientRegistration::FederationSite)
         .await;
@@ -360,7 +454,7 @@ async fn a_site_client_is_started_signed_and_an_ordinary_one_unsigned() {
     assert_eq!(request.client_id, "b-client");
     assert_eq!(request.held_disclosure, None);
 
-    let ordinary_issuer = self::issuer().await;
+    let ordinary_issuer = self::issuer();
     let ordinary = i
         .connection(&ordinary_issuer, ClientRegistration::Ordinary)
         .await;
@@ -376,13 +470,13 @@ async fn a_site_client_is_started_signed_and_an_ordinary_one_unsigned() {
 #[tokio::test]
 async fn a_site_client_is_not_started_while_the_site_cannot_sign() {
     let i = installed(false).await;
-    let issuer = issuer().await;
+    let issuer = issuer();
     let site = i
         .connection(&issuer, ClientRegistration::FederationSite)
         .await;
     assert_eq!(i.start(site).await, None);
 
-    let ordinary_issuer = self::issuer().await;
+    let ordinary_issuer = self::issuer();
     let ordinary = i
         .connection(&ordinary_issuer, ClientRegistration::Ordinary)
         .await;

@@ -1,11 +1,50 @@
-use super::*;
+use sid_proto::sid::v1::federation::RegistrationInvitationAdmission;
+use tonic::Status;
 
-fn platform() -> url::Url {
-    url::Url::parse("https://sid.example.com").unwrap()
+use super::*;
+use crate::grpc_error::ErrorReason;
+use crate::peer::tests::{Installation, nobody, stated};
+
+fn at(origin: &str) -> PlatformInvitations {
+    PlatformInvitations::at(url::Url::parse(origin).unwrap(), &Peers::default())
 }
 
-fn admitted(address: &str) -> Vec<u8> {
-    serde_json::to_vec(&serde_json::json!({ "continueAt": address })).unwrap()
+// An invitation goes to the platform as signed and answers where the
+// visitor continues.
+#[tokio::test]
+async fn an_invitation_is_admitted_by_the_platform() {
+    // The platform continues on the origin it was called at.
+    let origin = std::sync::Arc::new(std::sync::OnceLock::<String>::new());
+    let served = Installation::answering({
+        let origin = origin.clone();
+        move |_| {
+            Ok(RegistrationInvitationAdmission {
+                continue_at: format!("{}/register/continue?r=abc", origin.get().unwrap()),
+            })
+        }
+    })
+    .await;
+    origin.set(served.origin.clone()).unwrap();
+    assert_eq!(
+        at(&served.origin)
+            .admit(b"the invitation")
+            .await
+            .unwrap()
+            .as_str(),
+        format!("{}/register/continue?r=abc", served.origin)
+    );
+    let call = served.only_call();
+    assert!(
+        call.path
+            .ends_with(".RegistrationInvitationService/AdmitRegistrationInvitation"),
+        "{}",
+        call.path
+    );
+    assert_eq!(
+        call.message::<AdmitRegistrationInvitationRequest>()
+            .invitation,
+        b"the invitation"
+    );
 }
 
 // An admission answers the platform's own address to send the visitor to;
@@ -14,15 +53,11 @@ fn admitted(address: &str) -> Vec<u8> {
 // visitor wherever an answer pointed.
 #[test]
 fn an_admission_answers_only_the_platforms_address() {
-    use reqwest::StatusCode;
+    let platform = url::Url::parse("https://sid.example.com").unwrap();
     assert_eq!(
-        answer(
-            &platform(),
-            StatusCode::OK,
-            &admitted("https://sid.example.com/register/continue?r=abc")
-        )
-        .unwrap()
-        .as_str(),
+        continuation(&platform, "https://sid.example.com/register/continue?r=abc")
+            .unwrap()
+            .as_str(),
         "https://sid.example.com/register/continue?r=abc"
     );
     for elsewhere in [
@@ -32,14 +67,14 @@ fn an_admission_answers_only_the_platforms_address() {
     ] {
         assert!(
             matches!(
-                answer(&platform(), StatusCode::OK, &admitted(elsewhere)),
+                continuation(&platform, elsewhere),
                 Err(InvitationError::Refused(_))
             ),
             "{elsewhere}"
         );
     }
     assert!(matches!(
-        answer(&platform(), StatusCode::OK, b"{}"),
+        continuation(&platform, ""),
         Err(InvitationError::Unavailable(_))
     ));
 }
@@ -47,45 +82,33 @@ fn an_admission_answers_only_the_platforms_address() {
 // A platform that is away may be asked again; a refusal of the invitation
 // is final and names its reason. Bug prevented: a refused organization's
 // invitation retried as if the platform were down.
-#[test]
-fn refusals_read_as_the_site_needs_them() {
-    use reqwest::StatusCode;
+#[tokio::test]
+async fn refusals_read_as_the_site_needs_them() {
+    let answered = |status: Status| async move {
+        let served = Installation::answering(move |_| {
+            Err::<RegistrationInvitationAdmission, _>(status.clone())
+        })
+        .await;
+        at(&served.origin).admit(b"invitation").await
+    };
+    let refused = ErrorReason::InsufficientPermissions;
+    assert!(matches!(
+        answered(stated(refused)).await,
+        Err(InvitationError::Refused(why)) if why == refused.as_str()
+    ));
     for away in [
-        StatusCode::SERVICE_UNAVAILABLE,
-        StatusCode::BAD_GATEWAY,
-        StatusCode::TOO_MANY_REQUESTS,
-        StatusCode::NOT_FOUND,
+        Status::unavailable("away"),
+        Status::resource_exhausted("busy"),
+        Status::unimplemented("not served"),
     ] {
+        let read = answered(away.clone()).await;
         assert!(
-            matches!(
-                answer(&platform(), away, b""),
-                Err(InvitationError::Unavailable(_))
-            ),
-            "{away}"
+            matches!(read, Err(InvitationError::Unavailable(_))),
+            "{away:?}: {read:?}"
         );
     }
-    let refusal = serde_json::to_vec(&serde_json::json!({
-        "code": 7,
-        "message": "refused",
-        "details": [{
-            "@type": "type.googleapis.com/google.rpc.ErrorInfo",
-            "reason": "PERMISSION_DENIED",
-            "domain": "sid.example.com",
-        }],
-    }))
-    .unwrap();
     assert!(matches!(
-        answer(&platform(), StatusCode::FORBIDDEN, &refusal),
-        Err(InvitationError::Refused(why)) if why.contains("PERMISSION_DENIED")
+        at(&nobody().await).admit(b"invitation").await,
+        Err(InvitationError::Unavailable(_))
     ));
-}
-
-// The endpoint is the platform's public API route, only over https.
-#[test]
-fn the_endpoint_is_under_the_platforms_api() {
-    assert_eq!(
-        endpoint_of(&platform()).unwrap().as_str(),
-        "https://sid.example.com/api/v1/federation/registration-invitations"
-    );
-    assert!(endpoint_of(&url::Url::parse("http://sid.example.com").unwrap()).is_err());
 }

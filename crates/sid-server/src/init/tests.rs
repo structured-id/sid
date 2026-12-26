@@ -976,11 +976,14 @@ fn management_setting_names_central_or_self() {
 async fn site_setup_reads_the_settings_of_the_chosen_way_only() {
     use sid::site_setup::SetupSite;
     let participants: Arc<dyn sid_fed::recipient::PresentedIdentities> = Arc::new(
-        classical_recipient(Arc::new(
-            sid_storage::sqlite::SqliteBackend::new_in_memory()
-                .await
-                .unwrap(),
-        ))
+        classical_recipient(
+            Arc::new(
+                sid_storage::sqlite::SqliteBackend::new_in_memory()
+                    .await
+                    .unwrap(),
+            ),
+            &Peers::default(),
+        )
         .unwrap(),
     );
     let organization = uuid::Uuid::now_v7().to_string();

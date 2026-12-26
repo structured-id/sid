@@ -29,6 +29,10 @@ impl ClaimFreshnessService for ClaimFreshnessServiceImpl {
         &self,
         request: Request<CheckClaimFreshnessRequest>,
     ) -> Result<Response<CheckClaimFreshnessResponse>, Status> {
+        sid_infra::authn::provider::names_addressed_issuer(
+            request.extensions(),
+            &request.get_ref().issuer_handle,
+        )?;
         let asked = request.into_inner();
         self.auth
             .oauth()

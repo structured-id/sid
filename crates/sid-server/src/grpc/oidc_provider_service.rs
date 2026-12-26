@@ -13,6 +13,7 @@ use serde_json::{Map, Value, json};
 use sid::oauth::provider::ProviderError;
 use sid_authn::provider::Presented;
 use sid_core::models::OidcIssuer;
+use sid_infra::authn::provider::names_addressed_issuer;
 use sid_infra::authn::resource as presented_request;
 use sid_infra::grpc_error::{ApiError, ErrorReason};
 use sid_proto::google::api::HttpBody;
@@ -546,6 +547,7 @@ impl OidcProviderService for OidcProviderServiceImpl {
         &self,
         request: Request<IssuerHandleRequest>,
     ) -> Result<Response<ProviderMetadata>, Status> {
+        names_addressed_issuer(request.extensions(), &request.get_ref().issuer_handle)?;
         let handle = self
             .provider_handle(&request.into_inner().issuer_handle)
             .await?;
@@ -562,6 +564,7 @@ impl OidcProviderService for OidcProviderServiceImpl {
         &self,
         request: Request<IssuerHandleRequest>,
     ) -> Result<Response<JsonWebKeySet>, Status> {
+        names_addressed_issuer(request.extensions(), &request.get_ref().issuer_handle)?;
         let handle = self
             .provider_handle(&request.into_inner().issuer_handle)
             .await?;

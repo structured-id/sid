@@ -544,7 +544,7 @@ where
 
 /// `Basic` credentials (RFC 7617 §2) of `client_id` and `secret`, each
 /// form-urlencoded first (RFC 6749 §2.3.1).
-fn basic_authorization(
+pub(crate) fn basic_authorization(
     client_id: &str,
     secret: &SecretString,
 ) -> Result<AsciiMetadataValue, CredentialError> {

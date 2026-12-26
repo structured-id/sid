@@ -2339,6 +2339,10 @@ impl AuthService for AuthServiceImpl {
         &self,
         request: Request<OAuth2TokenRequest>,
     ) -> Result<Response<OAuth2TokenResponse>, Status> {
+        sid_infra::authn::provider::names_addressed_issuer(
+            request.extensions(),
+            &request.get_ref().issuer_handle,
+        )?;
         // The request a DPoP proof must name: as received, over REST or gRPC.
         let proof_target = sid_infra::authn::resource::request_target(
             &request,

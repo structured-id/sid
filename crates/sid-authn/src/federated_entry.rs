@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use jiff::{SignedDuration, Timestamp};
-use reqwest::Client;
+use jsonwebtoken::jwk::JwkSet;
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use sid_core::models::session::AcceptedEvidence;
@@ -25,9 +25,7 @@ use sid_plugin::CeremonyStateStore;
 
 use crate::browser_session::{BrowserCookie, BrowserSecret};
 use crate::challenge_store::{ChallengeStore, ChallengeStoreError};
-use crate::upstream::oidc::{
-    IdTokenExpectation, discover, fetch_key_set, pkce_challenge, random_token, validate_id_token,
-};
+use crate::upstream::oidc::{IdTokenExpectation, pkce_challenge, random_token, validate_id_token};
 
 /// How long a started entry waits for its return.
 pub const PENDING_TTL: Duration = Duration::from_secs(600);
@@ -116,6 +114,84 @@ pub struct TrustedIssuer {
     pub client_id: String,
     /// The client secret, sent as `client_secret_basic` (RFC 6749 §2.3.1).
     pub client_secret: SecretString,
+}
+
+/// What an issuer states of itself to its relying parties (OpenID Connect
+/// Discovery 1.0 §3), as an entry needs it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IssuerMetadata {
+    /// The issuer's identifier, exactly as its ID Tokens name it.
+    pub issuer: String,
+    /// Where the browser is sent to sign in.
+    pub authorization_endpoint: String,
+    /// The JWS algorithms it signs ID Tokens with.
+    pub id_token_algorithms: Vec<String>,
+}
+
+/// An authorization code with what proves the entry it was issued for
+/// (RFC 6749 §4.1.3, RFC 7636 §4.5).
+#[derive(Clone, Copy)]
+pub struct EntryCode<'a> {
+    pub code: &'a str,
+    pub redirect_uri: &'a str,
+    pub code_verifier: &'a str,
+}
+
+/// What came of redeeming a code once.
+#[derive(Debug, Clone)]
+pub enum Redemption {
+    /// The ID Token the code was redeemed for.
+    Answered(SecretString),
+    /// The request never reached the issuer; the code is unspent.
+    NotSent(String),
+    /// The issuer refused the code for the reason it states.
+    Refused(String),
+    /// The code was redeemed for tokens without an ID Token.
+    NoIdToken,
+    /// The code may have been spent without a usable answer.
+    Unknown(String),
+}
+
+/// The issuers of other SID installations, as this installation calls them.
+/// A code is redeemed by one attempt: an implementation never repeats it.
+#[async_trait::async_trait]
+pub trait EntryIssuers: Send + Sync {
+    /// The metadata served at `issuer`; whether it is that issuer's is
+    /// checked by [`published_metadata`].
+    async fn metadata(&self, issuer: &str) -> Result<IssuerMetadata, String>;
+
+    /// The signing keys currently published at `issuer`.
+    async fn keys(&self, issuer: &str) -> Result<JwkSet, String>;
+
+    /// Redeem `code` as `client` at its issuer.
+    async fn redeem(&self, client: &TrustedIssuer, code: &EntryCode<'_>) -> Redemption;
+}
+
+/// The metadata of the issuer whose identifier is exactly `issuer`: what is
+/// served at its address must name it (OpenID Connect Discovery 1.0 §4.3).
+pub async fn published_metadata(
+    issuers: &dyn EntryIssuers,
+    issuer: &str,
+) -> Result<IssuerMetadata, String> {
+    let metadata = issuers.metadata(issuer).await?;
+    if metadata.issuer != issuer {
+        return Err(format!(
+            "the metadata at {issuer} names issuer {}",
+            metadata.issuer
+        ));
+    }
+    Ok(metadata)
+}
+
+/// The signing keys currently published by the issuer whose identifier is
+/// exactly `issuer`, with the metadata that names it.
+pub async fn published_keys(
+    issuers: &dyn EntryIssuers,
+    issuer: &str,
+) -> Result<(IssuerMetadata, JwkSet), String> {
+    let metadata = published_metadata(issuers, issuer).await?;
+    let keys = issuers.keys(issuer).await?;
+    Ok((metadata, keys))
 }
 
 /// The member of the presentation claim's request that carries the
@@ -334,9 +410,13 @@ pub enum EntryError {
     /// The return does not name the redirect URI the entry was started for.
     #[error("the return names another redirect URI")]
     RedirectMismatch,
-    /// The issuer could not be reached or answered unusably.
+    /// The issuer could not be reached or answered unusably: nothing was
+    /// decided, and an entry that had started stays for a retry.
     #[error("the issuer: {0}")]
     Issuer(String),
+    /// The issuer refused the entry's code: the entry is over.
+    #[error("the issuer refused the code: {0}")]
+    Refused(String),
     /// The ID Token is not this issuer's valid token for this entry.
     #[error("the ID Token: {0}")]
     Token(String),
@@ -363,7 +443,7 @@ pub enum EntryError {
 /// The relying party of one trusted issuer.
 pub struct FederatedEntry {
     trusted: TrustedIssuer,
-    http: Client,
+    issuers: Arc<dyn EntryIssuers>,
     pending: ChallengeStore<Progress>,
     /// The authority's browser-session cookie; an entry's correlation cookie
     /// is named after it, so authorities sharing a host never read each
@@ -387,19 +467,19 @@ pub fn route_of(state: &str) -> Option<&str> {
 const ROUTE_SEPARATOR: char = '.';
 
 impl FederatedEntry {
-    /// The relying party of `trusted`, reaching it over `http`, its pending
-    /// entries in `ceremonies` sealed under `keys`, for the authority whose
-    /// browser-session cookie is `cookie`.
+    /// The relying party of `trusted`, reaching it through `issuers`, its
+    /// pending entries in `ceremonies` sealed under `keys`, for the authority
+    /// whose browser-session cookie is `cookie`.
     pub fn new(
         trusted: TrustedIssuer,
-        http: Client,
+        issuers: Arc<dyn EntryIssuers>,
         ceremonies: Arc<dyn CeremonyStateStore>,
         keys: Arc<dyn KeyManager>,
         cookie: BrowserCookie,
     ) -> Self {
         Self {
             trusted,
-            http,
+            issuers,
             pending: ChallengeStore::new(ceremonies, keys, NAMESPACE, PENDING_TTL),
             cookie,
             route: None,
@@ -460,9 +540,9 @@ impl FederatedEntry {
         signer: Option<&dyn EntrySigner<Held = H>>,
         held_answer: Option<&H>,
     ) -> Result<Started, EntryError> {
-        let discovery = discover(&self.http, &self.trusted.issuer)
+        let metadata = published_metadata(self.issuers.as_ref(), &self.trusted.issuer)
             .await
-            .map_err(|e| EntryError::Issuer(e.to_string()))?;
+            .map_err(EntryError::Issuer)?;
         let state = match &self.route {
             Some(route) => format!("{route}{ROUTE_SEPARATOR}{}", random_token()),
             None => random_token(),
@@ -525,7 +605,7 @@ impl FederatedEntry {
         if let Some(max_age) = request.max_age {
             params.push(("max_age", max_age.as_secs().to_string()));
         }
-        let url = reqwest::Url::parse_with_params(&discovery.authorization_endpoint, &params)
+        let url = url::Url::parse_with_params(&metadata.authorization_endpoint, &params)
             .map_err(|e| EntryError::Issuer(format!("authorization endpoint: {e}")))?;
         let browser = BrowserSecret::generate();
         self.pending
@@ -621,9 +701,6 @@ impl FederatedEntry {
             }
             match &read.value {
                 Progress::Pending(pending) => {
-                    let discovery = discover(&self.http, &self.trusted.issuer)
-                        .await
-                        .map_err(|e| EntryError::Issuer(e.to_string()))?;
                     let pending = pending.clone();
                     let owned = Progress::Exchanging {
                         pending: pending.clone(),
@@ -640,16 +717,13 @@ impl FederatedEntry {
                     else {
                         continue;
                     };
-                    let next = match self
-                        .exchange(&discovery.token_endpoint, code, &pending)
-                        .await
-                    {
-                        Exchange::Answered(id_token) => Progress::Received {
+                    let next = match self.redeem(code, &pending).await {
+                        Redemption::Answered(id_token) => Progress::Received {
                             pending: pending.clone(),
-                            id_token,
+                            id_token: id_token.expose_secret().to_owned(),
                         },
                         // The request never left: the code is unspent.
-                        Exchange::NotSent(reason) => {
+                        Redemption::NotSent(reason) => {
                             self.pending
                                 .replace(
                                     &key,
@@ -660,11 +734,22 @@ impl FederatedEntry {
                                 .await?;
                             return Err(EntryError::Issuer(reason));
                         }
-                        Exchange::Refused(e) => {
+                        Redemption::Refused(reason) => {
                             self.pending.take(&key).await?;
-                            return Err(e);
+                            return Err(EntryError::Refused(reason));
                         }
-                        Exchange::Unknown => {
+                        Redemption::NoIdToken => {
+                            self.pending.take(&key).await?;
+                            return Err(EntryError::Token(
+                                "the token response carries no ID Token".into(),
+                            ));
+                        }
+                        Redemption::Unknown(reason) => {
+                            tracing::warn!(
+                                issuer = %self.trusted.issuer,
+                                %reason,
+                                "federated entry: the code's redemption has no known outcome"
+                            );
                             let (continuation, request) =
                                 (pending.continuation.clone(), pending.request.clone());
                             self.pending
@@ -837,16 +922,9 @@ impl FederatedEntry {
         token: &str,
         pending: &Pending,
     ) -> Result<(String, AcceptedEvidence, Carried), EntryError> {
-        let discovery = discover(&self.http, &self.trusted.issuer)
+        let (metadata, keys) = published_keys(self.issuers.as_ref(), &self.trusted.issuer)
             .await
-            .map_err(|e| EntryError::Issuer(e.to_string()))?;
-        let jwks_uri = discovery
-            .jwks_uri
-            .as_deref()
-            .ok_or_else(|| EntryError::Issuer("no jwks_uri".into()))?;
-        let keys = fetch_key_set(&self.http, jwks_uri)
-            .await
-            .map_err(|e| EntryError::Issuer(e.to_string()))?;
+            .map_err(EntryError::Issuer)?;
         let claims = validate_id_token(
             token,
             &keys,
@@ -854,7 +932,7 @@ impl FederatedEntry {
                 issuer: &self.trusted.issuer,
                 client_id: &self.trusted.client_id,
                 nonce: &pending.nonce,
-                algorithms: &discovery.id_token_signing_alg_values_supported,
+                algorithms: &metadata.id_token_algorithms,
                 now: jsonwebtoken::get_current_timestamp(),
             },
         )
@@ -925,75 +1003,18 @@ impl FederatedEntry {
         )
     }
 
-    /// Exchange `code` at `token_endpoint` (RFC 6749 §4.1.3, RFC 7636 §4.5),
-    /// telling apart a request that never left, a refusal the issuer stated,
-    /// an answer, and anything after which the code may be spent unseen.
-    async fn exchange(&self, token_endpoint: &str, code: &str, pending: &Pending) -> Exchange {
-        #[derive(Deserialize)]
-        struct TokenResponse {
-            id_token: Option<String>,
-        }
-        let sent = self
-            .http
-            .post(token_endpoint)
-            .basic_auth(
-                form_encode(&self.trusted.client_id),
-                Some(form_encode(self.trusted.client_secret.expose_secret())),
-            )
-            .form(&[
-                ("grant_type", "authorization_code"),
-                ("code", code),
-                ("redirect_uri", pending.redirect_uri.as_str()),
-                ("code_verifier", pending.code_verifier.as_str()),
-            ])
-            .timeout(EXCHANGE_TIMEOUT)
-            .send()
-            .await;
-        let response = match sent {
-            Ok(response) => response,
-            // No connection was made: nothing reached the issuer.
-            Err(e) if e.is_connect() => return Exchange::NotSent(format!("token request: {e}")),
-            Err(_) => return Exchange::Unknown,
+    /// Redeem `code` at the issuer within [`EXCHANGE_TIMEOUT`]. An attempt
+    /// abandoned there may have spent it.
+    async fn redeem(&self, code: &str, pending: &Pending) -> Redemption {
+        let code = EntryCode {
+            code,
+            redirect_uri: &pending.redirect_uri,
+            code_verifier: &pending.code_verifier,
         };
-        let status = response.status();
-        // A client error is the issuer's statement that it took nothing for
-        // this code (RFC 6749 §5.2); a server error says nothing about it.
-        if status.is_client_error() {
-            return Exchange::Refused(EntryError::Issuer(format!(
-                "the token endpoint answered {status}"
-            )));
-        }
-        if !status.is_success() {
-            return Exchange::Unknown;
-        }
-        match response.json::<TokenResponse>().await {
-            Ok(TokenResponse {
-                id_token: Some(id_token),
-            }) => Exchange::Answered(id_token),
-            Ok(TokenResponse { id_token: None }) => Exchange::Refused(EntryError::Token(
-                "the token response carries no ID Token".into(),
-            )),
-            Err(_) => Exchange::Unknown,
-        }
+        tokio::time::timeout(EXCHANGE_TIMEOUT, self.issuers.redeem(&self.trusted, &code))
+            .await
+            .unwrap_or_else(|_| Redemption::Unknown("no answer in time".into()))
     }
-}
-
-/// What came of one exchange attempt.
-enum Exchange {
-    /// The token response's ID Token.
-    Answered(String),
-    /// The request never reached the issuer; the code is unspent.
-    NotSent(String),
-    /// The issuer refused the code; the entry is over.
-    Refused(EntryError),
-    /// The code may have been spent without a usable answer.
-    Unknown,
-}
-
-/// `value` form-urlencoded, as `client_secret_basic` encodes the client id
-/// and secret before Basic encoding (RFC 6749 §2.3.1).
-fn form_encode(value: &str) -> String {
-    url::form_urlencoded::byte_serialize(value.as_bytes()).collect()
 }
 
 #[cfg(test)]

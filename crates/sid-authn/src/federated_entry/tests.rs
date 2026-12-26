@@ -3,13 +3,12 @@ use super::*;
 use std::sync::Mutex;
 
 use base64::Engine;
-use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use p256::elliptic_curve::sec1::ToSec1Point;
 use p256::pkcs8::EncodePrivateKey;
 use serde_json::json;
 use sid_plugin::InProcessCeremonyState;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const CLIENT: &str = "platform-recipient";
 const SECRET: &str = "the-client-secret-of-the-recipient-0123456789";
@@ -34,22 +33,39 @@ struct Issued {
 enum Fault {
     #[default]
     None,
-    /// The token endpoint takes the code and answers 500.
+    /// The token endpoint takes the code and answers nothing usable.
     TokenServerError,
-    /// Discovery names a token endpoint nobody listens on.
+    /// No connection to the token endpoint is made.
     TokenUnreachable,
-    /// The key set answers 500.
+    /// The key set is not answered.
     KeysDown,
     /// The token endpoint answers correctly, but only after a while.
     TokenSlow,
+    /// The token endpoint answers tokens without an ID Token.
+    NoIdToken,
 }
 
-/// A local trusted issuer: discovery, key set and token endpoint, signing
-/// with one ES256 key.
+/// A trusted issuer in this process: its metadata, key set and token
+/// endpoint, signing with one ES256 key.
 struct TestIssuer {
     issuer: String,
     encoding: EncodingKey,
     issued: Arc<Mutex<Issued>>,
+    metadata: IssuerMetadata,
+    keys: JwkSet,
+}
+
+/// What a relying party reaches a [`TestIssuer`] through.
+struct Transport {
+    metadata: IssuerMetadata,
+    keys: JwkSet,
+    issued: Arc<Mutex<Issued>>,
+}
+
+impl Transport {
+    fn fault(&self) -> Fault {
+        self.issued.lock().unwrap().fault
+    }
 }
 
 impl TestIssuer {
@@ -62,63 +78,32 @@ impl TestIssuer {
             "x": URL_SAFE_NO_PAD.encode(point.x().unwrap()),
             "y": URL_SAFE_NO_PAD.encode(point.y().unwrap()),
         });
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        let issuer = format!("{base}/i/central");
-        let issued = Arc::new(Mutex::new(Issued::default()));
-        let discovery = json!({
-            "issuer": issuer,
-            "authorization_endpoint": format!("{issuer}/oauth2/authorize"),
-            "token_endpoint": format!("{issuer}/oauth2/token"),
-            "jwks_uri": format!("{issuer}/jwks"),
-            "id_token_signing_alg_values_supported": ["ES256"],
-        });
-        let keys = json!({ "keys": [jwk] });
-        let state = issued.clone();
-        tokio::spawn(async move {
-            loop {
-                let Ok((mut socket, _)) = listener.accept().await else {
-                    return;
-                };
-                let (head, body) = read_request(&mut socket).await;
-                let path = head.split_whitespace().nth(1).unwrap_or("").to_owned();
-                let fault = state.lock().unwrap().fault;
-                let (status, answer) = match path.as_str() {
-                    "/i/central/.well-known/openid-configuration" => {
-                        let mut discovery = discovery.clone();
-                        if fault == Fault::TokenUnreachable {
-                            // The discard port: no listener, connection refused.
-                            discovery["token_endpoint"] = json!("http://127.0.0.1:9/token");
-                        }
-                        (200, discovery)
-                    }
-                    "/i/central/jwks" if fault == Fault::KeysDown => (500, json!({})),
-                    "/i/central/jwks" => (200, keys.clone()),
-                    "/i/central/oauth2/token" if fault == Fault::TokenServerError => {
-                        state.lock().unwrap().exchanges += 1;
-                        (500, json!({}))
-                    }
-                    "/i/central/oauth2/token" => {
-                        if fault == Fault::TokenSlow {
-                            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-                        }
-                        token(&state, &head, &body)
-                    }
-                    _ => (404, json!({})),
-                };
-                let text = answer.to_string();
-                let response = format!(
-                    "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{text}",
-                    text.len()
-                );
-                let _ = socket.write_all(response.as_bytes()).await;
-            }
-        });
+        // Each test issuer has an identifier of its own.
+        let issuer = format!(
+            "https://source.sid.example.com/i/{:032x}",
+            rand::random::<u128>()
+        );
+        let metadata = IssuerMetadata {
+            issuer: issuer.clone(),
+            authorization_endpoint: format!("{issuer}/oauth2/authorize"),
+            id_token_algorithms: vec!["ES256".into()],
+        };
         Self {
             issuer,
             encoding,
-            issued,
+            issued: Arc::default(),
+            metadata,
+            keys: serde_json::from_value(json!({ "keys": [jwk] })).unwrap(),
         }
+    }
+
+    /// This issuer as its relying parties call it.
+    fn transport(&self) -> Arc<Transport> {
+        Arc::new(Transport {
+            metadata: self.metadata.clone(),
+            keys: self.keys.clone(),
+            issued: self.issued.clone(),
+        })
     }
 
     fn trusted(&self) -> TrustedIssuer {
@@ -173,68 +158,46 @@ impl TestIssuer {
     }
 }
 
-/// The request head and body `socket` sends.
-async fn read_request(socket: &mut tokio::net::TcpStream) -> (String, String) {
-    let mut data = Vec::new();
-    let mut buf = [0u8; 4096];
-    loop {
-        let read = socket.read(&mut buf).await.unwrap_or(0);
-        if read == 0 {
-            break;
+#[async_trait::async_trait]
+impl EntryIssuers for Transport {
+    async fn metadata(&self, _: &str) -> Result<IssuerMetadata, String> {
+        Ok(self.metadata.clone())
+    }
+
+    async fn keys(&self, _: &str) -> Result<JwkSet, String> {
+        match self.fault() {
+            Fault::KeysDown => Err("the key set is away".into()),
+            _ => Ok(self.keys.clone()),
         }
-        data.extend_from_slice(&buf[..read]);
-        let text = String::from_utf8_lossy(&data).into_owned();
-        if let Some(end) = text.find("\r\n\r\n") {
-            let head = text[..end].to_owned();
-            let length = head
-                .lines()
-                .find_map(|l| {
-                    l.to_ascii_lowercase()
-                        .strip_prefix("content-length:")
-                        .map(|v| v.trim().parse::<usize>().unwrap())
-                })
-                .unwrap_or(0);
-            if data.len() >= end + 4 + length {
-                return (head, text[end + 4..end + 4 + length].to_owned());
+    }
+
+    /// The client authenticates with its secret and proves the request's
+    /// PKCE verifier (RFC 7636 §4.6).
+    async fn redeem(&self, client: &TrustedIssuer, code: &EntryCode<'_>) -> Redemption {
+        let fault = self.fault();
+        if fault == Fault::TokenUnreachable {
+            return Redemption::NotSent("no connection".into());
+        }
+        if fault == Fault::TokenSlow {
+            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        }
+        let mut issued = self.issued.lock().unwrap();
+        issued.exchanges += 1;
+        if fault == Fault::TokenServerError {
+            return Redemption::Unknown("the token endpoint failed".into());
+        }
+        if client.client_id != CLIENT || client.client_secret.expose_secret() != SECRET {
+            return Redemption::Refused("invalid_client".into());
+        }
+        let proved = Some(pkce_challenge(code.code_verifier)) == issued.challenge;
+        match &issued.id_token {
+            _ if fault == Fault::NoIdToken => Redemption::NoIdToken,
+            Some(id_token) if proved && code.redirect_uri == REDIRECT => {
+                Redemption::Answered(SecretString::from(id_token.clone()))
             }
+            _ => Redemption::Refused("invalid_grant".into()),
         }
     }
-    (String::from_utf8_lossy(&data).into_owned(), String::new())
-}
-
-/// The token endpoint: the client authenticates with `client_secret_basic`
-/// and proves the request's PKCE verifier (RFC 7636 §4.6).
-fn token(issued: &Mutex<Issued>, head: &str, body: &str) -> (u16, serde_json::Value) {
-    let mut issued = issued.lock().unwrap();
-    issued.exchanges += 1;
-    let basic = format!("basic {}", STANDARD.encode(format!("{CLIENT}:{SECRET}")));
-    if !head
-        .to_ascii_lowercase()
-        .contains(&format!("authorization: {}", basic.to_ascii_lowercase()))
-    {
-        return (401, json!({ "error": "invalid_client" }));
-    }
-    let form: std::collections::HashMap<String, String> =
-        url::form_urlencoded::parse(body.as_bytes())
-            .into_owned()
-            .collect();
-    let proves = form
-        .get("code_verifier")
-        .map(|v| pkce_challenge(v))
-        .zip(issued.challenge.clone())
-        .is_some_and(|(proved, expected)| proved == expected);
-    if !proves || form.get("redirect_uri").map(String::as_str) != Some(REDIRECT) {
-        return (400, json!({ "error": "invalid_grant" }));
-    }
-    match &issued.id_token {
-        Some(id_token) => (200, json!({ "access_token": "a", "id_token": id_token })),
-        None => (400, json!({ "error": "invalid_grant" })),
-    }
-}
-
-fn http() -> Client {
-    let _ = sid_crypto::tls::aws_lc::provider().install_default();
-    sid_plugin::client_builder().unwrap().build().unwrap()
 }
 
 fn entry(issuer: &TestIssuer) -> FederatedEntry {
@@ -246,7 +209,7 @@ fn entry(issuer: &TestIssuer) -> FederatedEntry {
 fn entry_on(issuer: &TestIssuer, ceremonies: Arc<dyn CeremonyStateStore>) -> FederatedEntry {
     FederatedEntry::new(
         issuer.trusted(),
-        http(),
+        issuer.transport(),
         ceremonies,
         crate::test_support::key_manager(),
         BrowserCookie::new("__Host-sid_platform").unwrap(),
@@ -752,6 +715,28 @@ async fn an_exchange_of_unknown_outcome_is_never_repeated() {
     assert_eq!(issuer.exchanges(), 1);
 }
 
+// A code the issuer refused ends its entry: the return is told so, never that
+// it may be tried again, and its repeat finds no entry. Bug prevented: a
+// refusal reported as an outage, so the browser kept repeating a return whose
+// entry was already gone.
+#[tokio::test]
+async fn a_refused_code_ends_the_entry() {
+    let issuer = TestIssuer::start().await;
+    let entry = entry(&issuer);
+    // The issuer issued no code for this entry.
+    let browser = begin(&entry, &EntryRequest::default()).await;
+    let refused = browser.complete(&entry, "c", REDIRECT).await;
+    assert!(
+        matches!(refused, Err(EntryError::Refused(_))),
+        "{refused:?}"
+    );
+    assert!(matches!(
+        browser.complete(&entry, "c", REDIRECT).await,
+        Err(EntryError::Unknown)
+    ));
+    assert_eq!(issuer.exchanges(), 1);
+}
+
 // A token request that never reached the issuer leaves the code unspent: the
 // return is retried and completes with one exchange.
 #[tokio::test]
@@ -995,7 +980,7 @@ async fn a_fenced_off_exchange_completes_nothing() {
     });
     let entry = FederatedEntry::new(
         issuer.trusted(),
-        http(),
+        issuer.transport(),
         fenced.clone(),
         keys.clone(),
         BrowserCookie::new("__Host-sid_platform").unwrap(),
@@ -1266,7 +1251,7 @@ async fn a_decline_never_ends_an_entry_another_return_moved_on() {
         });
         let entry = FederatedEntry::new(
             issuer.trusted(),
-            http(),
+            issuer.transport(),
             fenced.clone(),
             keys.clone(),
             BrowserCookie::new("__Host-sid_platform").unwrap(),
@@ -1344,12 +1329,65 @@ async fn a_decline_ends_only_its_own_unexchanged_entry() {
     ));
 }
 
-// The client id and secret are form-urlencoded before Basic encoding
-// (RFC 6749 §2.3.1).
-#[test]
-fn basic_credentials_are_form_encoded() {
-    assert_eq!(form_encode("a b:c/d"), "a+b%3Ac%2Fd");
-    assert_eq!(form_encode("plain-id_1.2~"), "plain-id_1.2%7E");
+// Metadata served at an issuer's address is that issuer's only when it names
+// exactly it (OpenID Connect Discovery 1.0 §4.3): under another identifier no
+// entry starts and no key is read. Bug prevented: one issuer of a shared host
+// answering for another, whose tokens would then be verified under its keys.
+#[tokio::test]
+async fn metadata_naming_another_issuer_is_refused() {
+    let issuer = TestIssuer::start().await;
+    let known = issuer.transport();
+    assert_eq!(
+        published_metadata(known.as_ref(), &issuer.issuer)
+            .await
+            .unwrap()
+            .issuer,
+        issuer.issuer
+    );
+    assert!(published_keys(known.as_ref(), &issuer.issuer).await.is_ok());
+
+    // The same installation reached at an address of another issuer.
+    let elsewhere = format!("{}0", issuer.issuer);
+    let refused = published_keys(known.as_ref(), &elsewhere)
+        .await
+        .unwrap_err();
+    assert!(refused.contains(&issuer.issuer), "{refused}");
+    let mut trusted = issuer.trusted();
+    trusted.issuer = elsewhere;
+    let entry = FederatedEntry::new(
+        trusted,
+        known,
+        Arc::new(InProcessCeremonyState::new()),
+        crate::test_support::key_manager(),
+        BrowserCookie::new("__Host-sid_platform").unwrap(),
+    );
+    assert!(matches!(
+        entry
+            .start::<()>(REDIRECT, CONTINUATION, &EntryRequest::default(), None, None)
+            .await,
+        Err(EntryError::Issuer(_))
+    ));
+}
+
+// A token response without an ID Token ends the entry: the code is spent and
+// nothing says who signed in.
+#[tokio::test]
+async fn an_answer_without_an_id_token_ends_the_entry() {
+    let issuer = TestIssuer::start().await;
+    let entry = entry(&issuer);
+    let browser = begin(&entry, &EntryRequest::default()).await;
+    issuer.issue_for(&browser.url, json!({}));
+    issuer.fail(Fault::NoIdToken);
+    assert!(matches!(
+        browser.complete(&entry, "c", REDIRECT).await,
+        Err(EntryError::Token(_))
+    ));
+    issuer.fail(Fault::None);
+    assert!(matches!(
+        browser.complete(&entry, "c", REDIRECT).await,
+        Err(EntryError::Unknown)
+    ));
+    assert_eq!(issuer.exchanges(), 1);
 }
 
 // The issuing site beside a presentation is read as the x5c array it is
