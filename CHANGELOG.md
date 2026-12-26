@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.120](https://github.com/structured-id/sid/compare/v0.2.119...v0.2.120) - 2026-12-26
+
+### Fixed
+
+- *(auth)* finish owed factors for host page returns ([#1258](https://github.com/structured-id/sid/pull/1258))
+
 ## [0.2.119](https://github.com/structured-id/sid/compare/v0.2.118...v0.2.119) - 2026-12-26
 
 ### Fixed
