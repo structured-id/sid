@@ -422,13 +422,12 @@ impl AuthorizationOperationStore for SqliteBackend {
         Ok(DecisionOutcome::Recorded(decided))
     }
 
-    async fn approved_binding_disclosure(
+    async fn binding_disclosure(
         &self,
         profile: sid_core::models::ProfileId,
         recipient: &sid_core::models::BindingScope,
-    ) -> SidResult<Option<sid_core::models::binding_disclosure::ApprovedBindingDisclosure>> {
-        self.approved_binding_disclosure_impl(profile, recipient)
-            .await
+    ) -> SidResult<Option<sid_core::models::binding_disclosure::BindingDisclosure>> {
+        self.binding_disclosure_impl(profile, recipient).await
     }
 
     async fn approved_absent_claims(
@@ -466,13 +465,13 @@ impl AuthorizationOperationStore for SqliteBackend {
     async fn binding_disclosures_of(
         &self,
         profile: sid_core::models::ProfileId,
-    ) -> SidResult<Vec<sid_core::models::binding_disclosure::ApprovedBindingDisclosure>> {
+    ) -> SidResult<Vec<sid_core::models::binding_disclosure::BindingDisclosure>> {
         self.binding_disclosures_of_impl(profile).await
     }
 
     async fn import_binding_disclosure(
         &self,
-        disclosure: &sid_core::models::binding_disclosure::ApprovedBindingDisclosure,
+        disclosure: &sid_core::models::binding_disclosure::BindingDisclosure,
         ctx: MutationContext,
     ) -> SidResult<bool> {
         self.import_binding_disclosure_impl(disclosure, ctx).await

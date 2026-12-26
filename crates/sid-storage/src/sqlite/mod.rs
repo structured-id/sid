@@ -133,6 +133,25 @@ async fn check_session_fence(
     Ok(())
 }
 
+/// Whether `fence` is still the principal's assignment. The write
+/// transaction holds the database write lock, so it stands until the commit.
+async fn assignment_stands_in_tx(
+    tx: &mut WriteTx,
+    fence: &sid_core::models::PrincipalAssignmentFence,
+) -> SidResult<bool> {
+    let current: Option<i64> = sqlx::query_scalar(
+        "SELECT 1 FROM principals
+         WHERE id = ? AND assigned_profile_id = ? AND assignment_revision = ?",
+    )
+    .bind(fence.principal.0)
+    .bind(fence.profile)
+    .bind(fence.revision)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(|e| SidError::Storage(format!("check assignment: {e}")))?;
+    Ok(current.is_some())
+}
+
 /// SQLite storage backend (sqlx-based).
 ///
 /// Uses WAL mode for concurrent read access. All writes are serialized
@@ -296,6 +315,13 @@ impl SqliteBackend {
                 profile,
                 fresh_until,
             }) => check_session_fence(&mut tx, session, profile, fresh_until).await?,
+            Some(sid_core::models::ActorFence::Assignment(assignment)) => {
+                if !assignment_stands_in_tx(&mut tx, &assignment).await? {
+                    return Err(SidError::Fenced(
+                        "the assignment the holder acted by changed".into(),
+                    ));
+                }
+            }
             None => {}
         }
         // Then the completion: a keyed command another commit already

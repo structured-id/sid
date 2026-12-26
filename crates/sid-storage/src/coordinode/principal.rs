@@ -380,6 +380,38 @@ pub(super) fn advance_assignments(tx: &Statements<'_>, holder: ProfileId) -> Sid
     Ok(())
 }
 
+/// Whether `fence` is still the principal's assignment, held for the commit:
+/// a release or move committed meanwhile conflicts.
+pub(super) fn hold_assignment(
+    tx: &Statements<'_>,
+    fence: &sid_core::models::PrincipalAssignmentFence,
+) -> SidResult<bool> {
+    let rows = tx.run(
+        "MATCH (p:SidPrincipal) WHERE p.id = $id AND p.assigned_profile_id = $profile
+           AND p.assignment_revision = $revision
+         RETURN id(p) AS node",
+        Params::default()
+            .with("id", uuid(&fence.principal.0))
+            .with("profile", profile_value(fence.profile))
+            .with("revision", Value::Int(fence.revision)),
+    )?;
+    super::hold_first(tx, &rows)
+}
+
+/// Fail with `Fenced` unless `fence` is still the principal's assignment,
+/// held for the commit.
+pub(super) fn check_fence(
+    tx: &Statements<'_>,
+    fence: &sid_core::models::PrincipalAssignmentFence,
+) -> SidResult<()> {
+    if hold_assignment(tx, fence)? {
+        return Ok(());
+    }
+    Err(SidError::Fenced(
+        "the assignment the holder acted by changed".into(),
+    ))
+}
+
 /// The principals `holder` claims, as it holds each, oldest claim first.
 pub(super) fn held_by(tx: &Statements<'_>, holder: ProfileId) -> SidResult<Vec<Principal>> {
     let rows = tx.run(

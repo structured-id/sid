@@ -396,8 +396,9 @@ pub struct Snapshot {
     pub admitted_disclosures: Vec<sid_core::models::admitted_disclosure::AdmittedDisclosure>,
 
     /// The disclosures the installation's Profiles approved for their
-    /// recipients, sealed by their owners.
-    pub binding_disclosures: Vec<sid_core::models::binding_disclosure::ApprovedBindingDisclosure>,
+    /// recipients, sealed by their owners, and the revisions of those that
+    /// ended.
+    pub binding_disclosures: Vec<sid_core::models::binding_disclosure::BindingDisclosure>,
 
     /// The login policy epoch: a decision taken under an earlier policy
     /// never commits after the move.

@@ -2173,12 +2173,14 @@ CREATE TABLE IF NOT EXISTS binding_disclosures (
                 REFERENCES profiles(id) ON DELETE CASCADE,
     recipient   TEXT NOT NULL,
     revision    INTEGER NOT NULL CHECK (revision > 0),
-    source      BLOB NOT NULL,
-    sealed      BLOB NOT NULL,
-    absent      TEXT NOT NULL,
-    decided_by  BLOB NOT NULL CHECK (length(decided_by) = 16),
+    source      BLOB,
+    sealed      BLOB,
+    absent      TEXT,
+    decided_by  BLOB CHECK (decided_by IS NULL OR length(decided_by) = 16),
     updated_at  TEXT NOT NULL,
-    PRIMARY KEY (profile_id, recipient)
+    PRIMARY KEY (profile_id, recipient),
+    -- An ended approval keeps its revision and nothing it approved.
+    CHECK ((source IS NULL) + (sealed IS NULL) + (absent IS NULL) + (decided_by IS NULL) IN (0, 4))
 ) STRICT;
 
 -- What the installation keeps of the disclosure an admitted outside

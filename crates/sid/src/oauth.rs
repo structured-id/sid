@@ -597,18 +597,16 @@ impl OAuth {
         self.presentations.as_deref()
     }
 
-    /// The disclosure `profile` last approved for the organization of
-    /// `client`, as committed; none before any.
-    pub(crate) async fn approved_disclosure(
+    /// The disclosure `profile` holds for the organization of `client`, as
+    /// committed: its approval in force, or the revision of an ended one;
+    /// none before any approval.
+    pub(crate) async fn disclosure_held_for(
         &self,
         profile: ProfileId,
         client: &OAuth2Client,
-    ) -> Result<Option<sid_core::models::binding_disclosure::ApprovedBindingDisclosure>, SidError>
-    {
+    ) -> Result<Option<sid_core::models::binding_disclosure::BindingDisclosure>, SidError> {
         let recipient = sid_authn::subject::binding_scope(client)?;
-        self.storage
-            .approved_binding_disclosure(profile, &recipient)
-            .await
+        self.storage.binding_disclosure(profile, &recipient).await
     }
 
     /// Refuse `profile_id` at the foreign recipient `issuer` serves when it

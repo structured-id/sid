@@ -371,12 +371,12 @@ impl AuthorizationOperationStore for CoordinodeBackend {
         .await
     }
 
-    async fn approved_binding_disclosure(
+    async fn binding_disclosure(
         &self,
         profile: sid_core::models::ProfileId,
         recipient: &sid_core::models::BindingScope,
-    ) -> SidResult<Option<sid_core::models::binding_disclosure::ApprovedBindingDisclosure>> {
-        CoordinodeBackend::approved_binding_disclosure(self, profile, recipient).await
+    ) -> SidResult<Option<sid_core::models::binding_disclosure::BindingDisclosure>> {
+        CoordinodeBackend::binding_disclosure(self, profile, recipient).await
     }
 
     async fn approved_absent_claims(
@@ -422,13 +422,13 @@ impl AuthorizationOperationStore for CoordinodeBackend {
     async fn binding_disclosures_of(
         &self,
         profile: sid_core::models::ProfileId,
-    ) -> SidResult<Vec<sid_core::models::binding_disclosure::ApprovedBindingDisclosure>> {
+    ) -> SidResult<Vec<sid_core::models::binding_disclosure::BindingDisclosure>> {
         CoordinodeBackend::binding_disclosures_of(self, profile).await
     }
 
     async fn import_binding_disclosure(
         &self,
-        disclosure: &sid_core::models::binding_disclosure::ApprovedBindingDisclosure,
+        disclosure: &sid_core::models::binding_disclosure::BindingDisclosure,
         ctx: MutationContext,
     ) -> SidResult<bool> {
         CoordinodeBackend::import_binding_disclosure(self, disclosure, ctx).await

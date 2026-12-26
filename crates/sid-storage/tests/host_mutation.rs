@@ -9,15 +9,18 @@
 #![cfg(any(feature = "storage-pg", feature = "storage-sqlite"))]
 
 use sid_core::Error;
+use sid_core::models::binding_disclosure::{
+    BindingDisclosureDecisionId, BindingDisclosureReplacement, DisclosureCommit,
+};
 use sid_core::models::consent::{ClaimType, ConsentId, ConsentMode, ConsentRecord, ConsentStatus};
 use sid_core::models::credential::CredentialStatus;
 use sid_core::models::{
-    ActorFence, AuditEntry, Credential, CredentialId, CredentialType, ExternalSignIn,
+    ActorFence, AuditEntry, BindingScope, Credential, CredentialId, CredentialType, ExternalSignIn,
     MutationContext, OperationCompletion, OperationKey, PasswordResetSession, PatId, PatStatus,
-    PersonalAccessToken, Principal, PrincipalId, Profile, ProfileId, ProfileStatus,
-    ProvisioningConnectorId, ProvisioningCredentialId, ResetSessionId, ResetSessionStatus,
-    RevocationReason, Session, SessionEnd, SessionId, UpstreamIdentity, UpstreamIdentityId,
-    UpstreamProtocol, UpstreamProvider,
+    PersonalAccessToken, Principal, PrincipalAssignmentFence, PrincipalId, Profile, ProfileId,
+    ProfileStatus, ProvisioningConnectorId, ProvisioningCredentialId, ResetSessionId,
+    ResetSessionStatus, RevocationReason, Session, SessionEnd, SessionId, UpstreamIdentity,
+    UpstreamIdentityId, UpstreamProtocol, UpstreamProvider,
 };
 use sid_plugin::AuditLog;
 use sid_plugin::storage::StorageBackend;
@@ -76,8 +79,20 @@ trait HostRelease {
     ) -> Result<Vec<Session>, Error>;
 }
 
+/// A replacement of the disclosure to `recipient` reviewed over `reviewed`.
+fn disclosure(recipient: &BindingScope, reviewed: u64) -> BindingDisclosureReplacement {
+    BindingDisclosureReplacement {
+        recipient: recipient.clone(),
+        reviewed_revision: reviewed,
+        source: vec![4, 5, 6],
+        sealed: vec![7; 40],
+        absent: Vec::new(),
+    }
+}
+
 /// A Profile signed in both by a trusted issuer and with its own
-/// credential, holding a PAT, a consent and a linked upstream account.
+/// credential, holding a PAT, a consent, an approved disclosure and a linked
+/// upstream account.
 struct Holder {
     profile: ProfileId,
     principal: PrincipalId,
@@ -87,6 +102,7 @@ struct Holder {
     pat: PatId,
     credential: CredentialId,
     consent: ConsentId,
+    recipient: BindingScope,
     reset: ResetSessionId,
     linked: UpstreamIdentityId,
 }
@@ -144,6 +160,19 @@ impl Holder {
             .create_consent(&consent, audit("consent"))
             .await
             .unwrap();
+        let recipient = BindingScope::try_from(format!("org-{tag}")).unwrap();
+        let approved = storage
+            .commit_binding_disclosure(
+                profile.id,
+                &disclosure(&recipient, 0),
+                BindingDisclosureDecisionId(Uuid::now_v7()),
+                &[],
+                jiff::Timestamp::now(),
+                audit("disclosure"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(approved, DisclosureCommit::Committed);
         let address = format!("holder-{tag}@sid.example.com");
         let reset = PasswordResetSession::new(profile.id, address.clone(), address, tag);
         storage
@@ -185,14 +214,16 @@ impl Holder {
             pat: pat.id,
             credential: credential.id,
             consent: consent.id,
+            recipient,
             reset: reset.id,
             linked: linked.id,
         }
     }
 
     /// Whether its principal, federated, granted and local sessions stand,
-    /// and whether its PAT, credential, consent, verified password reset and
-    /// upstream link are all usable; they change together or not at all.
+    /// and whether its PAT, credential, consent, approved disclosure, verified
+    /// password reset and upstream link are all usable; they change together
+    /// or not at all.
     async fn standing(&self, storage: &dyn StorageBackend) -> [bool; 5] {
         let session = async |id| storage.get_session(id).await.unwrap().is_some();
         let own = [
@@ -210,6 +241,11 @@ impl Holder {
                 .unwrap()
                 .status
                 == ConsentStatus::Active,
+            storage
+                .approved_binding_disclosure(self.profile, &self.recipient)
+                .await
+                .unwrap()
+                .is_some(),
             storage
                 .get_reset_session(self.reset)
                 .await
@@ -287,6 +323,62 @@ async fn a_release_commits_with_the_host_and_ends_what_it_names(host: &impl Host
         assert_eq!(profile.status, ProfileStatus::Active);
     }
     assert_eq!(neighbour.standing(storage).await, [true; 5]);
+}
+
+/// Ending a Profile's access ends the approved disclosure but keeps its
+/// revision, a confirmation the former holder made before and that arrives
+/// after commits nothing even over that revision, and the next holder's own
+/// commits the revision after. Bug prevented: a former holder's delayed
+/// confirmation deciding what the next one discloses.
+async fn a_late_confirmation_of_a_former_holder_commits_nothing(host: &impl HostRelease) {
+    let storage = host.storage();
+    let holder = Holder::create(storage).await;
+    let assignment = async || {
+        let held = storage
+            .get_principals_by_profile(holder.profile)
+            .await
+            .unwrap();
+        let principal = held.iter().find(|p| p.id == holder.principal).unwrap();
+        PrincipalAssignmentFence::of(&principal.entity()).unwrap()
+    };
+    let confirm = async |assignment| {
+        storage
+            .commit_binding_disclosure(
+                holder.profile,
+                &disclosure(&holder.recipient, 1),
+                BindingDisclosureDecisionId(Uuid::now_v7()),
+                &[],
+                jiff::Timestamp::now(),
+                audit("disclosure").fenced_by(ActorFence::Assignment(assignment)),
+            )
+            .await
+    };
+    let former = assignment().await;
+    let end = SessionEnd::new(RevocationReason::Admin, "host");
+    host.release(Release::Access, holder.profile, &end, audit("release"))
+        .await
+        .unwrap();
+
+    let late = confirm(former).await;
+    assert!(matches!(late, Err(Error::Fenced(_))), "{late:?}");
+    let held = storage
+        .binding_disclosure(holder.profile, &holder.recipient)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(held.approved().is_none());
+    assert_eq!(held.revision(), 1);
+
+    assert_eq!(
+        confirm(assignment().await).await.unwrap(),
+        DisclosureCommit::Committed
+    );
+    let held = storage
+        .approved_binding_disclosure(holder.profile, &holder.recipient)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(held.revision, 2);
 }
 
 #[cfg(feature = "storage-pg")]
@@ -485,6 +577,11 @@ mod postgres {
         a_release_commits_with_the_host_and_ends_what_it_names(&backend().await).await;
     }
 
+    #[tokio::test]
+    async fn a_former_holders_late_confirmation_commits_nothing() {
+        a_late_confirmation_of_a_former_holder_commits_nothing(&backend().await).await;
+    }
+
     // Writers of one chain at once, on separate connections: each record
     // follows the one before it and the chain verifies, never forked from
     // one head.
@@ -548,6 +645,12 @@ mod sqlite {
     async fn a_host_release_commits_or_leaves_everything_standing() {
         let backend = SqliteBackend::new_in_memory().await.unwrap();
         a_release_commits_with_the_host_and_ends_what_it_names(&backend).await;
+    }
+
+    #[tokio::test]
+    async fn a_former_holders_late_confirmation_commits_nothing() {
+        let backend = SqliteBackend::new_in_memory().await.unwrap();
+        a_late_confirmation_of_a_former_holder_commits_nothing(&backend).await;
     }
 
     async fn pool() -> SqlitePool {

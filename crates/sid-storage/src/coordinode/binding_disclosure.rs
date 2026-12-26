@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! A Binding's approved disclosure in CoordiNode: one node per Profile and
 //! recipient, replaced only by an approval over the revision its review
-//! read.
+//! read. An ended approval leaves its node with the revision alone.
 
 use coordinode_core::graph::types::Value;
 use jiff::Timestamp;
 use sid_core::models::binding_disclosure::{
-    ApprovedBindingDisclosure, BindingDisclosureDecisionId, BindingDisclosureReplacement,
-    DisclosureCommit, commit_standing,
+    ApprovedBindingDisclosure, BindingDisclosure, BindingDisclosureDecisionId,
+    BindingDisclosureReplacement, DisclosureCommit, EndedBindingDisclosure, commit_standing,
 };
 use sid_core::models::{BindingScope, ProfileId};
 use sid_core::{Error as SidError, Result as SidResult};
@@ -37,17 +37,27 @@ fn read(
     row: &super::Row,
     profile: ProfileId,
     recipient: &BindingScope,
-) -> SidResult<ApprovedBindingDisclosure> {
-    Ok(ApprovedBindingDisclosure {
+) -> SidResult<BindingDisclosure> {
+    let revision = u64::try_from(get_int(row, "revision")?).map_err(|_| corrupt("revision"))?;
+    let updated_at = get_time(row, "updated_at")?;
+    let Some(decided_by) = super::get_opt_uuid(row, "decided_by")? else {
+        return Ok(BindingDisclosure::Ended(EndedBindingDisclosure {
+            profile_id: profile,
+            recipient: recipient.clone(),
+            revision,
+            ended_at: updated_at,
+        }));
+    };
+    Ok(BindingDisclosure::Approved(ApprovedBindingDisclosure {
         profile_id: profile,
         recipient: recipient.clone(),
-        revision: u64::try_from(get_int(row, "revision")?).map_err(|_| corrupt("revision"))?,
+        revision,
         source: get_bytes(row, "source")?,
         sealed: get_bytes(row, "sealed")?,
         absent: super::get_document(row, "absent")?,
-        decided_by: BindingDisclosureDecisionId(super::get_uuid(row, "decided_by")?),
-        updated_at: get_time(row, "updated_at")?,
-    })
+        decided_by: BindingDisclosureDecisionId(decided_by),
+        updated_at,
+    }))
 }
 
 /// Commit `replacement` for `profile`, decided by `decided_by`, in `tx`.
@@ -80,7 +90,7 @@ pub(super) fn replace_in_tx(
             }
             Some((
                 u64::try_from(get_int(row, "revision")?).map_err(|_| corrupt("revision"))?,
-                BindingDisclosureDecisionId(super::get_uuid(row, "decided_by")?),
+                super::get_opt_uuid(row, "decided_by")?.map(BindingDisclosureDecisionId),
             ))
         }
         None => None,
@@ -188,7 +198,7 @@ impl CoordinodeBackend {
             };
             let standing = u64::try_from(get_int(row, "revision")?).map_err(|_| corrupt("revision"))?
                 == revision
-                && BindingDisclosureDecisionId(super::get_uuid(row, "decided_by")?) == decided_by
+                && super::get_opt_uuid(row, "decided_by")? == Some(decided_by.0)
                 && get_bytes(row, "sealed")? == expected;
             // The node held for the write: a concurrent keeper or
             // replacement conflicts and runs again on what this one left.
@@ -210,7 +220,7 @@ impl CoordinodeBackend {
     pub(super) async fn binding_disclosures_of(
         &self,
         profile: ProfileId,
-    ) -> SidResult<Vec<ApprovedBindingDisclosure>> {
+    ) -> SidResult<Vec<BindingDisclosure>> {
         self.read(move |tx| {
             let rows = tx.run(
                 &format!(
@@ -227,7 +237,7 @@ impl CoordinodeBackend {
                     read(row, profile, &recipient)
                 })
                 .collect::<SidResult<Vec<_>>>()?;
-            held.sort_by(|a, b| a.recipient.as_str().cmp(b.recipient.as_str()));
+            held.sort_by(|a, b| a.recipient().as_str().cmp(b.recipient().as_str()));
             Ok(held)
         })
         .await
@@ -235,13 +245,19 @@ impl CoordinodeBackend {
 
     pub(super) async fn import_binding_disclosure(
         &self,
-        disclosure: &ApprovedBindingDisclosure,
+        disclosure: &BindingDisclosure,
         ctx: sid_core::models::MutationContext,
     ) -> SidResult<bool> {
         let disclosure = disclosure.clone();
-        let chain = format!("profile:{}:binding_disclosure", disclosure.profile_id);
+        let chain = format!("profile:{}:binding_disclosure", disclosure.profile_id());
         self.transaction(move |tx| {
-            let node = node_key(disclosure.profile_id, &disclosure.recipient)?;
+            let (profile, recipient) = (disclosure.profile_id(), disclosure.recipient());
+            let approved = disclosure.approved();
+            let at = match &disclosure {
+                BindingDisclosure::Approved(approved) => approved.updated_at,
+                BindingDisclosure::Ended(ended) => ended.ended_at,
+            };
+            let node = node_key(profile, recipient)?;
             let rows = tx.run(
                 &format!(
                     "MATCH (d:SidBindingDisclosure) WHERE d.key = $key RETURN id(d) AS node, {FIELDS}"
@@ -249,11 +265,11 @@ impl CoordinodeBackend {
                 Params::default().with("key", node.clone()),
             )?;
             if let Some(row) = rows.first() {
-                let held = read(row, disclosure.profile_id, &disclosure.recipient)?;
+                let held = read(row, profile, recipient)?;
                 return crate::transfer_repeat(&held, &disclosure, "binding disclosure")
                     .map(super::Decision::Abandon);
             }
-            super::profile::claim_profile(tx, disclosure.profile_id)?;
+            super::profile::claim_profile(tx, profile)?;
             tx.create_absent(
                 "CREATE (d:SidBindingDisclosure {key: $key, profile_id: $profile_id,
                      recipient: $recipient, revision: $revision, source: $source,
@@ -261,26 +277,35 @@ impl CoordinodeBackend {
                      updated_at: $now})",
                 Params::default()
                     .with("key", node)
-                    .with("profile_id", profile_value(disclosure.profile_id))
-                    .with(
-                        "recipient",
-                        Value::String(disclosure.recipient.as_str().into()),
-                    )
+                    .with("profile_id", profile_value(profile))
+                    .with("recipient", Value::String(recipient.as_str().into()))
                     .with(
                         "revision",
                         Value::Int(
-                            i64::try_from(disclosure.revision)
+                            i64::try_from(disclosure.revision())
                                 .map_err(|_| corrupt("revision"))?,
                         ),
                     )
-                    .with("source", Value::Binary(disclosure.source.clone()))
-                    .with("sealed", Value::Binary(disclosure.sealed.clone()))
+                    .with(
+                        "source",
+                        approved.map_or(Value::Null, |a| Value::Binary(a.source.clone())),
+                    )
+                    .with(
+                        "sealed",
+                        approved.map_or(Value::Null, |a| Value::Binary(a.sealed.clone())),
+                    )
                     .with(
                         "absent",
-                        super::document(&disclosure.absent, "disclosure absent claims")?,
+                        match approved {
+                            Some(a) => super::document(&a.absent, "disclosure absent claims")?,
+                            None => Value::Null,
+                        },
                     )
-                    .with("decided_by", uuid(&disclosure.decided_by.0))
-                    .with("now", time(disclosure.updated_at)),
+                    .with(
+                        "decided_by",
+                        super::opt_uuid(approved.map(|a| &a.decided_by.0)),
+                    )
+                    .with("now", time(at)),
             )?;
             super::finalize(tx, &chain, ctx.clone())?;
             Ok(super::Decision::Commit(true))
@@ -296,22 +321,25 @@ impl CoordinodeBackend {
         let recipient = recipient.clone();
         self.read(move |tx| {
             let rows = tx.run(
-                "MATCH (d:SidBindingDisclosure) WHERE d.key = $key RETURN d.absent AS absent",
+                "MATCH (d:SidBindingDisclosure) WHERE d.key = $key
+                 RETURN d.absent AS absent, d.decided_by AS decided_by",
                 Params::default().with("key", node_key(profile, &recipient)?),
             )?;
             match rows.first() {
-                Some(row) => super::get_document(row, "absent"),
-                None => Ok(Vec::new()),
+                Some(row) if super::get_opt_uuid(row, "decided_by")?.is_some() => {
+                    super::get_document(row, "absent")
+                }
+                _ => Ok(Vec::new()),
             }
         })
         .await
     }
 
-    pub(super) async fn approved_binding_disclosure(
+    pub(super) async fn binding_disclosure(
         &self,
         profile: ProfileId,
         recipient: &BindingScope,
-    ) -> SidResult<Option<ApprovedBindingDisclosure>> {
+    ) -> SidResult<Option<BindingDisclosure>> {
         let recipient = recipient.clone();
         self.read(move |tx| {
             let rows = tx.run(

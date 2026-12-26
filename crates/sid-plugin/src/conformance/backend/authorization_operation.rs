@@ -605,15 +605,6 @@ pub async fn test_an_admitted_identitys_decision_reads_its_kept_disclosure(
     );
 }
 
-/// An approval commits the relationship's approved disclosure with it, one
-/// revision on, only over the revision its review read: a first approval
-/// makes revision 1, a stale one (another approval landed since) is
-/// [`DecisionOutcome::Stale`] and writes neither the disclosure nor the
-/// decision, the next one over revision 1 makes revision 2, and a denial
-/// changes nothing. The disclosure is the Profile's for that recipient,
-/// whichever client's operation committed it. Bug prevented: a delayed
-/// approval overwriting a newer disclosure, or a disclosure written apart
-/// from the decision that authorized it.
 /// A holder's decision verified outside an authorization operation commits
 /// its replacement one revision on, only over the revision it reviewed: the
 /// same decision repeated after its commit is replayed without a write, so a
@@ -855,8 +846,217 @@ pub async fn test_disclosure_evidence_is_kept_in_its_own_revision(backend: &dyn 
     assert_eq!((replaced.revision, replaced.sealed), (2, vec![12; 40]));
 }
 
+/// An ended approval holds its revision and nothing it approved: no approval
+/// is in force, no claim is held absent, no evidence is kept for it. The next
+/// one is reviewed over that revision and commits the one after; the decision
+/// that made the ended revision, repeated late, is stale and restores
+/// nothing. The ended state moves between installations as one. Bug
+/// prevented: a Profile's next holder presented under the former holder's
+/// approval, or approving a revision the recipient already holds a newer one
+/// than.
+pub async fn test_an_ended_disclosure_keeps_only_its_revision(backend: &dyn StorageBackend) {
+    use sid_core::models::binding_disclosure::{
+        BindingDisclosure, BindingDisclosureDecisionId, BindingDisclosureReplacement,
+        DisclosureCommit, DisclosureEvidence, EndedBindingDisclosure,
+    };
+    let (operation, _) = awaiting(backend).await;
+    let profile = operation.profile_id;
+    let recipient =
+        sid_core::models::BindingScope::try_from(format!("org-{}", Uuid::now_v7().simple()))
+            .unwrap();
+    let ended = EndedBindingDisclosure {
+        profile_id: profile,
+        recipient: recipient.clone(),
+        revision: 3,
+        ended_at: Timestamp::from_microsecond(Timestamp::now().as_microsecond()).unwrap(),
+    };
+    let held = BindingDisclosure::Ended(ended.clone());
+    let import = |disclosure: BindingDisclosure| async move {
+        backend
+            .import_binding_disclosure(&disclosure, test_audit())
+            .await
+    };
+    assert!(import(held.clone()).await.unwrap());
+    assert!(!import(held.clone()).await.unwrap(), "moved once");
+    assert!(matches!(
+        import(BindingDisclosure::Ended(EndedBindingDisclosure {
+            revision: 4,
+            ..ended
+        }))
+        .await,
+        Err(Error::Conflict(_))
+    ));
+
+    assert_eq!(
+        backend
+            .binding_disclosure(profile, &recipient)
+            .await
+            .unwrap(),
+        Some(held.clone())
+    );
+    assert_eq!(
+        backend.binding_disclosures_of(profile).await.unwrap(),
+        vec![held.clone()]
+    );
+    assert!(
+        backend
+            .approved_binding_disclosure(profile, &recipient)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        backend
+            .approved_absent_claims(profile, &recipient)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let former = BindingDisclosureDecisionId(Uuid::now_v7());
+    assert!(
+        !backend
+            .keep_binding_disclosure_evidence(
+                profile,
+                &recipient,
+                &DisclosureEvidence {
+                    revision: 3,
+                    decided_by: former,
+                    expected: &[1; 40],
+                    sealed: &[2; 40],
+                },
+                test_audit(),
+            )
+            .await
+            .unwrap()
+    );
+
+    let at = |reviewed: u64, sealed: u8| BindingDisclosureReplacement {
+        recipient: recipient.clone(),
+        reviewed_revision: reviewed,
+        source: vec![4, 5, 6],
+        sealed: vec![sealed; 40],
+        absent: Vec::new(),
+    };
+    let commit = |replacement: BindingDisclosureReplacement, by| async move {
+        backend
+            .commit_binding_disclosure(
+                profile,
+                &replacement,
+                by,
+                &[],
+                Timestamp::now(),
+                test_audit(),
+            )
+            .await
+            .unwrap()
+    };
+    // Reviewed as if nothing was ever approved, and the former decision
+    // repeated over the revision it had reviewed.
+    let next = BindingDisclosureDecisionId(Uuid::now_v7());
+    assert_eq!(commit(at(0, 1), next).await, DisclosureCommit::Stale);
+    assert_eq!(commit(at(2, 1), former).await, DisclosureCommit::Stale);
+    assert_eq!(
+        backend
+            .binding_disclosure(profile, &recipient)
+            .await
+            .unwrap(),
+        Some(held)
+    );
+    assert_eq!(commit(at(3, 2), next).await, DisclosureCommit::Committed);
+    // Its lost answer, asked for again.
+    assert_eq!(commit(at(3, 2), next).await, DisclosureCommit::Replayed);
+    let approved = backend
+        .approved_binding_disclosure(profile, &recipient)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((approved.revision, approved.decided_by), (4, next));
+    assert_eq!(approved.sealed, vec![2; 40]);
+}
+
+/// A decision fenced by the principal assignment its holder acts by commits
+/// while that assignment stands and writes nothing once it moved on. Bug
+/// prevented: a former holder's confirmation, delayed past the Profile's
+/// hand-over, approving a disclosure for the next holder.
+pub async fn test_a_disclosure_commits_only_under_its_holders_assignment(
+    backend: &dyn StorageBackend,
+) {
+    use sid_core::models::binding_disclosure::{
+        BindingDisclosureDecisionId, BindingDisclosureReplacement, DisclosureCommit,
+    };
+    use sid_core::models::{ActorFence, Principal, PrincipalAssignmentFence, PrincipalType};
+    let (operation, _) = awaiting(backend).await;
+    let profile = operation.profile_id;
+    let recipient =
+        sid_core::models::BindingScope::try_from(format!("org-{}", Uuid::now_v7().simple()))
+            .unwrap();
+    let address = format!("holder{}@sid.example.com", Uuid::now_v7().simple());
+    backend
+        .save_principal(&Principal::new_email(profile, &address), test_audit())
+        .await
+        .unwrap();
+    let assignment = PrincipalAssignmentFence::of(
+        &backend
+            .get_principal_by_value(PrincipalType::Email, &address)
+            .await
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    let commit = |reviewed: u64, assignment: PrincipalAssignmentFence| {
+        let replacement = BindingDisclosureReplacement {
+            recipient: recipient.clone(),
+            reviewed_revision: reviewed,
+            source: vec![4, 5, 6],
+            sealed: vec![1; 40],
+            absent: Vec::new(),
+        };
+        async move {
+            backend
+                .commit_binding_disclosure(
+                    profile,
+                    &replacement,
+                    BindingDisclosureDecisionId(Uuid::now_v7()),
+                    &[],
+                    Timestamp::now(),
+                    test_audit().fenced_by(ActorFence::Assignment(assignment)),
+                )
+                .await
+        }
+    };
+    assert_eq!(
+        commit(0, assignment).await.unwrap(),
+        DisclosureCommit::Committed
+    );
+    let moved_on = PrincipalAssignmentFence {
+        revision: assignment.revision + 1,
+        ..assignment
+    };
+    assert!(matches!(commit(1, moved_on).await, Err(Error::Fenced(_))));
+    assert_eq!(
+        backend
+            .binding_disclosure(profile, &recipient)
+            .await
+            .unwrap()
+            .unwrap()
+            .revision(),
+        1
+    );
+}
+
+/// An approval commits the relationship's approved disclosure with it, one
+/// revision on, only over the revision its review read: a first approval
+/// makes revision 1, a stale one (another approval landed since) is
+/// [`DecisionOutcome::Stale`] and writes neither the disclosure nor the
+/// decision, the next one over revision 1 makes revision 2, and a denial
+/// changes nothing. The disclosure is the Profile's for that recipient,
+/// whichever client's operation committed it. Bug prevented: a delayed
+/// approval overwriting a newer disclosure, or a disclosure written apart
+/// from the decision that authorized it.
 pub async fn test_an_approval_commits_its_binding_disclosure(backend: &dyn StorageBackend) {
-    use sid_core::models::binding_disclosure::BindingDisclosureReplacement;
+    use sid_core::models::binding_disclosure::{
+        ApprovedBindingDisclosure, BindingDisclosure, BindingDisclosureReplacement,
+    };
     let replacement = |reviewed: u64, sealed: u8| BindingDisclosureReplacement {
         recipient: sid_core::models::BindingScope::try_from(format!(
             "org-{}",
@@ -998,33 +1198,34 @@ pub async fn test_an_approval_commits_its_binding_disclosure(backend: &dyn Stora
     assert_eq!(kept.decided_by, next.id.into());
     assert_eq!(
         backend.binding_disclosures_of(profile).await.unwrap(),
-        vec![kept.clone()]
+        vec![BindingDisclosure::Approved(kept.clone())]
     );
 
     // Moved to another Profile's installation: held as moved, a repeat
     // writes nothing, another one for the same pair is a conflict.
     let (moved_to, _) = awaiting(backend).await;
-    let moved = sid_core::models::binding_disclosure::ApprovedBindingDisclosure {
+    let moved = ApprovedBindingDisclosure {
         profile_id: moved_to.profile_id,
         updated_at: Timestamp::from_microsecond(Timestamp::now().as_microsecond()).unwrap(),
         ..kept.clone()
     };
+    let held = BindingDisclosure::Approved(moved.clone());
     assert!(
         backend
-            .import_binding_disclosure(&moved, test_audit())
+            .import_binding_disclosure(&held, test_audit())
             .await
             .unwrap()
     );
     assert!(
         !backend
-            .import_binding_disclosure(&moved, test_audit())
+            .import_binding_disclosure(&held, test_audit())
             .await
             .unwrap()
     );
-    let other = sid_core::models::binding_disclosure::ApprovedBindingDisclosure {
+    let other = BindingDisclosure::Approved(ApprovedBindingDisclosure {
         sealed: vec![1; 40],
         ..moved.clone()
-    };
+    });
     assert!(matches!(
         backend
             .import_binding_disclosure(&other, test_audit())

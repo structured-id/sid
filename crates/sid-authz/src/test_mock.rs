@@ -407,11 +407,11 @@ impl sid_plugin::authorization_operation::AuthorizationOperationStore for MockSt
     ) -> Result<sid_core::models::DecisionOutcome> {
         unimplemented!()
     }
-    async fn approved_binding_disclosure(
+    async fn binding_disclosure(
         &self,
         _: ProfileId,
         _: &sid_core::models::BindingScope,
-    ) -> Result<Option<sid_core::models::binding_disclosure::ApprovedBindingDisclosure>> {
+    ) -> Result<Option<sid_core::models::binding_disclosure::BindingDisclosure>> {
         unimplemented!()
     }
     async fn approved_absent_claims(
@@ -444,12 +444,12 @@ impl sid_plugin::authorization_operation::AuthorizationOperationStore for MockSt
     async fn binding_disclosures_of(
         &self,
         _: ProfileId,
-    ) -> Result<Vec<sid_core::models::binding_disclosure::ApprovedBindingDisclosure>> {
+    ) -> Result<Vec<sid_core::models::binding_disclosure::BindingDisclosure>> {
         unimplemented!()
     }
     async fn import_binding_disclosure(
         &self,
-        _: &sid_core::models::binding_disclosure::ApprovedBindingDisclosure,
+        _: &sid_core::models::binding_disclosure::BindingDisclosure,
         _: MutationContext,
     ) -> Result<bool> {
         unimplemented!()

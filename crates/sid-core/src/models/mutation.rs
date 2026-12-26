@@ -98,6 +98,11 @@ pub enum ActorFence {
         profile: super::ProfileId,
         fresh_until: Option<jiff::Timestamp>,
     },
+    /// A Profile's holder acting by the principal assignment they sign in
+    /// by, without a session here: the write holds only while that
+    /// assignment stands, so nothing a former holder decided commits after
+    /// the Profile passed to another.
+    Assignment(super::PrincipalAssignmentFence),
 }
 
 impl MutationContext {

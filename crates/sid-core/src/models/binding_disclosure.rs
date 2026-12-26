@@ -8,7 +8,8 @@
 //! organization asked. It is kept with the decision, sealed by the owner of
 //! the Profile's evidence, and serves every later presentation to that
 //! recipient until the holder confirms another one. A Profile edit alone
-//! changes nothing here.
+//! changes nothing here. When the Profile passes to another holder, the
+//! confirmation ends and only its revision stays.
 
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
@@ -74,13 +75,14 @@ impl From<AuthorizationOperationId> for BindingDisclosureDecisionId {
 }
 
 /// What a replacement reviewed over revision `reviewed` and decided by `by`
-/// meets when the relationship holds `held` (its revision and deciding
-/// decision; none before any approval): `None` while it may commit, else
-/// the outcome that writes nothing: replayed when `by` itself committed
-/// exactly the next revision, stale otherwise.
+/// meets when the relationship holds `held` (its revision and the decision
+/// in force, none for an ended approval; nothing before any approval):
+/// `None` while it may commit, else the outcome that writes nothing:
+/// replayed when `by` itself committed exactly the next revision and is
+/// still in force, stale otherwise.
 pub fn commit_standing(
     reviewed: u64,
-    held: Option<(u64, BindingDisclosureDecisionId)>,
+    held: Option<(u64, Option<BindingDisclosureDecisionId>)>,
     by: BindingDisclosureDecisionId,
 ) -> Option<DisclosureCommit> {
     let current = held.map_or(0, |(revision, _)| revision);
@@ -88,7 +90,7 @@ pub fn commit_standing(
         return None;
     }
     let own = held.is_some_and(|(revision, decided)| {
-        Some(revision) == reviewed.checked_add(1) && decided == by
+        Some(revision) == reviewed.checked_add(1) && decided == Some(by)
     });
     Some(if own {
         DisclosureCommit::Replayed
@@ -120,7 +122,72 @@ pub const MAX_SOURCE: usize = 256;
 /// The most claims one revision keeps as reviewed without a value.
 pub const MAX_ABSENT: usize = 256;
 
-/// The disclosure a Profile's relationship with one recipient holds now.
+/// What a Profile's relationship with one recipient holds of its disclosure
+/// since the first approval. The revision outlives the approval: a recipient
+/// never replaces what it admitted by an older one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BindingDisclosure {
+    /// The holder's approval is in force.
+    Approved(ApprovedBindingDisclosure),
+    /// The approval ended with the access of the holder who gave it: nothing
+    /// is presented until the next holder approves the next revision.
+    Ended(EndedBindingDisclosure),
+}
+
+/// The revision of an ended approval, without anything it approved.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EndedBindingDisclosure {
+    pub profile_id: ProfileId,
+    pub recipient: BindingScope,
+    /// The last revision approved; the next approval commits the one after.
+    pub revision: u64,
+    pub ended_at: Timestamp,
+}
+
+impl BindingDisclosure {
+    pub fn profile_id(&self) -> ProfileId {
+        match self {
+            Self::Approved(approved) => approved.profile_id,
+            Self::Ended(ended) => ended.profile_id,
+        }
+    }
+
+    pub fn recipient(&self) -> &BindingScope {
+        match self {
+            Self::Approved(approved) => &approved.recipient,
+            Self::Ended(ended) => &ended.recipient,
+        }
+    }
+
+    /// The last revision approved, in force or not: what a new review is
+    /// built on.
+    pub fn revision(&self) -> u64 {
+        match self {
+            Self::Approved(approved) => approved.revision,
+            Self::Ended(ended) => ended.revision,
+        }
+    }
+
+    /// The approval in force, if one is.
+    pub fn approved(&self) -> Option<&ApprovedBindingDisclosure> {
+        match self {
+            Self::Approved(approved) => Some(approved),
+            Self::Ended(_) => None,
+        }
+    }
+
+    /// The approval in force, if one is.
+    pub fn into_approved(self) -> Option<ApprovedBindingDisclosure> {
+        match self {
+            Self::Approved(approved) => Some(approved),
+            Self::Ended(_) => None,
+        }
+    }
+}
+
+/// The disclosure a Profile's relationship with one recipient has approved
+/// and in force.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApprovedBindingDisclosure {
     pub profile_id: ProfileId,

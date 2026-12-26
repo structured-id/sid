@@ -672,18 +672,12 @@ fn hold_proof(tx: &Statements<'_>, profile: ProfileId, proof: SignInProof<'_>) -
                     ));
                 }
             }
-            (
-                tx.run(
-                    "MATCH (p:SidPrincipal) WHERE p.id = $id AND p.assigned_profile_id = $profile
-                       AND p.assignment_revision = $revision
-                     RETURN id(p) AS node",
-                    Params::default()
-                        .with("id", uuid(&fence.principal.0))
-                        .with("profile", profile_value(profile))
-                        .with("revision", Value::Int(fence.revision)),
-                )?,
-                "the assignment the sign-in resolved changed before its session",
-            )
+            if !super::principal::hold_assignment(tx, &fence)? {
+                return Err(SidError::Fenced(
+                    "the assignment the sign-in resolved changed before its session".into(),
+                ));
+            }
+            return Ok(());
         }
     };
     match rows.first() {
