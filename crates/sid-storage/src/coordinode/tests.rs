@@ -58,6 +58,42 @@ fn write(db: &coordinode_embed::Database, query: &str) {
     db.commit_transaction(id).unwrap();
 }
 
+/// A transaction begun after a commit was answered reads that commit, also
+/// while an unrelated commit that started earlier has not landed yet: work
+/// just claimed was once not found by its own completion, and a job lock just
+/// taken was reported expired, whenever another commit was slow to land.
+#[test]
+fn a_transaction_reads_what_was_committed_before_it_began() {
+    let (db, store) = embedded();
+    let (admitted, started) = std::sync::mpsc::channel();
+    let (committed, release) = std::sync::mpsc::channel::<()>();
+    std::thread::scope(|scope| {
+        let slow = db.clone();
+        scope.spawn(move || {
+            let pending = slow.engine().pending_commits();
+            let (_, landing) = pending.admit_direct(|| slow.read_ts().as_raw());
+            admitted.send(()).unwrap();
+            // Still landing well after the store stops waiting for it when a
+            // transaction names no commit it must see.
+            release.recv().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            drop(landing);
+        });
+        started.recv().unwrap();
+        write(&db, "CREATE (p:SidProbe {k: 5, v: 'committed'})");
+        committed.send(()).unwrap();
+        let read = |tx: &super::Statements<'_>| {
+            let rows = tx.run(
+                "MATCH (p:SidProbe) WHERE p.k = 5 RETURN p.v AS v",
+                Params::default(),
+            )?;
+            rows.first().map(|row| get_text(row, "v")).transpose()
+        };
+        let seen = in_transaction(&store, None, |tx| read(tx).map(Decision::Abandon)).unwrap();
+        assert_eq!(seen.as_deref(), Some("committed"));
+    });
+}
+
 /// A decision built on a node another commit changed after the transaction's
 /// snapshot runs again on the current node: holding the node must not pin
 /// the newer version under a decision made from the older one.

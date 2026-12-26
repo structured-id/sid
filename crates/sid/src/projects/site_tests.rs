@@ -412,6 +412,252 @@ async fn a_sites_callback_is_not_edited() {
     assert_eq!(stored.redirect_uris, client.redirect_uris);
 }
 
+/// The site the fixtures certify under two keys, at two entries and in two
+/// organizations.
+const RECERTIFIED: u128 = 0x0c0c;
+
+/// The statement of the [`RECERTIFIED`] site of organization `org` for
+/// `mount`, under its certificate for the key of `seed`.
+fn statement_of(org: Uuid, seed: u8, mount: &str) -> Vec<u8> {
+    sid_fed::test_support::site_statement(seed, org, site_id(RECERTIFIED), mount, 1)
+}
+
+/// `statement` of the [`RECERTIFIED`] site made for its second entry, under
+/// its certificate listing both.
+fn at_second_entry(statement: &[u8]) -> Vec<u8> {
+    use sid_fed::test_support::{ORGANIZATIONS, SITE_KEY, site_key, site_public_key};
+    const SECOND: &str = "https://b.sid.example.com/i/0123456789abcdef0123456789abcdef";
+    let admission = Admission {
+        mount: Mount::parse(SECOND).unwrap(),
+        certificate: enroll(
+            ORGANIZATIONS[1],
+            site_id(RECERTIFIED),
+            &site_public_key(SITE_KEY),
+            &[B, SECOND],
+        ),
+        ..Admission::registered(statement).unwrap()
+    };
+    let key = sid_fed::site_key::SiteKey::read(&site_key(SITE_KEY)).unwrap();
+    sid_fed::admission::sealed(&admission.payload(), |input| {
+        Ok::<_, std::convert::Infallible>(key.sign(input))
+    })
+    .unwrap()
+}
+
+impl InstallationA {
+    /// The stored client of the site registered from `statement`, and the
+    /// secret issued with it.
+    async fn registered(&self, key: &str, statement: &[u8]) -> (OAuth2Client, String) {
+        let issued = self
+            .register(key, site_settings(statement), None)
+            .await
+            .unwrap();
+        let client_id = issued
+            .response
+            .application
+            .unwrap()
+            .client
+            .unwrap()
+            .client_id;
+        let secret = issued.client_secret.unwrap().expose_secret().clone();
+        (self.stored(&client_id).await, secret)
+    }
+
+    async fn stored(&self, client_id: &str) -> OAuth2Client {
+        self.storage
+            .get_oauth2_client(client_id)
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    /// Present `statement` as the current evidence of client `client_id`.
+    async fn present(
+        &self,
+        key: &str,
+        client_id: &str,
+        statement: &[u8],
+    ) -> Result<Application, ProjectError> {
+        self.projects
+            .update_client_role(
+                &self.admin,
+                operation(self.storage.as_ref(), key).await,
+                UpdateClientRoleRequest {
+                    client_id: client_id.to_owned(),
+                    participant_admission: Some(statement.to_vec()),
+                    ..UpdateClientRoleRequest::default()
+                },
+            )
+            .await
+    }
+}
+
+/// `client` without what an edit of its evidence changes.
+fn apart_from_evidence(client: &OAuth2Client) -> OAuth2Client {
+    OAuth2Client {
+        participant_admission: None,
+        revision: 0,
+        ..client.clone()
+    }
+}
+
+// A site that lost its key and got a new participant certificate keeps its
+// client: the administrator presents its current statement, and the client
+// then holds that evidence with the same identifier, organization, callback,
+// secret and access. Bug prevented: the client bound for ever to the
+// certificate it was registered with, so a recovered site could return only
+// as another client.
+#[tokio::test]
+async fn a_recertified_site_keeps_its_client() {
+    use sid_fed::test_support::{ORGANIZATIONS, OTHER_SITE_KEY, SITE_KEY};
+    let a = installation_a().await;
+    let first = statement_of(ORGANIZATIONS[1], SITE_KEY, B);
+    let renewed = statement_of(ORGANIZATIONS[1], OTHER_SITE_KEY, B);
+    let (before, secret) = a.registered("site-10", &first).await;
+
+    a.present("renew-10", &before.client_id, &renewed)
+        .await
+        .expect("current evidence of the same site");
+    let after = a.stored(&before.client_id).await;
+    assert_eq!(
+        after.participant_admission.as_deref(),
+        Some(renewed.as_slice())
+    );
+    assert_eq!(apart_from_evidence(&after), apart_from_evidence(&before));
+    assert!(sid_authn::oauth2::OAuth2Server::client_secret_matches(
+        &after,
+        &secret.into()
+    ));
+    let verifier: &dyn PresentedIdentities = a.recipient.as_ref();
+    crate::oauth::site_admission_stands(a.storage.as_ref(), Some(verifier), &after)
+        .await
+        .expect("the renewed evidence stands");
+}
+
+// Evidence that is not of the very site a client is registered for changes
+// nothing: another organization's, another site's, another entry's, a forged
+// one, and any for a client that is no federation site's. Bug prevented: a
+// client, with its issuer and its users' subjects, handed to another
+// recipient or callback by an edit.
+#[tokio::test]
+async fn evidence_of_another_site_is_refused() {
+    use sid_fed::test_support::{ORGANIZATIONS, SITE_KEY, site_statement};
+    let a = installation_a().await;
+    let own = statement_of(ORGANIZATIONS[1], SITE_KEY, B);
+    let (before, _) = a.registered("site-11", &own).await;
+    let mut forged = own.clone();
+    let last = forged.len() - 3;
+    forged[last] ^= 0x01;
+    let cases = [
+        (
+            "other-org",
+            statement_of(ORGANIZATIONS[0], SITE_KEY, B),
+            "registered for",
+        ),
+        (
+            "other-site",
+            site_statement(SITE_KEY, ORGANIZATIONS[1], site_id(1), B, 1),
+            "registered for",
+        ),
+        ("other-entry", at_second_entry(&own), "registered for"),
+        ("forged", forged, ""),
+    ];
+    for (key, statement, why) in cases {
+        let refused = a.present(key, &before.client_id, &statement).await;
+        assert!(
+            matches!(
+                &refused,
+                Err(ProjectError::InvalidField { field: "participant_admission", reason })
+                    if reason.contains(why)
+            ),
+            "{key}: {refused:?}"
+        );
+        assert_eq!(a.stored(&before.client_id).await, before, "{key}");
+    }
+
+    let ordinary = a
+        .register(
+            "ordinary-11",
+            ClientRoleSettings {
+                r#type: v1::ApplicationType::Web as i32,
+                redirect_uris: vec!["https://app.sid.example.com/callback".into()],
+                ..ClientRoleSettings::default()
+            },
+            None,
+        )
+        .await
+        .unwrap()
+        .response
+        .application
+        .unwrap()
+        .client
+        .unwrap()
+        .client_id;
+    let before = a.stored(&ordinary).await;
+    assert!(matches!(
+        a.present("ordinary-evidence-11", &ordinary, &own).await,
+        Err(ProjectError::InvalidField {
+            field: "participant_admission",
+            ..
+        })
+    ));
+    assert_eq!(a.stored(&ordinary).await, before);
+}
+
+// Evidence whose certificate the platform revoked does not replace what the
+// client holds. Bug prevented: a withdrawn member's evidence accepted
+// because only the first registration checked its status.
+#[tokio::test]
+async fn revoked_evidence_replaces_nothing() {
+    use sid_fed::test_support::{ORGANIZATIONS, OTHER_SITE_KEY, SITE_KEY};
+    let a = installation_a().await;
+    let (before, _) = a
+        .registered("site-12", &statement_of(ORGANIZATIONS[1], SITE_KEY, B))
+        .await;
+    hold_platform(a.recipient.as_ref(), 2, &[PARTICIPANT_SERIAL]).await;
+    let refused = a
+        .present(
+            "renew-12",
+            &before.client_id,
+            &statement_of(ORGANIZATIONS[1], OTHER_SITE_KEY, B),
+        )
+        .await;
+    assert!(refused.is_err());
+    assert_eq!(a.stored(&before.client_id).await, before);
+}
+
+// Replacing a site client's secret leaves its evidence, callback and
+// organization as they were. Bug prevented: a rotation that quietly changes
+// whom the client is bound to.
+#[tokio::test]
+async fn a_rotation_leaves_the_sites_evidence() {
+    use sid_fed::test_support::{ORGANIZATIONS, SITE_KEY};
+    let a = installation_a().await;
+    let (before, _) = a
+        .registered("site-13", &statement_of(ORGANIZATIONS[1], SITE_KEY, B))
+        .await;
+    a.projects
+        .rotate_client_secret(
+            &a.admin,
+            operation(a.storage.as_ref(), "rotate-13").await,
+            RotateClientSecretRequest {
+                client_id: before.client_id.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    let after = a.stored(&before.client_id).await;
+    assert_ne!(after.client_secret_hash, before.client_secret_hash);
+    assert_eq!(
+        OAuth2Client {
+            client_secret_hash: before.client_secret_hash.clone(),
+            revision: before.revision,
+            ..after
+        },
+        before
+    );
+}
+
 // A site whose certificate the platform revoked is not registered, under
 // any status policy, and the refusal is final rather than a retry. Bug
 // prevented: a withdrawn member registered as a recipient.

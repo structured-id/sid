@@ -123,7 +123,7 @@ fn test_dcr_refusals_keep_their_check() {
 }
 
 /// Projects of an installation over `keys`, with a project created.
-async fn installation_over(
+pub(super) async fn installation_over(
     keys: Arc<dyn sid_keys::KeyManager>,
 ) -> (
     Projects,
@@ -166,7 +166,7 @@ async fn installation_over(
 }
 
 /// A web client's settings agreeing `algorithm` for its ID tokens.
-fn web_client(algorithm: v1::IdTokenSigningAlgorithm) -> ClientRoleSettings {
+pub(super) fn web_client(algorithm: v1::IdTokenSigningAlgorithm) -> ClientRoleSettings {
     ClientRoleSettings {
         r#type: v1::ApplicationType::Web as i32,
         redirect_uris: vec!["https://app.sid.example.com/callback".into()],

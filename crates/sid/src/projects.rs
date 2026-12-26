@@ -23,6 +23,7 @@ use sid_core::models::{
     InitialAccessTokenId, LoginStrategy, MutationContext, OAuth2Client, OperationContext, Project,
     ProjectChange, ProjectId, ResourceId, ResourceIndicator, ResourceState, Role, RoleId,
 };
+use sid_fed::admission::Admission;
 use sid_fed::recipient::PresentedIdentities;
 use sid_keys::KeyManager;
 use sid_plugin::storage::StorageBackend;
@@ -37,9 +38,9 @@ use sid_proto::sid::v1::{
     ListProjectsRequest, ListProjectsResponse, ListResourceAccessRequest,
     ListResourceAccessResponse, OAuthClient, RegisterClientRequest, RegisterClientResponse,
     RemoveResourceAccessRequest, RemoveRoleRequest, ResourceRoleSettings,
-    RevokeInitialAccessTokenRequest, SetResourceAccessRequest, UpdateApplicationRequest,
-    UpdateClientRoleRequest, UpdateProjectRequest, UpdateRegisteredClientRequest,
-    UpdateResourceRoleRequest,
+    RevokeInitialAccessTokenRequest, RotateClientSecretRequest, SetResourceAccessRequest,
+    UpdateApplicationRequest, UpdateClientRoleRequest, UpdateProjectRequest,
+    UpdateRegisteredClientRequest, UpdateResourceRoleRequest,
 };
 use tracing::{info, warn};
 
@@ -165,6 +166,10 @@ pub enum ProjectError {
     /// Changing a client's subject type needs the identity migration.
     #[error("client {0} needs the identity migration")]
     SubjectMigrationRequired(String),
+    /// The client is public or proves itself with its own keys: it has no
+    /// secret to replace.
+    #[error("client {0} does not authenticate with a secret")]
+    ClientHoldsNoSecret(String),
     /// The initial access token is unknown, revoked, expired or used up.
     #[error("the initial access token is not valid")]
     IatUnusable,
@@ -400,9 +405,7 @@ impl Projects {
         let Some(statement) = settings.participant_admission.as_ref() else {
             return Ok(None);
         };
-        let registrar = self.sites.as_ref().ok_or_else(|| {
-            invalid_field(FIELD, "this installation registers no federation sites")
-        })?;
+        let registrar = self.site_registrar(FIELD)?;
         if !settings.redirect_uris.is_empty() {
             return Err(invalid_field(
                 "client.redirect_uris",
@@ -412,21 +415,8 @@ impl Projects {
         if !matches!(proto_to_app_type(settings.r#type), ApplicationType::Web) {
             return Err(invalid_field(FIELD, "a federation site is a web client"));
         }
-        let policy = crate::login_settings::in_force(self.storage.as_ref())
-            .await?
-            .status_policy;
-        let verified = registrar
-            .identities
-            .accept_admission(statement, &policy, std::time::SystemTime::now())
-            .await
-            .map_err(|e| {
-                if e.undecided() {
-                    ProjectError::SiteEvidenceUnavailable(e.to_string())
-                } else {
-                    invalid_field(FIELD, e.to_string())
-                }
-            })?;
-        let org = model::OrgId::from_uuid(verified.admission.recipient_org)
+        let admission = self.verified_admission(registrar, FIELD, statement).await?;
+        let org = model::OrgId::from_uuid(admission.recipient_org)
             .map_err(|e| invalid_field(FIELD, e.to_string()))?;
         if org == self.org {
             return Err(invalid_field(
@@ -476,12 +466,77 @@ impl Projects {
         sid_authn::issuer::ensure_userinfo_resource(self.storage.as_ref(), &issuer).await?;
         Ok(Some(SiteClient {
             org,
-            redirect_uri: verified
-                .admission
+            redirect_uri: admission
                 .mount
                 .at(sid_core::models::entry_connection::CALLBACK),
             statement: statement.clone(),
         }))
+    }
+
+    /// What verifies federation sites here; an installation without it
+    /// refuses the statement in `field`.
+    fn site_registrar(&self, field: &'static str) -> Result<&SiteRegistrar, ProjectError> {
+        self.sites
+            .as_ref()
+            .ok_or_else(|| invalid_field(field, "this installation registers no federation sites"))
+    }
+
+    /// The admission a site's signed `statement` in `field` states, verified
+    /// now under the installation's status policy.
+    async fn verified_admission(
+        &self,
+        registrar: &SiteRegistrar,
+        field: &'static str,
+        statement: &[u8],
+    ) -> Result<Admission, ProjectError> {
+        let policy = crate::login_settings::in_force(self.storage.as_ref())
+            .await?
+            .status_policy;
+        registrar
+            .identities
+            .accept_admission(statement, &policy, std::time::SystemTime::now())
+            .await
+            .map(|verified| verified.admission)
+            .map_err(|e| {
+                if e.undecided() {
+                    ProjectError::SiteEvidenceUnavailable(e.to_string())
+                } else {
+                    invalid_field(field, e.to_string())
+                }
+            })
+    }
+
+    /// Check that `statement` is a verified admission of the very site
+    /// `client` is registered for: the same organization, site and mount, so
+    /// newer evidence never hands the client to another recipient or
+    /// callback.
+    async fn admission_of_registered_site(
+        &self,
+        client: &OAuth2Client,
+        statement: &[u8],
+    ) -> Result<(), ProjectError> {
+        const FIELD: &str = "participant_admission";
+        let Some(registered) = &client.participant_admission else {
+            return Err(invalid_field(FIELD, "the client is no federation site's"));
+        };
+        let registered = Admission::registered(registered).ok_or_else(|| {
+            internal(
+                "registered admission",
+                format!("client {}", client.client_id),
+            )
+        })?;
+        let presented = self
+            .verified_admission(self.site_registrar(FIELD)?, FIELD, statement)
+            .await?;
+        if (presented.recipient_org, presented.site, &presented.mount)
+            != (registered.recipient_org, registered.site, &registered.mount)
+        {
+            return Err(invalid_field(
+                FIELD,
+                "the admission is not of the organization, site and entry the client is registered for",
+            ));
+        }
+        Ok(())
     }
 
     /// Projects, applications (OAuth clients and their secrets), project
@@ -1207,6 +1262,61 @@ impl Projects {
             })
             .await
             .map_err(CommandError::refusal)
+    }
+
+    /// Replace the secret of a client that authenticates with one; the new
+    /// secret is handed back beside the response, and the one before no
+    /// longer authenticates the client from the commit on. Nothing else about
+    /// the client changes. A retry answers with the application, without the
+    /// secret, and rotates nothing: a secret lost with its answer is replaced
+    /// by a new rotation.
+    pub async fn rotate_client_secret(
+        &self,
+        caller: &Caller,
+        operation: OperationContext,
+        req: RotateClientSecretRequest,
+    ) -> Result<Issued<CreateApplicationResponse>, ProjectError> {
+        Self::admin(caller)?;
+        let command = KeyedCommand::by_profile::<keyed::RotateClientSecret>(
+            caller.profile_id,
+            operation,
+            &req,
+        );
+        let mut issued = None;
+        let response = command
+            .execute(&*self.storage, || async {
+                let mut client = self.load_client(&req.client_id).await?;
+                if self.is_system(client.application_id).await? {
+                    return Err(ProjectError::SystemManaged {
+                        application: client.application_id,
+                        what: "only its client's activity may change",
+                    }
+                    .into());
+                }
+                if !client.authenticates_with_secret() {
+                    return Err(ProjectError::ClientHoldsNoSecret(client.client_id).into());
+                }
+                let secret = generate_client_secret();
+                client.client_secret_hash = Some(hash_secret(secret.expose_secret())?.into_bytes());
+                client.client_secret_expires_at = None;
+                let recorded = CreateApplicationResponse {
+                    application: Some(self.application_after_edit(&client).await?),
+                    client_secret: String::new(),
+                };
+                let ctx = admin_ctx(caller, "client.rotate_secret", client.client_id.clone())
+                    .with_operation(command.completion(recorded.encode_to_vec()));
+                if !self.storage.update_oauth2_client(&client, ctx).await? {
+                    return Err(self.client_update_refused(&client.client_id).await.into());
+                }
+                info!("Replaced the secret of client {}", client.client_id);
+                issued = Some(secret);
+                Ok(recorded)
+            })
+            .await?;
+        Ok(Issued {
+            response,
+            client_secret: issued,
+        })
     }
 
     pub async fn delete_application(
@@ -2165,7 +2275,8 @@ impl Projects {
             || req.claim_requests.is_some()
             || req.claim_mappings.is_some()
             || req.backchannel_logout_retries.is_some()
-            || req.backchannel_logout.is_some();
+            || req.backchannel_logout.is_some()
+            || req.participant_admission.is_some();
         if edits_settings && self.is_system(client.application_id).await? {
             return Err(ProjectError::SystemManaged {
                 application: client.application_id,
@@ -2214,6 +2325,13 @@ impl Projects {
                 .into());
             }
             client.redirect_uris = req.redirect_uris;
+        }
+        // Newer evidence of the same site, such as after its participant
+        // certificate was replaced: who the client is does not change.
+        if let Some(statement) = req.participant_admission {
+            self.admission_of_registered_site(&client, &statement)
+                .await?;
+            client.participant_admission = Some(statement);
         }
         if !req.allowed_scopes.is_empty() {
             client.allowed_scopes = req.allowed_scopes;
@@ -2300,8 +2418,21 @@ impl Projects {
             self.agreed_algorithm_signed(&client).await?;
         }
 
-        // The application as this edit leaves it: the store applies the edit
-        // only to the revision it was read at.
+        let view = self.application_after_edit(&client).await?;
+        let ctx = admin_ctx(caller, "client.update", client.client_id.clone())
+            .with_operation(command.completion(view.encode_to_vec()));
+        if !self.storage.update_oauth2_client(&client, ctx).await? {
+            return Err(self.client_update_refused(&client.client_id).await.into());
+        }
+        Ok(view)
+    }
+
+    /// The application of the edited `client` as the edit leaves it: the
+    /// store applies the edit only to the revision it was read at.
+    async fn application_after_edit(
+        &self,
+        client: &OAuth2Client,
+    ) -> Result<Application, ProjectError> {
         let app = self
             .storage
             .get_application(client.application_id)
@@ -2311,11 +2442,6 @@ impl Projects {
         left.revision += 1;
         let mut view = self.application_view(&app).await?;
         view.client = Some(self.client_view(&left).await?);
-        let ctx = admin_ctx(caller, "client.update", client.client_id.clone())
-            .with_operation(command.completion(view.encode_to_vec()));
-        if !self.storage.update_oauth2_client(&client, ctx).await? {
-            return Err(self.client_update_refused(&client.client_id).await.into());
-        }
         Ok(view)
     }
 
@@ -2741,6 +2867,8 @@ fn sha256_hash(data: &[u8]) -> Vec<u8> {
     Sha256::digest(data).to_vec()
 }
 
+#[cfg(test)]
+mod secret_tests;
 #[cfg(test)]
 mod site_tests;
 #[cfg(test)]

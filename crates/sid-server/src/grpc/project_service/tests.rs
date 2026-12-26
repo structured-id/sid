@@ -155,6 +155,11 @@ fn refusals_keep_their_code_and_reason() {
             "INVALID_STATE",
         ),
         (
+            ProjectError::ClientHoldsNoSecret("sid_a".into()),
+            Code::FailedPrecondition,
+            "INVALID_STATE",
+        ),
+        (
             ProjectError::IatUnusable,
             Code::Unauthenticated,
             "TOKEN_INVALID",

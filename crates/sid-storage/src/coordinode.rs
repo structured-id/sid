@@ -19,6 +19,8 @@ use std::sync::Arc;
 use coordinode_core::graph::node::NodeId;
 use coordinode_core::graph::types::Value;
 #[cfg(feature = "storage-coordinode")]
+use coordinode_embed::db::TransactionOptions;
+#[cfg(feature = "storage-coordinode")]
 use coordinode_embed::{Database, DatabaseError, TransactionId};
 use jiff::Timestamp;
 use sid_core::models::MutationContext;
@@ -101,6 +103,12 @@ fn retry_pause(attempt: u32) -> std::time::Duration {
 /// already admitted to land. Each of them is one short commit; the bound only
 /// keeps a stuck store from pinning the caller's thread.
 const SETTING_TURN_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How long a transaction waits at its start for the commits already under
+/// way to land, so that it reads every one answered before it. Each lands in
+/// one short write; past this the start fails instead of reading older state.
+#[cfg(feature = "storage-coordinode")]
+const LANDING_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// SID's storage in CoordiNode.
 #[derive(Clone)]
@@ -353,12 +361,39 @@ enum Tx<'a> {
     Network(network::OpenTransaction<'a>),
 }
 
+/// Begin a transaction on the host's own database: its id, and the time every
+/// commit at or before which is in its snapshot.
+#[cfg(feature = "storage-coordinode")]
+fn begin_embedded(db: &Database) -> SidResult<(TransactionId, u64)> {
+    // Every commit answered before this call is at or below this time.
+    let snapshot_floor = db.read_ts().as_raw();
+    // Named as the bound of what the transaction reads. Without it the store
+    // waits only milliseconds for commits still landing and then hands out an
+    // older snapshot, which misses commits already answered: a revocation, a
+    // lock or a claim the caller has just made.
+    let id = db
+        .begin_transaction_with(&TransactionOptions {
+            after_ts: Some(snapshot_floor),
+            deadline: Some(std::time::Instant::now() + LANDING_WAIT),
+            ..TransactionOptions::trusted()
+        })
+        .map_err(storage)?;
+    Ok((id, snapshot_floor))
+}
+
 impl<'a> Statements<'a> {
     /// Begin a transaction in `store`.
     fn begin(store: &'a Store) -> SidResult<Self> {
         let tx = match store {
             #[cfg(feature = "storage-coordinode")]
-            Store::Embedded(db) => Self::embedded(db)?,
+            Store::Embedded(db) => {
+                let (id, snapshot_floor) = begin_embedded(db)?;
+                Tx::Embedded {
+                    db,
+                    id,
+                    snapshot_floor,
+                }
+            }
             #[cfg(feature = "storage-coordinode-network")]
             Store::Network(server) => Tx::Network(server.begin()?),
         };
@@ -367,17 +402,6 @@ impl<'a> Statements<'a> {
             contended: Cell::new(false),
             refused: Cell::new(None),
             turn: Cell::new(None),
-        })
-    }
-
-    #[cfg(feature = "storage-coordinode")]
-    fn embedded(db: &'a Database) -> SidResult<Tx<'a>> {
-        let snapshot_floor = db.read_ts().as_raw();
-        let id = db.begin_transaction().map_err(storage)?;
-        Ok(Tx::Embedded {
-            db,
-            id,
-            snapshot_floor,
         })
     }
 
@@ -617,8 +641,7 @@ pub struct HostTransaction<'a> {
 impl<'a> HostTransaction<'a> {
     /// Begin one on `db`, a database a [`CoordinodeBackend`] serves.
     pub fn begin(db: &'a Database) -> SidResult<Self> {
-        let snapshot_floor = db.read_ts().as_raw();
-        let id = db.begin_transaction().map_err(storage)?;
+        let (id, snapshot_floor) = begin_embedded(db)?;
         Ok(Self {
             id,
             statements: Statements {

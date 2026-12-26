@@ -276,6 +276,16 @@ fn refusal(e: ProjectError) -> Status {
         )
         .with_precondition("SUBJECT_TYPE", client_id, "identity migration required")
         .into(),
+        ProjectError::ClientHoldsNoSecret(client_id) => ApiError::new(
+            ErrorReason::InvalidState,
+            "the client does not authenticate with a secret",
+        )
+        .with_precondition(
+            "CLIENT_SECRET",
+            client_id,
+            "a public client, or one with its own keys, has no secret to replace",
+        )
+        .into(),
         // It registers no client (RFC 6750 §3.1 `invalid_token` on the HTTP
         // form).
         ProjectError::IatUnusable => ApiError::new(
@@ -469,6 +479,20 @@ impl ProjectService for ProjectServiceImpl {
         answer(
             self.projects
                 .update_client_role(&caller, operation, request.into_inner())
+                .await,
+        )
+    }
+
+    #[tracing::instrument(skip_all, fields(rpc = "rotate_client_secret"))]
+    async fn rotate_client_secret(
+        &self,
+        request: Request<RotateClientSecretRequest>,
+    ) -> Result<Response<CreateApplicationResponse>, Status> {
+        let caller = self.caller(&request).await?;
+        let operation = context(&request)?;
+        issued(
+            self.projects
+                .rotate_client_secret(&caller, operation, request.into_inner())
                 .await,
         )
     }
