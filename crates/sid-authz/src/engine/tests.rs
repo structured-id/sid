@@ -1369,6 +1369,60 @@ async fn an_unrelated_projects_or_resources_policy_has_no_effect() {
     assert!(g.cancels("order:1").await);
 }
 
+/// The scopes of the policies the engine lists for `scope`, in order.
+async fn applying(g: &Granted, scope: PolicyScope) -> Vec<PolicyScope> {
+    let applicable = g.engine.policies_applying_to(scope).await.unwrap();
+    applicable.policies.iter().map(|p| p.scope).collect()
+}
+
+/// The policies listed for a scope are those a decision on it applies: its
+/// own and the wider scopes', never a narrower or an unrelated one. Bug
+/// prevented: a listing with a selection of its own drifting from
+/// enforcement.
+#[tokio::test]
+async fn the_policies_applying_to_a_scope_are_its_own_and_the_wider_ones() {
+    let g = granted_on_resource().await;
+    let (project, resource) = (
+        PolicyScope::Project(g.project),
+        PolicyScope::Resource(g.resource),
+    );
+    let foreign = PolicyScope::Resource(g.storage.register_resource(Some(g.project)));
+    let detached = PolicyScope::Resource(g.storage.register_resource(None));
+    for scope in [
+        PolicyScope::Installation,
+        project,
+        resource,
+        PolicyScope::Project(ProjectId::generate()),
+        foreign,
+        detached,
+    ] {
+        g.policy(scope, PolicyEffect::Forbid, FORBID_ALL).await;
+    }
+
+    assert_eq!(
+        applying(&g, PolicyScope::Installation).await,
+        [PolicyScope::Installation]
+    );
+    assert_eq!(
+        applying(&g, project).await,
+        [PolicyScope::Installation, project]
+    );
+    assert_eq!(
+        applying(&g, resource).await,
+        [PolicyScope::Installation, project, resource]
+    );
+    assert_eq!(
+        applying(&g, detached).await,
+        [PolicyScope::Installation, detached],
+        "a resource of no application has no project"
+    );
+    let unknown = g
+        .engine
+        .policies_applying_to(PolicyScope::Resource(ResourceId::generate()))
+        .await;
+    assert!(matches!(unknown, Err(AuthzError::InvalidResource(_))));
+}
+
 /// A broad permit allows an ordinary action without a role, but never token
 /// inspection or permission checking, which need their own live assignment
 /// on the exact resource.

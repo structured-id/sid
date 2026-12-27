@@ -38,8 +38,9 @@ mod governance;
 mod view;
 
 use view::{
-    assignment_to_proto, envelope_from_proto, group_to_proto, policy_authority_from_proto,
-    policy_scope_from_proto, policy_to_proto, role_to_proto, stated_policy_effect,
+    assignment_to_proto, envelope_from_proto, group_to_proto, inherited_policy_to_proto,
+    policy_authority_from_proto, policy_scope_from_proto, policy_to_proto, role_to_proto,
+    stated_policy_effect,
 };
 
 /// Who administers authorization.
@@ -1615,6 +1616,9 @@ impl Authorization {
         self.resolved(&command, answer).await
     }
 
+    /// The policies of one scope and, when asked, summaries of the wider
+    /// scopes' policies that decisions on it apply too. The actor's authority
+    /// is over the listed scope only, so a summary holds no text or name.
     pub async fn list_policies(
         &self,
         actor: &Actor,
@@ -1623,11 +1627,37 @@ impl Authorization {
         let scope = policy_scope_from_proto(req.scope.as_ref(), "scope")?;
         self.policy_authority(actor, PolicyOperation::Read, scope)
             .await?;
-        let policies = self.storage.list_cedar_policies(scope).await?;
+        let (own, inherited) = if req.include_inherited {
+            self.check_scope_target(scope).await?;
+            self.applying_policies(scope)
+                .await?
+                .into_iter()
+                .partition(|p| p.scope == scope)
+        } else {
+            (self.storage.list_cedar_policies(scope).await?, Vec::new())
+        };
         Ok(ListPoliciesResponse {
-            policies: policies.iter().map(policy_to_proto).collect(),
+            policies: own.iter().map(policy_to_proto).collect(),
             next_page_token: String::new(),
+            inherited: inherited.iter().map(inherited_policy_to_proto).collect(),
         })
+    }
+
+    /// Every policy a decision on `scope` applies, selected by the engine
+    /// that decides.
+    async fn applying_policies(
+        &self,
+        scope: PolicyScope,
+    ) -> Result<Vec<CedarPolicy>, AuthorizationError> {
+        use sid_authz::decision::AuthzError;
+        sid_authz::CeAuthzEngine::new(self.storage.clone())
+            .policies_applying_to(scope)
+            .await
+            .map(|applicable| applicable.policies)
+            .map_err(|e| match e {
+                AuthzError::Storage(why) => AuthorizationError::Store(SidError::Storage(why)),
+                other => internal("list_policies", other),
+            })
     }
 
     // ── Policy evaluation ───────────────────────────────────────────

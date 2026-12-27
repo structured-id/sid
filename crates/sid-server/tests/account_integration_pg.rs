@@ -6,48 +6,13 @@
 
 mod common;
 
-use jiff::Timestamp;
 use sid_authn::system_integration::{
     AccountSettings, account_integration, ensure_account_integration,
 };
-use sid_core::models::{
-    AuditEntry, ClientKeySet, IssuerAuthority, IssuerHandle, IssuerId, IssuerSigningKey,
-    OidcIssuer, SystemIntegration,
-};
-use sid_plugin::IssuerStore;
+use sid_core::models::{ClientKeySet, SystemIntegration};
 use sid_plugin::storage::StorageBackend;
 use sid_storage::PostgresBackend;
 use std::sync::Arc;
-
-/// The installation organization's local issuer in `storage`.
-async fn issuer(storage: &PostgresBackend) -> OidcIssuer {
-    let org = sid_authn::instance_org::ensure(storage).await.unwrap();
-    let now = Timestamp::from_millisecond(Timestamp::now().as_millisecond()).unwrap();
-    let handle = IssuerHandle::generate();
-    let issuer = OidcIssuer {
-        id: IssuerId::generate(),
-        canonical_url: format!("https://sid.example.com/i/{handle}"),
-        handle,
-        authority: IssuerAuthority::Local,
-        recipient_org: org.id,
-        created_at: now,
-    };
-    let key = IssuerSigningKey {
-        issuer_id: issuer.id,
-        generation: 1,
-        key_id: "kid".into(),
-        public_key: sid_core::models::IssuerPublicKey::Ed25519([1; 32]),
-        sealed_private_key: vec![1],
-        created_at: now,
-        published_at: Some(now),
-        activated_at: Some(now),
-    };
-    storage
-        .insert_oidc_issuer(&issuer, &[key], AuditEntry::system("test", "issuer").into())
-        .await
-        .unwrap();
-    issuer
-}
 
 /// Four replicas start at once: every one of them ends with the same
 /// application, client and resource, the database holds one integration
@@ -61,7 +26,7 @@ async fn replicas_starting_together_provision_one_integration() {
 }
 
 async fn replicas_provision_one_integration(storage: Arc<PostgresBackend>) {
-    let issuer = issuer(&storage).await;
+    let issuer = common::installation_issuer(storage.as_ref()).await;
     let keys = ClientKeySet::from_json(
         r#"{"keys":[{"kty":"OKP","crv":"Ed25519","x":"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo","kid":"bff"}]}"#,
     )
