@@ -60,12 +60,10 @@ pub enum Refusal {
 /// When an invite created at `now` expires under a default of `hours`
 /// (0: never); `None` when that time cannot be represented.
 pub fn default_expiry(now: jiff::Timestamp, hours: u32) -> Option<Option<jiff::Timestamp>> {
-    if hours == 0 {
-        return Some(None);
+    match core::num::NonZeroU32::new(hours) {
+        None => Some(None),
+        Some(hours) => sid_core::enrollment::expiry_after(now, hours).map(Some),
     }
-    jiff::SignedDuration::try_from_hours(i64::from(hours))
-        .and_then(|delta| now.checked_add(delta).ok())
-        .map(Some)
 }
 
 /// `policy` as it is stored: allowed domains trimmed, lowercased and without

@@ -566,6 +566,10 @@ impl StorageBackend for CoordinodeBackend {
         CoordinodeBackend::get_profile(self, id).await
     }
 
+    async fn profiles_by_ids(&self, ids: &[ProfileId]) -> Result<Vec<Profile>> {
+        CoordinodeBackend::profiles_by_ids(self, ids).await
+    }
+
     async fn get_profile_with_primary_contacts(
         &self,
         id: ProfileId,
@@ -1848,6 +1852,14 @@ impl StorageBackend for CoordinodeBackend {
 
     async fn list_role_assignments_for_role(&self, role_id: RoleId) -> Result<Vec<RoleAssignment>> {
         CoordinodeBackend::list_role_assignments_for_role(self, role_id).await
+    }
+
+    async fn role_assignments_of_profiles(
+        &self,
+        role_id: RoleId,
+        profile_ids: &[ProfileId],
+    ) -> Result<Vec<RoleAssignment>> {
+        CoordinodeBackend::role_assignments_of_profiles(self, role_id, profile_ids).await
     }
 
     async fn list_expiring_role_assignments(

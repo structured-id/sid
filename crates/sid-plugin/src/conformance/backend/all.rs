@@ -401,6 +401,7 @@ macro_rules! __storage_conformance {
                 test_imported_assignment_keeps_its_connector_revision
                 test_roles_by_project_and_name
                 test_role_assignments_by_principal
+                test_role_assignments_of_profiles
                 test_held_role_assignments_and_roles
                 test_expiring_role_assignments
                 test_cedar_policies_by_scope
@@ -528,6 +529,7 @@ macro_rules! __storage_shared_scenarios {
             test_principal_get_by_value test_principal_bindings_crud
             test_principal_count_active_bindings test_removing_shared_principal_keeps_other_holder
             test_profile_phone_roundtrip test_profile_email_roundtrip test_primary_contacts_batch
+            test_profiles_by_ids
             test_get_profile_by_email_via_join test_multiple_phones_per_profile
             test_phone_extension test_register_profile_commits_all
             test_register_profile_without_credential test_register_profile_without_username

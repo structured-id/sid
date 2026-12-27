@@ -1956,6 +1956,28 @@ impl CoordinodeBackend {
             .await
     }
 
+    /// One read transaction for the whole batch: each lookup is an index
+    /// access of the embedded store.
+    pub(super) async fn role_assignments_of_profiles(
+        &self,
+        role_id: RoleId,
+        profiles: &[ProfileId],
+    ) -> SidResult<Vec<RoleAssignment>> {
+        let profiles: std::collections::BTreeSet<ProfileId> = profiles.iter().copied().collect();
+        self.read(move |tx| {
+            let mut found = Vec::new();
+            for profile in &profiles {
+                found.extend(
+                    assignments_where(tx, "a.profile_id = $value", bin(profile.as_bytes()))?
+                        .into_iter()
+                        .filter(|a| a.role_id == role_id),
+                );
+            }
+            Ok(found)
+        })
+        .await
+    }
+
     pub(super) async fn list_expiring_role_assignments(
         &self,
         within_hours: i64,

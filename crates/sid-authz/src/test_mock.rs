@@ -882,6 +882,9 @@ impl sid_plugin::StorageBackend for MockStorage {
     async fn get_profile(&self, _: ProfileId) -> Result<Option<Profile>> {
         unimplemented!()
     }
+    async fn profiles_by_ids(&self, _: &[ProfileId]) -> Result<Vec<Profile>> {
+        unimplemented!()
+    }
     async fn get_profile_with_primary_contacts(
         &self,
         _: ProfileId,
@@ -1951,6 +1954,21 @@ impl sid_plugin::StorageBackend for MockStorage {
         Ok(assignments
             .iter()
             .filter(|a| a.role_id == role_id)
+            .cloned()
+            .collect())
+    }
+    async fn role_assignments_of_profiles(
+        &self,
+        role_id: RoleId,
+        profile_ids: &[ProfileId],
+    ) -> Result<Vec<RoleAssignment>> {
+        let assignments = self.role_assignments.lock().unwrap();
+        Ok(assignments
+            .iter()
+            .filter(|a| {
+                a.role_id == role_id
+                    && matches!(&a.principal, RoleAssignmentPrincipal::Profile(p) if profile_ids.contains(p))
+            })
             .cloned()
             .collect())
     }

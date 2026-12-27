@@ -796,6 +796,20 @@ impl CoordinodeBackend {
         self.read(move |tx| get(tx, id)).await
     }
 
+    /// One read transaction for the whole batch: each lookup is an index
+    /// access of the embedded store.
+    pub(super) async fn profiles_by_ids(&self, ids: &[ProfileId]) -> SidResult<Vec<Profile>> {
+        let ids: std::collections::BTreeSet<ProfileId> = ids.iter().copied().collect();
+        self.read(move |tx| {
+            let mut found = Vec::with_capacity(ids.len());
+            for id in &ids {
+                found.extend(get(tx, *id)?);
+            }
+            Ok(found)
+        })
+        .await
+    }
+
     /// Profile `id` with its primary contacts, read in one transaction and
     /// so from one snapshot.
     pub(super) async fn get_profile_with_primary_contacts(

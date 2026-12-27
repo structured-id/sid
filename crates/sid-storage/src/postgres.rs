@@ -3113,6 +3113,18 @@ impl StorageBackend for PostgresBackend {
         row.map(|r| r.into_domain()).transpose()
     }
 
+    async fn profiles_by_ids(&self, ids: &[ProfileId]) -> SidResult<Vec<Profile>> {
+        let ids: Vec<uuid::Uuid> = ids.iter().map(|p| p.into_uuid()).collect();
+        let rows = sqlx::query_as::<_, crate::pg_row::ProfileRow>(
+            "SELECT * FROM profiles WHERE id = ANY($1)",
+        )
+        .bind(&ids)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| SidError::Storage(format!("read profiles by id: {e}")))?;
+        rows.into_iter().map(|r| r.into_domain()).collect()
+    }
+
     async fn get_profile_with_primary_contacts(
         &self,
         id: ProfileId,
@@ -6613,6 +6625,23 @@ impl StorageBackend for PostgresBackend {
         .fetch_all(&self.pool)
         .await
         .map_err(|e| SidError::Storage(format!("Query failed: {}", e)))?;
+        self.role_assignments(rows).await
+    }
+
+    async fn role_assignments_of_profiles(
+        &self,
+        role_id: RoleId,
+        profile_ids: &[ProfileId],
+    ) -> SidResult<Vec<RoleAssignment>> {
+        let ids: Vec<uuid::Uuid> = profile_ids.iter().map(|p| p.into_uuid()).collect();
+        let rows = sqlx::query_as::<_, crate::pg_row::RoleAssignmentRow>(
+            "SELECT * FROM role_assignments WHERE profile_id = ANY($1) AND role_id = $2",
+        )
+        .bind(&ids)
+        .bind(role_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| SidError::Storage(format!("read profiles' role assignments: {e}")))?;
         self.role_assignments(rows).await
     }
 

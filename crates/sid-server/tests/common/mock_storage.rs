@@ -3157,6 +3157,19 @@ impl StorageBackend for MockStorage {
         Ok(inner.profiles.get(&id).cloned())
     }
 
+    async fn profiles_by_ids(&self, ids: &[ProfileId]) -> SidResult<Vec<Profile>> {
+        let inner = self.inner.lock().unwrap();
+        if inner.profile_reads_fail {
+            return Err(sid_core::Error::Storage("read profiles".into()));
+        }
+        Ok(inner
+            .profiles
+            .values()
+            .filter(|p| ids.contains(&p.id))
+            .cloned()
+            .collect())
+    }
+
     async fn get_profile_with_primary_contacts(
         &self,
         id: ProfileId,
@@ -5863,6 +5876,16 @@ impl StorageBackend for MockStorage {
     }
     async fn list_role_assignments_for_role(&self, r: RoleId) -> SidResult<Vec<RoleAssignment>> {
         self.assignments_where(|a| a.role_id == r)
+    }
+    async fn role_assignments_of_profiles(
+        &self,
+        role_id: RoleId,
+        profile_ids: &[ProfileId],
+    ) -> SidResult<Vec<RoleAssignment>> {
+        self.assignments_where(|a| {
+            a.role_id == role_id
+                && matches!(&a.principal, RoleAssignmentPrincipal::Profile(p) if profile_ids.contains(p))
+        })
     }
     async fn list_expiring_role_assignments(
         &self,
