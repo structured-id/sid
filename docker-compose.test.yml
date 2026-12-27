@@ -1,7 +1,13 @@
+# The stores keep their data on disk, in volumes `down -v` removes, and every
+# service's memory is bounded: a stack left running holds no test data in RAM.
+
 services:
   postgres-test:
     image: postgres:19-alpine
     container_name: sid-test-postgres
+    mem_limit: 2g
+    # The data is disposable: nothing waits for the disk.
+    command: ["postgres", "-c", "fsync=off"]
     environment:
       POSTGRES_USER: sid
       POSTGRES_PASSWORD: sid_dev
@@ -13,15 +19,14 @@ services:
     shm_size: 512mb
     # PostgreSQL 18 images keep the cluster in a versioned directory under
     # /var/lib/postgresql.
-    tmpfs:
-      - /var/lib/postgresql
     volumes:
+      - postgres:/var/lib/postgresql
       - ./docker/test-init:/docker-entrypoint-initdb.d:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U sid"]
       interval: 2s
       timeout: 2s
-      retries: 5
+      retries: 15
 
   # The shared cache the BFF session store and every replay/rate-limit check
   # run on. Its atomic commands are the thing under test, so they are tested
@@ -29,11 +34,10 @@ services:
   redis-test:
     image: redis:8-alpine
     container_name: sid-test-redis
+    mem_limit: 256m
     command: ["redis-server", "--save", "", "--appendonly", "no"]
     ports:
       - "63799:6379"
-    tmpfs:
-      - /data
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 2s
@@ -45,27 +49,33 @@ services:
   coordinode-test:
     image: ghcr.io/structured-world/coordinode:0.20
     container_name: sid-test-coordinode
+    mem_limit: 2g
     # The server refuses to start until client access is chosen. The test
     # stack is one local trust domain, reached only from this machine.
     command: ["serve", "--addr", "[::]:7080", "--data", "/data", "--client-access", "trusted"]
     ports:
       - "127.0.0.1:7099:7080"
-    # The image runs as a non-root user; a world-writable tmpfs lets it write
-    # its data. Podman refuses uid=/gid= tmpfs options, mode= both accept.
-    tmpfs:
-      - /data:mode=1777
+    # The image owns /data as its non-root user; a new volume takes that over.
+    volumes:
+      - coordinode:/data
 
   nats-test:
     image: nats:2.15-alpine
     container_name: sid-test-nats
+    mem_limit: 512m
     command: ["-js", "-m", "8222"]
     ports:
       - "4399:4222"
       - "8399:8222"
-    tmpfs:
-      - /tmp/nats
+    volumes:
+      - nats:/tmp/nats
     healthcheck:
       test: ["CMD", "wget", "--spider", "-q", "http://127.0.0.1:8222/healthz"]
       interval: 2s
       timeout: 2s
       retries: 5
+
+volumes:
+  postgres:
+  coordinode:
+  nats:
