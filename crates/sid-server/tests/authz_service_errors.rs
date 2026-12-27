@@ -105,11 +105,15 @@ fn unique(prefix: &str) -> String {
     format!("{prefix}-{}", uuid::Uuid::now_v7().simple())
 }
 
-/// The field a BadRequest refusal names.
-fn violated_field(status: &Status) -> Option<String> {
+/// The first violation a BadRequest refusal carries.
+fn violation(status: &Status) -> Option<tonic_types::FieldViolation> {
     tonic_types::StatusExt::get_details_bad_request(status)
         .and_then(|b| b.field_violations.into_iter().next())
-        .map(|v| v.field)
+}
+
+/// The field a BadRequest refusal names.
+fn violated_field(status: &Status) -> Option<String> {
+    violation(status).map(|v| v.field)
 }
 
 const VALID: &str = "permit(principal, action, resource);";
@@ -136,6 +140,46 @@ async fn test_create_policy_refuses_text_cedar_cannot_parse() {
         .await
         .unwrap();
     assert!(stored.is_empty(), "nothing stored");
+}
+
+/// Regression: a refused text was answered as "not a valid Cedar policy"
+/// alone. The administrator is told what the parser stopped at, on create
+/// and on update.
+#[tokio::test]
+async fn test_refused_policy_text_says_what_is_wrong_with_it() {
+    let h = harness().await;
+    let stray = "permit(principal, action, resource));";
+    let created = h
+        .svc
+        .create_policy(h.authed(h.policy(&unique("valid"), VALID)))
+        .await
+        .expect("valid policy")
+        .into_inner()
+        .policy
+        .expect("policy");
+    let on_create = h
+        .svc
+        .create_policy(h.authed(h.policy(&unique("stray"), stray)))
+        .await
+        .expect_err("unparseable policy");
+    let on_update = h
+        .svc
+        .update_policy(h.authed(UpdatePolicyRequest {
+            id: created.id,
+            policy_text: Some(stray.to_string()),
+            ..Default::default()
+        }))
+        .await
+        .expect_err("unparseable policy");
+    for err in [on_create, on_update] {
+        let violation = violation(&err).expect("a violated field");
+        assert_eq!(violation.field, "policy_text");
+        assert!(
+            violation.description.contains("unexpected token `)`"),
+            "{}",
+            violation.description
+        );
+    }
 }
 
 /// Regression: an update could replace a working policy with text Cedar

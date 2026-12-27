@@ -1416,11 +1416,12 @@ impl Authorization {
         text: &str,
         stated: Option<PolicyEffect>,
     ) -> Result<PolicyEffect, AuthorizationError> {
-        self.cedar.policy_effect(text, stated).map_err(|e| match e {
-            PolicyEffectError::InvalidPolicy(_) => {
-                invalid_field("policy_text", "not a valid Cedar policy")
-            }
-            PolicyEffectError::Contradicts(_) => invalid_field("effect", e.to_string()),
+        self.cedar.policy_effect(text, stated).map_err(|e| {
+            let field = match e {
+                PolicyEffectError::InvalidPolicy(_) => "policy_text",
+                PolicyEffectError::Contradicts(_) => "effect",
+            };
+            invalid_field(field, e.to_string())
         })
     }
 
