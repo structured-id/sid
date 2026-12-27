@@ -24,12 +24,15 @@ pub enum ProposedChange {
     CreatePolicy {
         name: String,
         policy_text: String,
-        effect: PolicyEffect,
+        /// The effect stated beside the text; one it does not have is an
+        /// error of the proposal, as it is when the policy is stored.
+        effect: Option<PolicyEffect>,
     },
     /// Update an existing Cedar policy (by ID).
     UpdatePolicy {
         id: CedarPolicyId,
         policy_text: Option<String>,
+        /// As in `CreatePolicy`, checked against the text the update leaves.
         effect: Option<PolicyEffect>,
         enabled: Option<bool>,
     },
@@ -247,18 +250,14 @@ impl<S: StorageBackend + ?Sized + 'static> PolicySimulator<S> {
                         ));
                         continue;
                     }
-                    let validation = self.cedar.validate_policy(policy_text);
-                    if !validation.valid {
-                        errors.push(format!(
-                            "proposed policy '{}': {}",
-                            name,
-                            validation.errors.join("; ")
-                        ));
-                        continue;
+                    match self.cedar.policy_effect(policy_text, *effect) {
+                        Ok(effect) => {
+                            let mut p = CedarPolicy::new(scope, name, policy_text, effect);
+                            p.enabled = true;
+                            policies.push(p);
+                        }
+                        Err(e) => errors.push(format!("proposed policy '{name}': {e}")),
                     }
-                    let mut p = CedarPolicy::new(scope, name, policy_text, *effect);
-                    p.enabled = true;
-                    policies.push(p);
                 }
                 ProposedChange::UpdatePolicy {
                     id,
@@ -267,20 +266,18 @@ impl<S: StorageBackend + ?Sized + 'static> PolicySimulator<S> {
                     enabled,
                 } => {
                     if let Some(p) = policies.iter_mut().find(|p| p.id == *id) {
-                        if let Some(text) = policy_text {
-                            let validation = self.cedar.validate_policy(text);
-                            if !validation.valid {
-                                errors.push(format!(
-                                    "proposed update for '{}': {}",
-                                    p.name,
-                                    validation.errors.join("; ")
-                                ));
-                                continue;
+                        if policy_text.is_some() || effect.is_some() {
+                            let text = policy_text.as_ref().unwrap_or(&p.policy_text);
+                            match self.cedar.policy_effect(text, *effect) {
+                                Ok(effect) => p.effect = effect,
+                                Err(e) => {
+                                    errors.push(format!("proposed update for '{}': {e}", p.name));
+                                    continue;
+                                }
                             }
-                            p.policy_text.clone_from(text);
                         }
-                        if let Some(eff) = effect {
-                            p.effect = *eff;
+                        if let Some(text) = policy_text {
+                            p.policy_text.clone_from(text);
                         }
                         if let Some(en) = enabled {
                             p.enabled = *en;

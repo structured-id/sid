@@ -10,6 +10,8 @@ use cedar_policy::{
 use std::collections::BTreeMap;
 use std::str::FromStr;
 
+use sid_core::models::PolicyEffect;
+
 /// Result of Cedar policy evaluation.
 #[derive(Debug, Clone)]
 pub struct CedarEvalResult {
@@ -73,6 +75,26 @@ impl std::fmt::Display for CedarError {
 
 impl std::error::Error for CedarError {}
 
+/// Why a policy has no effect to store.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PolicyEffectError {
+    /// The text failed to parse.
+    InvalidPolicy(String),
+    /// The effect stated beside the text is not the text's own, named here.
+    Contradicts(PolicyEffect),
+}
+
+impl std::fmt::Display for PolicyEffectError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidPolicy(e) => f.write_str(e),
+            Self::Contradicts(own) => write!(f, "the policy text is a {}", own.as_str()),
+        }
+    }
+}
+
+impl std::error::Error for PolicyEffectError {}
+
 /// CE Cedar Policy Service.
 ///
 /// Stateless evaluator. Policies and entities are provided per-request.
@@ -101,6 +123,25 @@ impl CedarService {
                 errors: vec![e.to_string()],
             },
         }
+    }
+
+    /// The effect `policy_text` has, which is the one decisions apply. An
+    /// effect `stated` beside it must be the same.
+    pub fn policy_effect(
+        &self,
+        policy_text: &str,
+        stated: Option<PolicyEffect>,
+    ) -> Result<PolicyEffect, PolicyEffectError> {
+        let policy = Policy::parse(None, policy_text)
+            .map_err(|e| PolicyEffectError::InvalidPolicy(e.to_string()))?;
+        let own = match policy.effect() {
+            cedar_policy::Effect::Permit => PolicyEffect::Permit,
+            cedar_policy::Effect::Forbid => PolicyEffect::Forbid,
+        };
+        if stated.is_some_and(|stated| stated != own) {
+            return Err(PolicyEffectError::Contradicts(own));
+        }
+        Ok(own)
     }
 
     /// Evaluate Cedar policies against a request.

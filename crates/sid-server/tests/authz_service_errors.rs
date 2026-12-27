@@ -173,6 +173,154 @@ async fn test_update_policy_refuses_text_cedar_cannot_parse() {
     assert_eq!(stored.policy_text, VALID);
 }
 
+const FORBIDDING: &str = "forbid(principal, action, resource);";
+
+/// Regression: a forbid stated as a permit, or with an effect this API does
+/// not name, was stored and shown as a permit while it denied. It is refused
+/// and nothing is stored.
+#[tokio::test]
+async fn test_create_policy_refuses_an_effect_its_text_does_not_have() {
+    let h = harness().await;
+    for (text, effect) in [
+        (FORBIDDING, PolicyEffect::Permit as i32),
+        (VALID, PolicyEffect::Forbid as i32),
+        (VALID, 99),
+    ] {
+        let err = h
+            .svc
+            .create_policy(h.authed(CreatePolicyRequest {
+                effect,
+                ..h.policy(&unique("contradiction"), text)
+            }))
+            .await
+            .expect_err("a contradicting effect");
+        assert_eq!(err.code(), Code::InvalidArgument, "{text} as {effect}");
+        assert_eq!(violated_field(&err).as_deref(), Some("effect"));
+    }
+    let stored = h
+        .storage
+        .list_cedar_policies(sid_core::models::PolicyScope::Project(h.project))
+        .await
+        .unwrap();
+    assert!(stored.is_empty(), "nothing stored");
+}
+
+/// Regression: a policy created without an effect was shown as a permit, and
+/// one whose text was replaced kept showing its old effect. What is answered
+/// and read back is what the decision applies.
+#[tokio::test]
+async fn test_a_policy_shows_the_effect_its_decision_applies() {
+    let h = harness().await;
+    let engine = sid_authz::CeAuthzEngine::new(h.storage.clone());
+    let user = h.profile().await;
+    let allowed = || async {
+        engine
+            .check(&sid_authz::decision::AuthzCheckRequest {
+                subject: format!("user:{user}"),
+                action: "documents:read".into(),
+                resource: format!("project:{}", h.project),
+                context: Default::default(),
+            })
+            .await
+            .expect("decision")
+            .is_allowed()
+    };
+    let shown = |id| async {
+        let request = h.authed(GetPolicyRequest { id });
+        let policy = h.svc.get_policy(request).await.expect("stored");
+        policy.into_inner().policy.expect("policy").effect
+    };
+
+    let created = h
+        .svc
+        .create_policy(h.authed(CreatePolicyRequest {
+            effect: PolicyEffect::Unspecified as i32,
+            ..h.policy(&unique("derived"), VALID)
+        }))
+        .await
+        .expect("created")
+        .into_inner()
+        .policy
+        .expect("policy");
+    assert_eq!(created.effect, PolicyEffect::Permit as i32);
+    assert!(allowed().await);
+
+    let edited = h
+        .svc
+        .update_policy(h.authed(UpdatePolicyRequest {
+            id: created.id.clone(),
+            policy_text: Some(FORBIDDING.into()),
+            ..Default::default()
+        }))
+        .await
+        .expect("edited")
+        .into_inner()
+        .policy
+        .expect("policy");
+    assert_eq!(edited.effect, PolicyEffect::Forbid as i32);
+    assert_eq!(shown(created.id).await, PolicyEffect::Forbid as i32);
+    assert!(!allowed().await);
+
+    let forbid = h
+        .svc
+        .create_policy(h.authed(CreatePolicyRequest {
+            effect: PolicyEffect::Unspecified as i32,
+            ..h.policy(&unique("derived-forbid"), FORBIDDING)
+        }))
+        .await
+        .expect("created")
+        .into_inner()
+        .policy
+        .expect("policy");
+    assert_eq!(forbid.effect, PolicyEffect::Forbid as i32);
+}
+
+/// Regression: an edit naming only the effect turned the shown effect over
+/// and left the text deciding the opposite. It is checked against the stored
+/// text, and a refused edit changes nothing.
+#[tokio::test]
+async fn test_update_policy_checks_a_lone_effect_against_the_stored_text() {
+    let h = harness().await;
+    let created = h
+        .svc
+        .create_policy(h.authed(h.policy(&unique("lone-effect"), VALID)))
+        .await
+        .expect("created")
+        .into_inner()
+        .policy
+        .expect("policy");
+    let edit = |effect: i32| {
+        h.authed(UpdatePolicyRequest {
+            id: created.id.clone(),
+            effect: Some(effect),
+            ..Default::default()
+        })
+    };
+    for effect in [PolicyEffect::Forbid as i32, 99] {
+        let err = h
+            .svc
+            .update_policy(edit(effect))
+            .await
+            .expect_err("a contradicting effect");
+        assert_eq!(err.code(), Code::InvalidArgument, "{effect}");
+        assert_eq!(violated_field(&err).as_deref(), Some("effect"));
+    }
+    let kept = h
+        .svc
+        .update_policy(edit(PolicyEffect::Permit as i32))
+        .await
+        .expect("the effect it has")
+        .into_inner()
+        .policy
+        .expect("policy");
+    assert_eq!(kept.effect, PolicyEffect::Permit as i32);
+    assert_eq!(
+        kept.revision,
+        created.revision + 1,
+        "refused edits changed nothing"
+    );
+}
+
 /// A second policy of the same name in a project is POLICY_ALREADY_EXISTS.
 #[tokio::test]
 async fn test_duplicate_policy_name_is_policy_already_exists() {

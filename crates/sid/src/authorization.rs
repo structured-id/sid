@@ -18,14 +18,14 @@ use prost::Message;
 use sid_authn::caller::{Caller, CallerError};
 use sid_authn::operation::{CommandError, Effect, KeyedCommand, OperationError};
 use sid_authz::admin::{Administrator, RoleAdministration, SetRequest};
-use sid_authz::cedar::{CedarEffect, CedarError, CedarService};
+use sid_authz::cedar::{CedarEffect, CedarError, CedarService, PolicyEffectError};
 use sid_core::Error as SidError;
 use sid_core::models::audit::ActorType;
 use sid_core::models::{
     AUTHZ_CHECK, ActorFence, AssignmentSet, AuditEntry, AuthzPrincipal, CedarPolicy, CedarPolicyId,
     ConnectorState, Group, GroupId, GroupMember, MachineUserId, MutationContext, OperationContext,
-    PolicyOperation, PolicyScope, ProjectId, ProvisioningConnectorId, ResourceId, ResourceState,
-    Role, RoleAssignment, RoleAssignmentPrincipal, TOKEN_INTROSPECT,
+    PolicyEffect, PolicyOperation, PolicyScope, ProjectId, ProvisioningConnectorId, ResourceId,
+    ResourceState, Role, RoleAssignment, RoleAssignmentPrincipal, TOKEN_INTROSPECT,
 };
 use sid_plugin::storage::StorageBackend;
 use sid_proto::keyed::authz::authz_service as keyed;
@@ -39,7 +39,7 @@ mod view;
 
 use view::{
     assignment_to_proto, envelope_from_proto, group_to_proto, policy_authority_from_proto,
-    policy_effect, policy_scope_from_proto, policy_to_proto, role_to_proto,
+    policy_scope_from_proto, policy_to_proto, role_to_proto, stated_policy_effect,
 };
 
 /// Who administers authorization.
@@ -1406,14 +1406,21 @@ impl Authorization {
         Ok((policy, fence))
     }
 
-    /// A policy is stored only when Cedar parses it: an unparseable one would
-    /// make every evaluation of its project fail closed.
-    fn check_policy_text(&self, text: &str) -> Result<(), AuthorizationError> {
-        if self.cedar.validate_policy(text).valid {
-            Ok(())
-        } else {
-            Err(invalid_field("policy_text", "not a valid Cedar policy"))
-        }
+    /// The effect to store with `text`: the text's own, which an effect the
+    /// request states must match. A policy is stored only when Cedar parses
+    /// it: an unparseable one would make every evaluation of its project
+    /// fail closed.
+    fn policy_effect(
+        &self,
+        text: &str,
+        stated: Option<PolicyEffect>,
+    ) -> Result<PolicyEffect, AuthorizationError> {
+        self.cedar.policy_effect(text, stated).map_err(|e| match e {
+            PolicyEffectError::InvalidPolicy(_) => {
+                invalid_field("policy_text", "not a valid Cedar policy")
+            }
+            PolicyEffectError::Contradicts(_) => invalid_field("effect", e.to_string()),
+        })
     }
 
     /// Refuse a scope whose project or protected resource does not exist: a
@@ -1474,15 +1481,13 @@ impl Authorization {
             if req.policy_text.is_empty() {
                 return Err(AuthorizationError::MissingField("policy_text"));
             }
-            self.check_policy_text(&req.policy_text)?;
+            let effect = self.policy_effect(
+                &req.policy_text,
+                stated_policy_effect(req.effect, "effect")?,
+            )?;
             self.check_scope_target(scope).await?;
 
-            let mut policy = CedarPolicy::new(
-                scope,
-                &req.name,
-                &req.policy_text,
-                policy_effect(req.effect),
-            );
+            let mut policy = CedarPolicy::new(scope, &req.name, &req.policy_text, effect);
             policy.description = req.description.clone();
             policy.enabled = req.enabled;
 
@@ -1544,11 +1549,11 @@ impl Authorization {
                 policy.description = Some(desc);
             }
             if let Some(text) = req.policy_text.clone() {
-                self.check_policy_text(&text)?;
                 policy.policy_text = text;
             }
-            if let Some(effect) = req.effect {
-                policy.effect = policy_effect(effect);
+            if req.policy_text.is_some() || req.effect.is_some() {
+                let stated = stated_policy_effect(req.effect.unwrap_or_default(), "effect")?;
+                policy.effect = self.policy_effect(&policy.policy_text, stated)?;
             }
             if let Some(enabled) = req.enabled {
                 policy.enabled = enabled;
@@ -1749,12 +1754,18 @@ impl Authorization {
                 Some(Change::CreatePolicy(cp)) => ProposedChange::CreatePolicy {
                     name: cp.name.clone(),
                     policy_text: cp.policy_text.clone(),
-                    effect: policy_effect(cp.effect),
+                    effect: stated_policy_effect(
+                        cp.effect,
+                        "proposed_changes.create_policy.effect",
+                    )?,
                 },
                 Some(Change::UpdatePolicy(up)) => ProposedChange::UpdatePolicy {
                     id: wire_id(up.id.as_ref(), "proposed_changes.update_policy.id")?,
                     policy_text: up.policy_text.clone(),
-                    effect: up.effect.map(policy_effect),
+                    effect: stated_policy_effect(
+                        up.effect.unwrap_or_default(),
+                        "proposed_changes.update_policy.effect",
+                    )?,
                     enabled: up.enabled,
                 },
                 Some(Change::DeletePolicyId(id)) => ProposedChange::DeletePolicy {
