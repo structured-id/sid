@@ -9,8 +9,8 @@ use jiff::{SignedDuration, Timestamp, Unit};
 use sid_core::Error as SidError;
 use sid_core::models::{
     Application, ApplicationId, IssuerAuthority, IssuerHandle, IssuerId, IssuerSigningKey,
-    OAuth2Client, OidcIssuer, Project, ProjectId, ProtectedResource, ResourceAccess, ResourceId,
-    ResourceIndicator, ResourceState,
+    OAuth2Client, OidcIssuer, OperationCompletion, OperationKey, Project, ProjectId,
+    ProtectedResource, ResourceAccess, ResourceId, ResourceIndicator, ResourceState,
 };
 use sid_plugin::storage::StorageBackend;
 use uuid::Uuid;
@@ -891,6 +891,214 @@ pub async fn test_resource_access(backend: &dyn StorageBackend) {
     );
 }
 
+/// A client holding `scopes` at a new API resource.
+async fn granted_access(backend: &dyn StorageBackend, scopes: &[&str]) -> ResourceAccess {
+    let issuer = instance_issuer(backend).await;
+    let project = system_project(backend).await;
+    let app = application(project, "API");
+    let api = resource(&app, issuer);
+    backend
+        .create_application(&app, None, Some(&api), test_audit())
+        .await
+        .unwrap();
+    let client = client_of(&application(project, "Caller"));
+    store_client(backend, &client, test_audit()).await.unwrap();
+    let granted = access(&client, &api, scopes);
+    backend
+        .set_resource_access(&granted, test_audit())
+        .await
+        .unwrap();
+    granted
+}
+
+async fn stored_access(
+    backend: &dyn StorageBackend,
+    of: &ResourceAccess,
+) -> Option<ResourceAccess> {
+    backend
+        .resource_access(&of.client_id, of.resource_id)
+        .await
+        .unwrap()
+}
+
+fn scopes(names: &[&str]) -> Vec<String> {
+    names.iter().map(|s| (*s).to_owned()).collect()
+}
+
+/// The scopes of an access are replaced only while it allows the expected
+/// ones: a changed or removed access stands, and a completed replacement is
+/// not made again once the earlier scopes were put back.
+pub async fn test_resource_access_scopes_replaced_while_expected(backend: &dyn StorageBackend) {
+    let namespace = format!("installation:{}", Uuid::now_v7());
+    let keyed = |key: &OperationKey| {
+        test_audit().with_operation(OperationCompletion::new(
+            &namespace,
+            key.clone(),
+            "conformance/replace_access",
+            b"inputs",
+            Vec::new(),
+        ))
+    };
+    let operation = || OperationKey::parse(&Uuid::new_v4().to_string()).unwrap();
+    let before = scopes(&["orders.write", "orders.read"]);
+    let after = scopes(&["orders.read"]);
+    let granted = granted_access(backend, &["orders.read", "orders.write"]).await;
+    let replace = |expected: Vec<String>, to: Vec<String>, key: OperationKey| {
+        let (client, resource, ctx) = (granted.client_id.clone(), granted.resource_id, keyed(&key));
+        async move {
+            backend
+                .replace_resource_access_scopes(&client, resource, &expected, &to, ctx)
+                .await
+        }
+    };
+
+    // Other scopes than the expected ones, fewer or more, stand and leave no
+    // completion.
+    let refused = operation();
+    for expected in [
+        scopes(&["orders.read"]),
+        scopes(&["orders.read", "orders.write", "orders.delete"]),
+    ] {
+        assert!(
+            !replace(expected, after.clone(), refused.clone())
+                .await
+                .unwrap()
+        );
+    }
+    assert_eq!(
+        stored_access(backend, &granted).await,
+        Some(granted.clone())
+    );
+    assert!(
+        backend
+            .get_operation_result(&namespace, &refused)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // The expected scopes are a set: their order does not matter. The
+    // creation time is kept and the completion commits with the change.
+    let applied = operation();
+    assert!(
+        replace(before.clone(), after.clone(), applied.clone())
+            .await
+            .unwrap()
+    );
+    let changed = ResourceAccess {
+        scopes: after.clone(),
+        ..granted.clone()
+    };
+    assert_eq!(stored_access(backend, &granted).await, Some(changed));
+    assert!(
+        backend
+            .get_operation_result(&namespace, &applied)
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    // The earlier scopes put back stand: the completed replacement answers
+    // as completed and changes nothing.
+    backend
+        .set_resource_access(&granted, test_audit())
+        .await
+        .unwrap();
+    let repeated = replace(before.clone(), after.clone(), applied).await;
+    assert!(
+        matches!(repeated, Err(SidError::OperationCompleted(_))),
+        "{repeated:?}"
+    );
+    assert_eq!(
+        stored_access(backend, &granted).await,
+        Some(granted.clone())
+    );
+
+    // A removed access is not created again.
+    backend
+        .remove_resource_access(&granted.client_id, granted.resource_id, test_audit())
+        .await
+        .unwrap();
+    let removed = operation();
+    assert!(!replace(before, after, removed.clone()).await.unwrap());
+    assert_eq!(stored_access(backend, &granted).await, None);
+    assert!(
+        backend
+            .get_operation_result(&namespace, &removed)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+/// Two replacements from one expected set: one applies, the other finds it
+/// changed.
+pub async fn test_concurrent_scope_replacements_apply_once(backend: &dyn StorageBackend) {
+    let granted = granted_access(backend, &["orders.read"]).await;
+    let expected = scopes(&["orders.read"]);
+    let (first, second) = (
+        scopes(&["orders.read", "orders.write"]),
+        scopes(&["orders.write"]),
+    );
+    let (a, b) = tokio::join!(
+        backend.replace_resource_access_scopes(
+            &granted.client_id,
+            granted.resource_id,
+            &expected,
+            &first,
+            test_audit(),
+        ),
+        backend.replace_resource_access_scopes(
+            &granted.client_id,
+            granted.resource_id,
+            &expected,
+            &second,
+            test_audit(),
+        ),
+    );
+    let (a, b) = (a.unwrap(), b.unwrap());
+    assert!(a != b, "both or neither applied: {a} {b}");
+    let stored = stored_access(backend, &granted).await.unwrap();
+    assert_eq!(stored.scopes, if a { first } else { second });
+}
+
+/// A removal racing a replacement always ends with no access, and the
+/// replacement reports, and records, only a change it made.
+pub async fn test_scope_replacement_races_removal(backend: &dyn StorageBackend) {
+    let granted = granted_access(backend, &["orders.read"]).await;
+    let namespace = format!("installation:{}", Uuid::now_v7());
+    let key = OperationKey::parse(&Uuid::new_v4().to_string()).unwrap();
+    let (expected, wider) = (
+        scopes(&["orders.read"]),
+        scopes(&["orders.read", "orders.write"]),
+    );
+    let (replaced, removed) = tokio::join!(
+        backend.replace_resource_access_scopes(
+            &granted.client_id,
+            granted.resource_id,
+            &expected,
+            &wider,
+            test_audit().with_operation(OperationCompletion::new(
+                &namespace,
+                key.clone(),
+                "conformance/replace_access",
+                b"inputs",
+                Vec::new(),
+            )),
+        ),
+        backend.remove_resource_access(&granted.client_id, granted.resource_id, test_audit()),
+    );
+    let replaced = replaced.unwrap();
+    assert!(removed.unwrap());
+    assert_eq!(stored_access(backend, &granted).await, None);
+    let recorded = backend
+        .get_operation_result(&namespace, &key)
+        .await
+        .unwrap()
+        .is_some();
+    assert_eq!(recorded, replaced);
+}
+
 /// A machine user is a client too: it is given access by its client id,
 /// listed with the resource's other clients, and loses the access with its
 /// own deletion.
@@ -970,6 +1178,31 @@ pub async fn test_machine_user_resource_access(backend: &dyn StorageBackend) {
             .unwrap()
             .scopes,
         wider.scopes
+    );
+
+    // Replacing them while they are as expected works for a machine user
+    // too, and leaves the other client's access to the resource alone.
+    assert!(
+        backend
+            .replace_resource_access_scopes(
+                &ci.client_id,
+                api.id,
+                &wider.scopes,
+                &granted.scopes,
+                test_audit(),
+            )
+            .await
+            .unwrap()
+    );
+    assert_eq!(stored_access(backend, &granted).await, Some(granted));
+    assert_eq!(
+        backend
+            .resource_access(&web.client_id, api.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .scopes,
+        scopes(&["orders.write"])
     );
 
     // Deleting the machine user ends its access and only its access.

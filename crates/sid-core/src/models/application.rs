@@ -229,6 +229,13 @@ impl ResourceAccess {
             .cloned()
             .collect()
     }
+
+    /// Whether this access allows exactly `scopes`, in any order: a scope
+    /// list is a set (RFC 6749 §3.3).
+    pub fn allows_exactly(&self, scopes: &[String]) -> bool {
+        self.scopes.iter().all(|s| scopes.contains(s))
+            && scopes.iter().all(|s| self.scopes.contains(s))
+    }
 }
 
 #[cfg(test)]

@@ -1573,6 +1573,16 @@ impl sid_plugin::StorageBackend for MockStorage {
     ) -> Result<()> {
         unimplemented!()
     }
+    async fn replace_resource_access_scopes(
+        &self,
+        _: &str,
+        _: sid_core::models::ResourceId,
+        _: &[String],
+        _: &[String],
+        _: MutationContext,
+    ) -> Result<bool> {
+        unimplemented!()
+    }
     async fn remove_resource_access(
         &self,
         _: &str,

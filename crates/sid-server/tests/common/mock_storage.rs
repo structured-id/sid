@@ -4877,6 +4877,25 @@ impl StorageBackend for MockStorage {
         Ok(())
     }
 
+    async fn replace_resource_access_scopes(
+        &self,
+        client_id: &str,
+        resource: ResourceId,
+        expected: &[String],
+        scopes: &[String],
+        ctx: MutationContext,
+    ) -> SidResult<bool> {
+        let mut inner = self.inner.lock().unwrap();
+        let Some(at) = inner.resource_access.iter().position(|a| {
+            a.client_id == client_id && a.resource_id == resource && a.allows_exactly(expected)
+        }) else {
+            return Ok(false);
+        };
+        inner.owe(&ctx)?;
+        inner.resource_access[at].scopes = scopes.to_vec();
+        Ok(true)
+    }
+
     async fn remove_resource_access(
         &self,
         client_id: &str,

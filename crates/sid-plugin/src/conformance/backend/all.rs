@@ -113,6 +113,9 @@ macro_rules! __storage_conformance {
                 test_records_update_from_the_object_they_were_created_with
                 test_resource_update_and_retirement
                 test_resource_access
+                test_resource_access_scopes_replaced_while_expected
+                test_concurrent_scope_replacements_apply_once
+                test_scope_replacement_races_removal
                 test_machine_user_resource_access
                 test_resource_listing_and_import
                 test_client_default_resource
