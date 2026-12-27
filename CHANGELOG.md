@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.128](https://github.com/structured-id/sid/compare/v0.2.127...v0.2.128) - 2026-12-27
+
+### Fixed
+
+- *(authz)* say why a policy text was refused ([#1284](https://github.com/structured-id/sid/pull/1284))
+
 ## [0.2.127](https://github.com/structured-id/sid/compare/v0.2.126...v0.2.127) - 2026-12-27
 
 ### Added
