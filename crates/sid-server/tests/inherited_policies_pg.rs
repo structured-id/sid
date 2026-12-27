@@ -129,8 +129,11 @@ impl Installation {
         resource.id
     }
 
+    /// A new policy, as its administrator reads it back: the store keeps its
+    /// times to the microsecond, the creation answers them finer.
     async fn policy(&self, scope: PolicyScope, text: &str, enabled: bool) -> Policy {
-        self.svc
+        let created = self
+            .svc
             .create_policy(authed(
                 CreatePolicyRequest {
                     scope: Some(scope),
@@ -143,6 +146,13 @@ impl Installation {
             ))
             .await
             .expect("created")
+            .into_inner()
+            .policy
+            .expect("policy");
+        self.svc
+            .get_policy(authed(GetPolicyRequest { id: created.id }, &self.admin))
+            .await
+            .expect("read back")
             .into_inner()
             .policy
             .expect("policy")
