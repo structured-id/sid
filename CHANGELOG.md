@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.123](https://github.com/structured-id/sid/compare/v0.2.122...v0.2.123) - 2026-12-27
+
+### Added
+
+- *(federation)* ask the platform for invitations ([#1269](https://github.com/structured-id/sid/pull/1269))
+
+### Other
+
+- update Cargo.lock dependencies
+
 ## [0.2.122](https://github.com/structured-id/sid/compare/v0.2.121...v0.2.122) - 2026-12-27
 
 ### Added
