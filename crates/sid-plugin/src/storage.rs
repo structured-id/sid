@@ -1005,6 +1005,21 @@ pub trait StorageBackend:
         ctx: MutationContext,
     ) -> Result<()>;
 
+    /// Replace the scopes of the access `client_id` holds at `resource` with
+    /// `scopes`, only while it still allows exactly `expected` (in any
+    /// order). The comparison is part of the write: a change or a removal
+    /// committed since `expected` was read stands. False, writing nothing
+    /// and recording no completion, when the access allows other scopes or
+    /// does not exist; it is never created here.
+    async fn replace_resource_access_scopes(
+        &self,
+        client_id: &str,
+        resource: sid_core::models::ResourceId,
+        expected: &[String],
+        scopes: &[String],
+        ctx: MutationContext,
+    ) -> Result<bool>;
+
     /// Remove a client's access to a resource; false when it had none.
     async fn remove_resource_access(
         &self,

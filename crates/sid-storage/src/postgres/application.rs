@@ -540,6 +540,48 @@ impl PostgresBackend {
         Self::commit(tx).await
     }
 
+    pub(super) async fn replace_resource_access_scopes_impl(
+        &self,
+        client_id: &str,
+        resource: ResourceId,
+        expected: &[String],
+        scopes: &[String],
+        ctx: MutationContext,
+    ) -> SidResult<bool> {
+        let mut tx = self.begin().await?;
+        // The row lock keeps the compared scopes until the commit.
+        let stored = sqlx::query_as::<_, ResourceAccessRow>(
+            "SELECT * FROM resource_access WHERE client_id = $1 AND resource_id = $2 FOR UPDATE",
+        )
+        .bind(client_id)
+        .bind(resource)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(failed("get resource access"))?
+        .map(ResourceAccessRow::into_domain);
+        if !stored.is_some_and(|access| access.allows_exactly(expected)) {
+            return Ok(false);
+        }
+        let machine: bool = sqlx::query_scalar(
+            "UPDATE resource_access SET scopes = $3 WHERE client_id = $1 AND resource_id = $2
+             RETURNING machine_client_id IS NOT NULL",
+        )
+        .bind(client_id)
+        .bind(resource)
+        .bind(scopes.join(" "))
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(failed("replace resource access"))?;
+        let target = if machine {
+            "machine_user"
+        } else {
+            "oauth2_client"
+        };
+        Self::audit_in_tx(&mut tx, &format!("{target}:{client_id}"), ctx).await?;
+        Self::commit(tx).await?;
+        Ok(true)
+    }
+
     pub(super) async fn remove_resource_access_impl(
         &self,
         client_id: &str,

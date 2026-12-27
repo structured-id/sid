@@ -546,6 +546,49 @@ impl SqliteBackend {
         Self::commit_mutation(tx, &format!("{target}:{}", access.client_id), ctx).await
     }
 
+    pub(crate) async fn replace_resource_access_scopes_impl(
+        &self,
+        client_id: &str,
+        resource: ResourceId,
+        expected: &[String],
+        scopes: &[String],
+        ctx: MutationContext,
+    ) -> SidResult<bool> {
+        // The write transaction holds the database lock: the compared scopes
+        // stay until the commit.
+        let mut tx = self.begin_write().await?;
+        let stored =
+            sqlx::query("SELECT * FROM resource_access WHERE client_id = ? AND resource_id = ?")
+                .bind(client_id)
+                .bind(resource)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(storage)?
+                .as_ref()
+                .map(row_to_access)
+                .transpose()?;
+        if !stored.is_some_and(|access| access.allows_exactly(expected)) {
+            return Ok(false);
+        }
+        let machine: bool = sqlx::query_scalar(
+            "UPDATE resource_access SET scopes = ? WHERE client_id = ? AND resource_id = ?
+             RETURNING machine_client_id IS NOT NULL",
+        )
+        .bind(scopes.join(" "))
+        .bind(client_id)
+        .bind(resource)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(storage)?;
+        let target = if machine {
+            "machine_user"
+        } else {
+            "oauth2_client"
+        };
+        Self::commit_mutation(tx, &format!("{target}:{client_id}"), ctx).await?;
+        Ok(true)
+    }
+
     pub(crate) async fn remove_resource_access_impl(
         &self,
         client_id: &str,

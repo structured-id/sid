@@ -4828,6 +4828,18 @@ impl StorageBackend for PostgresBackend {
         self.set_resource_access_impl(access, ctx).await
     }
 
+    async fn replace_resource_access_scopes(
+        &self,
+        client_id: &str,
+        resource: sid_core::models::ResourceId,
+        expected: &[String],
+        scopes: &[String],
+        ctx: MutationContext,
+    ) -> SidResult<bool> {
+        self.replace_resource_access_scopes_impl(client_id, resource, expected, scopes, ctx)
+            .await
+    }
+
     async fn remove_resource_access(
         &self,
         client_id: &str,

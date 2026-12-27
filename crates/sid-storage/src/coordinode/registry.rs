@@ -1868,6 +1868,50 @@ impl CoordinodeBackend {
         .await
     }
 
+    pub(super) async fn replace_resource_access_scopes(
+        &self,
+        client_id: &str,
+        resource_id: ResourceId,
+        expected: &[String],
+        scopes: &[String],
+        ctx: MutationContext,
+    ) -> SidResult<bool> {
+        let (client_id, expected, scopes) =
+            (client_id.to_owned(), expected.to_vec(), scopes.to_vec());
+        self.transaction(move |tx| {
+            let pair = access_key(&client_id, resource_id)?;
+            let rows = tx.run(
+                &format!(
+                    "MATCH (x:SidResourceAccess) WHERE x.pair = $pair
+                     RETURN {ACCESS}, x.client_kind AS kind, id(x) AS node"
+                ),
+                Params::default().with("pair", pair.clone()),
+            )?;
+            let Some(row) = rows.first() else {
+                return Ok(Decision::Abandon(false));
+            };
+            if !access(row)?.allows_exactly(&expected) {
+                return Ok(Decision::Abandon(false));
+            }
+            // Claimed: another change or a removal committed since this read
+            // conflicts, and the comparison runs again on what it left. One
+            // removed already has nothing to replace.
+            if !tx.claim(get_int(row, "node")?)? {
+                return Ok(Decision::Abandon(false));
+            }
+            tx.run(
+                "MATCH (x:SidResourceAccess) WHERE x.pair = $pair SET x.scopes = $scopes",
+                Params::default()
+                    .with("pair", pair)
+                    .with("scopes", texts(&scopes)),
+            )?;
+            let target = get_text(row, "kind")?;
+            finalize(tx, &format!("{target}:{client_id}"), ctx.clone())?;
+            Ok(Decision::Commit(true))
+        })
+        .await
+    }
+
     pub(super) async fn remove_resource_access(
         &self,
         client_id: &str,

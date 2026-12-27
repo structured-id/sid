@@ -155,3 +155,19 @@ fn access_grants_only_scopes_both_allowed_and_supported() {
         vec!["orders.read".to_string()]
     );
 }
+
+#[test]
+fn access_is_compared_as_a_set_of_scopes() {
+    let access = ResourceAccess {
+        client_id: "orders-web".into(),
+        resource_id: ResourceId::generate(),
+        scopes: vec!["a".into(), "b".into()],
+        created_at: Timestamp::now(),
+    };
+    assert!(access.allows_exactly(&["b".into(), "a".into()]));
+    // Fewer, more, other and none are different sets.
+    assert!(!access.allows_exactly(&["a".into()]));
+    assert!(!access.allows_exactly(&["a".into(), "b".into(), "c".into()]));
+    assert!(!access.allows_exactly(&["a".into(), "c".into()]));
+    assert!(!access.allows_exactly(&[]));
+}

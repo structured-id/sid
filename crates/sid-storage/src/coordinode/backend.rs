@@ -1266,6 +1266,20 @@ impl StorageBackend for CoordinodeBackend {
         CoordinodeBackend::set_resource_access(self, access, ctx).await
     }
 
+    async fn replace_resource_access_scopes(
+        &self,
+        client_id: &str,
+        resource: ResourceId,
+        expected: &[String],
+        scopes: &[String],
+        ctx: MutationContext,
+    ) -> Result<bool> {
+        CoordinodeBackend::replace_resource_access_scopes(
+            self, client_id, resource, expected, scopes, ctx,
+        )
+        .await
+    }
+
     async fn remove_resource_access(
         &self,
         client_id: &str,
