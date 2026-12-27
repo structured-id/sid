@@ -29,20 +29,11 @@ pub(crate) fn export_status_to_proto(status: &ExportStatus) -> v1::ExportStatus 
     }
 }
 
-/// `p` with its primary email and phone.
-pub(crate) fn profile_to_proto_with_contacts(
-    p: &Profile,
-    primary_email: Option<&ProfileEmail>,
-    primary_phone: Option<&ProfilePhone>,
-) -> v1::Profile {
-    use sid_core::models::{ProfileStatus, ProfileType, ProfileVisibility};
+/// Where a profile stands, as its message.
+pub fn profile_status_to_proto(status: sid_core::models::ProfileStatus) -> v1::ProfileStatus {
+    use sid_core::models::ProfileStatus;
 
-    let profile_type = match p.profile_type {
-        ProfileType::Personal => v1::ProfileType::Personal,
-        ProfileType::Corporate => v1::ProfileType::Corporate,
-        ProfileType::Federated => v1::ProfileType::Federated,
-    };
-    let status = match p.status {
+    match status {
         ProfileStatus::Active => v1::ProfileStatus::Active,
         ProfileStatus::Provisioned => v1::ProfileStatus::Provisioned,
         ProfileStatus::Suspended => v1::ProfileStatus::Suspended,
@@ -53,6 +44,21 @@ pub(crate) fn profile_to_proto_with_contacts(
         ProfileStatus::LegalHold => v1::ProfileStatus::LegalHold,
         ProfileStatus::Closed => v1::ProfileStatus::Closed,
         ProfileStatus::Purged => v1::ProfileStatus::Purged,
+    }
+}
+
+/// `p` with its primary email and phone.
+pub(crate) fn profile_to_proto_with_contacts(
+    p: &Profile,
+    primary_email: Option<&ProfileEmail>,
+    primary_phone: Option<&ProfilePhone>,
+) -> v1::Profile {
+    use sid_core::models::{ProfileType, ProfileVisibility};
+
+    let profile_type = match p.profile_type {
+        ProfileType::Personal => v1::ProfileType::Personal,
+        ProfileType::Corporate => v1::ProfileType::Corporate,
+        ProfileType::Federated => v1::ProfileType::Federated,
     };
     let visibility = match p.visibility {
         ProfileVisibility::Public => v1::ProfileVisibility::Public,
@@ -74,7 +80,7 @@ pub(crate) fn profile_to_proto_with_contacts(
         honorific_suffix: p.honorific_suffix.clone(),
         formatted_name: p.formatted_name(),
         avatar_url: None,
-        status: status.into(),
+        status: profile_status_to_proto(p.status).into(),
         visibility: visibility.into(),
         created_at: Some(to_timestamp(p.created_at)),
         updated_at: Some(to_timestamp(p.updated_at)),

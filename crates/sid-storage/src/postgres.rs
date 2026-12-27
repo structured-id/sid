@@ -3114,6 +3114,9 @@ impl StorageBackend for PostgresBackend {
     }
 
     async fn profiles_by_ids(&self, ids: &[ProfileId]) -> SidResult<Vec<Profile>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
         let ids: Vec<uuid::Uuid> = ids.iter().map(|p| p.into_uuid()).collect();
         let rows = sqlx::query_as::<_, crate::pg_row::ProfileRow>(
             "SELECT * FROM profiles WHERE id = ANY($1)",
@@ -6633,6 +6636,9 @@ impl StorageBackend for PostgresBackend {
         role_id: RoleId,
         profile_ids: &[ProfileId],
     ) -> SidResult<Vec<RoleAssignment>> {
+        if profile_ids.is_empty() {
+            return Ok(Vec::new());
+        }
         let ids: Vec<uuid::Uuid> = profile_ids.iter().map(|p| p.into_uuid()).collect();
         let rows = sqlx::query_as::<_, crate::pg_row::RoleAssignmentRow>(
             "SELECT * FROM role_assignments WHERE profile_id = ANY($1) AND role_id = $2",

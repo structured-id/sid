@@ -240,6 +240,19 @@ impl CoordinodeBackend {
             .await
     }
 
+    /// [`Self::read`] of the records `keys` name: no keys, no transaction, so
+    /// the answer to an empty batch needs no store.
+    async fn read_for_keys<T, F>(&self, keys: Vec<Value>, mut read: F) -> SidResult<Vec<T>>
+    where
+        T: Send + 'static,
+        F: FnMut(&Statements<'_>, &[Value]) -> SidResult<Vec<T>> + Send + 'static,
+    {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.read(move |tx| read(tx, &keys)).await
+    }
+
     /// Commit `ctx` with whatever `change` wrote in the same transaction:
     /// its audit record on `chain`, its command completion and its owed
     /// work, all of it or none.
@@ -481,6 +494,23 @@ impl Statements<'_> {
 
     pub(super) fn run(&self, query: &str, params: Params) -> SidResult<Vec<Row>> {
         self.execute(query, params, false)
+    }
+
+    /// The rows `query` answers for `keys`, which it names as `$keys`: a
+    /// bounded batch of them per statement, not one statement per key, as on
+    /// a CoordiNode server each statement is a round trip. No statement runs
+    /// for no keys. A key given twice may answer twice.
+    pub(super) fn run_for_keys(&self, query: &str, keys: &[Value]) -> SidResult<Vec<Row>> {
+        /// Keys per statement: bounds the statement's parameters.
+        const BATCH: usize = 1024;
+        let mut rows = Vec::new();
+        for batch in keys.chunks(BATCH) {
+            rows.extend(self.run(
+                query,
+                Params::default().with("keys", Value::Array(batch.to_vec())),
+            )?);
+        }
+        Ok(rows)
     }
 
     /// Run a statement creating a uniquely keyed record this transaction

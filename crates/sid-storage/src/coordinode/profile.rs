@@ -113,6 +113,12 @@ pub(super) fn profile_value(id: ProfileId) -> Value {
     Value::Binary(id.as_bytes().to_vec())
 }
 
+/// The stored form of the profiles `ids` name, each once.
+pub(super) fn distinct(ids: &[ProfileId]) -> Vec<Value> {
+    let ids: std::collections::BTreeSet<ProfileId> = ids.iter().copied().collect();
+    ids.into_iter().map(profile_value).collect()
+}
+
 /// Claim profile `id` for a record this transaction gives it, which its
 /// deletion removes: writing the profile makes a deletion that read the
 /// profile's records before this commit conflict and run again (the foreign
@@ -712,6 +718,23 @@ fn primary<T>(
     rows.first().map(decode).transpose()
 }
 
+/// The primary contacts of `label` the profiles `owners` name have.
+fn primaries<T>(
+    tx: &Statements<'_>,
+    label: &str,
+    fields: &str,
+    owners: &[Value],
+    decode: fn(&Row) -> SidResult<T>,
+) -> SidResult<Vec<T>> {
+    tx.run_for_keys(
+        &format!("MATCH (c:{label}) WHERE c.primary_of IN $keys RETURN {fields}"),
+        owners,
+    )?
+    .iter()
+    .map(decode)
+    .collect()
+}
+
 /// The claim values of Profile `profile` read in `tx`, with the profile
 /// node and its primary contact nodes written in `tx` too: a change of any
 /// of them committed by another transaction then conflicts with this one,
@@ -796,16 +819,15 @@ impl CoordinodeBackend {
         self.read(move |tx| get(tx, id)).await
     }
 
-    /// One read transaction for the whole batch: each lookup is an index
-    /// access of the embedded store.
     pub(super) async fn profiles_by_ids(&self, ids: &[ProfileId]) -> SidResult<Vec<Profile>> {
-        let ids: std::collections::BTreeSet<ProfileId> = ids.iter().copied().collect();
-        self.read(move |tx| {
-            let mut found = Vec::with_capacity(ids.len());
-            for id in &ids {
-                found.extend(get(tx, *id)?);
-            }
-            Ok(found)
+        self.read_for_keys(distinct(ids), |tx, ids| {
+            tx.run_for_keys(
+                &format!("MATCH (p:SidProfile) WHERE p.id IN $keys RETURN {PROFILE}"),
+                ids,
+            )?
+            .iter()
+            .map(profile)
+            .collect()
         })
         .await
     }
@@ -1001,19 +1023,12 @@ impl CoordinodeBackend {
             .await
     }
 
-    /// One read transaction for the whole page: each lookup is an index
-    /// access of the embedded store.
     pub(super) async fn primary_profile_phones(
         &self,
         owners: &[ProfileId],
     ) -> SidResult<Vec<ProfilePhone>> {
-        let owners = owners.to_vec();
-        self.read(move |tx| {
-            let mut found = Vec::new();
-            for owner in &owners {
-                found.extend(primary(tx, "SidPhone", PHONE, *owner, phone)?);
-            }
-            Ok(found)
+        self.read_for_keys(distinct(owners), |tx, owners| {
+            primaries(tx, "SidPhone", PHONE, owners, phone)
         })
         .await
     }
@@ -1127,19 +1142,12 @@ impl CoordinodeBackend {
             .await
     }
 
-    /// One read transaction for the whole page: each lookup is an index
-    /// access of the embedded store.
     pub(super) async fn primary_profile_emails(
         &self,
         owners: &[ProfileId],
     ) -> SidResult<Vec<ProfileEmail>> {
-        let owners = owners.to_vec();
-        self.read(move |tx| {
-            let mut found = Vec::new();
-            for owner in &owners {
-                found.extend(primary(tx, "SidEmail", EMAIL, *owner, email)?);
-            }
-            Ok(found)
+        self.read_for_keys(distinct(owners), |tx, owners| {
+            primaries(tx, "SidEmail", EMAIL, owners, email)
         })
         .await
     }
