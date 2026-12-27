@@ -230,19 +230,31 @@ pub(super) fn stated_policy_effect(
     }
 }
 
+fn policy_effect_to_proto(effect: DomainPolicyEffect) -> PolicyEffect {
+    match effect {
+        DomainPolicyEffect::Permit => PolicyEffect::Permit,
+        DomainPolicyEffect::Forbid => PolicyEffect::Forbid,
+    }
+}
+
+/// A wider scope's policy as a reader of a narrower one sees it.
+pub(super) fn inherited_policy_to_proto(p: &CedarPolicy) -> InheritedPolicy {
+    InheritedPolicy {
+        scope: Some(policy_scope_to_proto(p.scope)),
+        effect: policy_effect_to_proto(p.effect).into(),
+        enabled: p.enabled,
+        revision: p.revision,
+    }
+}
+
 pub(super) fn policy_to_proto(p: &CedarPolicy) -> Policy {
-    let effect = if p.effect == DomainPolicyEffect::Permit {
-        sid_proto::sid::v1::PolicyEffect::Permit
-    } else {
-        sid_proto::sid::v1::PolicyEffect::Forbid
-    };
     Policy {
         id: Some(p.id.into()),
         scope: Some(policy_scope_to_proto(p.scope)),
         name: p.name.clone(),
         description: p.description.clone(),
         policy_text: p.policy_text.clone(),
-        effect: effect.into(),
+        effect: policy_effect_to_proto(p.effect).into(),
         enabled: p.enabled,
         created_at: Some(to_timestamp(p.created_at)),
         updated_at: Some(to_timestamp(p.updated_at)),

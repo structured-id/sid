@@ -118,6 +118,40 @@ pub async fn own_pg_installation() -> (
     (Arc::new(installation.backend().clone()), installation)
 }
 
+/// The installation organization's local issuer, provisioned in `storage`.
+pub async fn installation_issuer(storage: &dyn StorageBackend) -> sid_core::models::OidcIssuer {
+    use sid_core::models::{
+        AuditEntry, IssuerAuthority, IssuerHandle, IssuerId, IssuerPublicKey, IssuerSigningKey,
+        OidcIssuer,
+    };
+    let org = sid_authn::instance_org::ensure(storage).await.unwrap();
+    let now = Timestamp::from_millisecond(Timestamp::now().as_millisecond()).unwrap();
+    let handle = IssuerHandle::generate();
+    let issuer = OidcIssuer {
+        id: IssuerId::generate(),
+        canonical_url: format!("https://sid.example.com/i/{handle}"),
+        handle,
+        authority: IssuerAuthority::Local,
+        recipient_org: org.id,
+        created_at: now,
+    };
+    let key = IssuerSigningKey {
+        issuer_id: issuer.id,
+        generation: 1,
+        key_id: "kid".into(),
+        public_key: IssuerPublicKey::Ed25519([1; 32]),
+        sealed_private_key: vec![1],
+        created_at: now,
+        published_at: Some(now),
+        activated_at: Some(now),
+    };
+    storage
+        .insert_oidc_issuer(&issuer, &[key], AuditEntry::system("test", "issuer").into())
+        .await
+        .unwrap();
+    issuer
+}
+
 /// A new command's operation context: a fresh key under the adopted period.
 pub fn new_operation_context() -> sid_core::models::OperationContext {
     let period = *OPERATION_PERIOD.get_or_init(|| sid_core::models::OperationPeriod::new(1));

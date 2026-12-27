@@ -226,7 +226,30 @@ impl<S: StorageBackend + ?Sized> CeAuthzEngine<S> {
         &self,
         resource: &str,
     ) -> Result<ApplicablePolicies, AuthzError> {
-        let scopes = self.scopes_for(Self::target_of(resource)?).await?;
+        self.policies_of(self.scopes_for(Self::target_of(resource)?).await?)
+            .await
+    }
+
+    /// The scopes that apply to a decision on the target `scope` names and
+    /// every policy of them, enabled or not: `scope`'s own and the wider
+    /// ones enforcement applies with it.
+    pub async fn policies_applying_to(
+        &self,
+        scope: PolicyScope,
+    ) -> Result<ApplicablePolicies, AuthzError> {
+        let scopes = match scope {
+            PolicyScope::Installation => vec![PolicyScope::Installation],
+            PolicyScope::Project(id) => self.scopes_for(GrantTarget::Project(id)).await?,
+            PolicyScope::Resource(id) => self.scopes_for(GrantTarget::Resource(id)).await?,
+        };
+        self.policies_of(scopes).await
+    }
+
+    /// `scopes` with every policy of them, enabled or not.
+    async fn policies_of(
+        &self,
+        scopes: Vec<PolicyScope>,
+    ) -> Result<ApplicablePolicies, AuthzError> {
         let mut policies = Vec::new();
         for scope in &scopes {
             policies.extend(
