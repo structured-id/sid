@@ -150,6 +150,8 @@ halo2_proofs = { workspace = true }
 rand = { workspace = true }
 # Refresh claims and their holds are tested on a paused clock.
 tokio = { workspace = true, features = ["test-util"] }
+# Makes one table of the test store unreadable for a while.
+sqlx = { workspace = true, features = ["runtime-tokio", "sqlite"] }
 # The password operation's tests store to a file.
 tempfile = "3"
 criterion = { version = "0.8", features = ["html_reports"] }
