@@ -4858,6 +4858,31 @@ pub async fn test_profile_phone_roundtrip(backend: &dyn StorageBackend) {
     assert!(backend.get_profile_phone(phone.id).await.unwrap().is_none());
 }
 
+/// Profiles read by a list of ids are the ones named, each as its own read
+/// answers it and once however often it is named; an unknown id is absent and
+/// a profile not named never appears.
+pub async fn test_profiles_by_ids(backend: &dyn StorageBackend) {
+    let first = create_test_profile("ids_first");
+    let second = create_test_profile("ids_second");
+    let not_named = create_test_profile("ids_other");
+    for p in [&first, &second, &not_named] {
+        backend.create_profile(p, test_audit()).await.unwrap();
+    }
+
+    let mut found = backend
+        .profiles_by_ids(&[second.id, ProfileId::generate(), first.id, second.id])
+        .await
+        .unwrap();
+    found.sort_by_key(|p| p.id);
+    let mut expected = vec![
+        backend.get_profile(first.id).await.unwrap().unwrap(),
+        backend.get_profile(second.id).await.unwrap().unwrap(),
+    ];
+    expected.sort_by_key(|p| p.id);
+    assert_eq!(found, expected);
+    assert!(backend.profiles_by_ids(&[]).await.unwrap().is_empty());
+}
+
 /// A page's primary contacts in one batch: each named profile's primary
 /// email and phone, nothing for a profile without one, never a secondary
 /// contact, never a profile not named.

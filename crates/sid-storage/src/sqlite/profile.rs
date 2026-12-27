@@ -407,6 +407,29 @@ impl SqliteBackend {
         row.as_ref().map(row_to_profile).transpose()
     }
 
+    /// One query per bounded run of ids, not one per profile.
+    pub(crate) async fn profiles_by_ids_impl(&self, ids: &[ProfileId]) -> SidResult<Vec<Profile>> {
+        let ids = super::rbac::each_once(ids);
+        let mut profiles = Vec::with_capacity(ids.len());
+        for run in ids.chunks(super::rbac::IN_LIST_CHUNK) {
+            let list = super::rbac::placeholders(run.len());
+            let mut read = sqlx::query(sqlx::AssertSqlSafe(format!(
+                "SELECT * FROM profiles WHERE id IN ({list})"
+            )));
+            for id in run {
+                read = read.bind(*id);
+            }
+            let rows = read
+                .fetch_all(&self.pool)
+                .await
+                .map_err(|e| SidError::Storage(format!("read profiles by id: {e}")))?;
+            for row in &rows {
+                profiles.push(row_to_profile(row)?);
+            }
+        }
+        Ok(profiles)
+    }
+
     /// Profile `id` with its primary contacts, from one read transaction:
     /// SQLite keeps its snapshot from the first read to the end of the
     /// transaction (SQLite, Isolation In SQLite: WAL readers).

@@ -4,6 +4,8 @@
 //! Pure evaluation functions for enrollment policy — determines whether
 //! a self-registration attempt should proceed based on the configured mode.
 
+use core::num::NonZeroU32;
+
 use crate::models::security_policy::{EnrollmentMode, EnrollmentPolicy};
 
 /// Result of enrollment evaluation.
@@ -101,6 +103,13 @@ pub fn evaluate_enrollment(
             }
         }
     }
+}
+
+/// When something issued at `now` for `hours` expires; `None` when that time
+/// cannot be represented.
+pub fn expiry_after(now: jiff::Timestamp, hours: NonZeroU32) -> Option<jiff::Timestamp> {
+    jiff::SignedDuration::try_from_hours(i64::from(hours.get()))
+        .and_then(|lifetime| now.checked_add(lifetime).ok())
 }
 
 /// Extract domain from email address.

@@ -2280,6 +2280,35 @@ async fn test_commit_survives_restart() {
     common::restart::test_commit_survives_restart(setup).await;
 }
 
+/// A batch read naming no profile answers nothing without the database,
+/// whose pool is closed here: a read naming one fails.
+/// Bug prevented: an empty batch ran its query, so a caller with nothing to
+/// read failed on an unavailable database.
+#[tokio::test]
+async fn an_empty_batch_needs_no_database() {
+    use sid_core::models::{ProfileId, RoleId};
+
+    let backend = PostgresBackend::new(&database_url(), None)
+        .await
+        .expect("the test database");
+    backend.pool().close().await;
+
+    assert!(
+        backend
+            .profiles_by_ids(&[ProfileId::generate()])
+            .await
+            .is_err()
+    );
+    assert_eq!(backend.profiles_by_ids(&[]).await.unwrap(), []);
+    assert!(
+        backend
+            .role_assignments_of_profiles(RoleId::generate(), &[])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
 // ─── Instance namespaces (two schemas, each served by a login role of its own) ───
 
 /// An instance whose schema is owned by a login role that holds no right on

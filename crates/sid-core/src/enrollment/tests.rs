@@ -13,6 +13,18 @@ fn make_policy(mode: EnrollmentMode, domains: Vec<String>) -> EnrollmentPolicy {
     }
 }
 
+// The end is exactly the hours after the issue, and one no time can hold is
+// told apart instead of panicking.
+#[test]
+fn an_expiry_is_the_hours_after_the_issue() {
+    let now = jiff::Timestamp::now();
+    assert_eq!(
+        expiry_after(now, NonZeroU32::MIN),
+        Some(now + jiff::SignedDuration::from_hours(1))
+    );
+    assert_eq!(expiry_after(now, NonZeroU32::MAX), None);
+}
+
 // ── Open mode ──
 
 #[test]

@@ -118,6 +118,10 @@ pub trait StorageBackend:
     /// Get a profile by ID.
     async fn get_profile(&self, id: ProfileId) -> Result<Option<Profile>>;
 
+    /// The profiles of `ids`, read in one batch, not one read per profile. An
+    /// unknown id is absent, a repeated one answered once. Order unspecified.
+    async fn profiles_by_ids(&self, ids: &[ProfileId]) -> Result<Vec<Profile>>;
+
     /// Profile `id` with its primary email and phone, all read from one
     /// consistent state of the store: a concurrent edit of the names and a
     /// contact is seen whole or not at all, never as a mix of versions.
@@ -1660,6 +1664,15 @@ pub trait StorageBackend:
 
     /// List the assignments of the role `role_id`, whatever principal holds them.
     async fn list_role_assignments_for_role(&self, role_id: RoleId) -> Result<Vec<RoleAssignment>>;
+
+    /// The assignments of `role_id` made to `profile_ids` themselves, expired
+    /// ones included, read in one batch, not one read per profile. What a
+    /// profile holds through a group is not among them. Order unspecified.
+    async fn role_assignments_of_profiles(
+        &self,
+        role_id: RoleId,
+        profile_ids: &[ProfileId],
+    ) -> Result<Vec<RoleAssignment>>;
 
     /// List role assignments expiring within the given number of hours (or already expired).
     async fn list_expiring_role_assignments(

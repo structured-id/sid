@@ -171,6 +171,68 @@ async fn finish(backend: CoordinodeBackend, outcome: Result<(), tokio::task::Joi
 // The complete storage contract, one test per scenario.
 sid_plugin::storage_conformance!(setup, finish);
 
+/// The test server behind a local relay: its endpoint, and the task that
+/// carries the connections, whose end cuts the server off.
+async fn relayed() -> (String, tokio::task::JoinHandle<()>) {
+    let server = endpoint()
+        .split_once("://")
+        .expect("the test server's endpoint is a URL")
+        .1
+        .trim_end_matches('/')
+        .to_owned();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a local port");
+    let address = listener.local_addr().unwrap();
+    let relay = tokio::spawn(async move {
+        // Dropped with the task, and every connection with it.
+        let mut connections = tokio::task::JoinSet::new();
+        while let Ok((mut near, _)) = listener.accept().await {
+            let server = server.clone();
+            connections.spawn(async move {
+                if let Ok(mut far) = tokio::net::TcpStream::connect(server).await {
+                    let _closed = tokio::io::copy_bidirectional(&mut near, &mut far).await;
+                }
+            });
+        }
+    });
+    (format!("http://{address}"), relay)
+}
+
+/// A batch read naming no profile answers nothing without the server, which
+/// is cut off here: a read naming one fails.
+/// Bug prevented: an empty batch opened a transaction, so a caller with
+/// nothing to read failed on an unavailable server.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_empty_batch_needs_no_server() {
+    use sid_core::models::{ProfileId, RoleId};
+    use sid_plugin::StorageBackend;
+
+    let namespace = provisioned().await;
+    let (endpoint, relay) = relayed().await;
+    let backend = CoordinodeBackend::connect(&endpoint, &namespace)
+        .await
+        .expect("SID's storage through the relay");
+    relay.abort();
+    assert!(relay.await.unwrap_err().is_cancelled());
+
+    let backend: &dyn StorageBackend = &backend;
+    assert!(
+        backend
+            .profiles_by_ids(&[ProfileId::generate()])
+            .await
+            .is_err()
+    );
+    assert_eq!(backend.profiles_by_ids(&[]).await.unwrap(), []);
+    assert!(
+        backend
+            .role_assignments_of_profiles(RoleId::generate(), &[])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
 /// A second process opens SID's storage in a namespace that already holds
 /// it: the schema it publishes is the one in force, and opening succeeds
 /// again rather than failing on its own earlier declaration.

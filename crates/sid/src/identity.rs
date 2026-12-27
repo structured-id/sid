@@ -44,6 +44,7 @@ use crate::wire::{FieldError, to_timestamp, wire_id};
 
 mod view;
 
+pub use view::profile_status_to_proto;
 use view::{
     administered_profile, credential_to_proto, device_to_proto, export_status_to_proto,
     principal_to_proto, profile_to_proto_with_contacts,

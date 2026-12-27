@@ -11,6 +11,8 @@
 //! conflicts with a concurrent change of it. What a fence names that still
 //! exists (its basis assignment, a membership) is held for the commit.
 
+use std::collections::{BTreeSet, HashMap};
+
 use coordinode_core::graph::types::Value;
 use jiff::Timestamp;
 use sid_core::models::{
@@ -609,7 +611,7 @@ fn parsed_set<T: Ord>(
     row: &Row,
     name: &str,
     parse: fn(&str) -> Option<T>,
-) -> SidResult<std::collections::BTreeSet<T>> {
+) -> SidResult<BTreeSet<T>> {
     opt_texts(row, name)?
         .unwrap_or_default()
         .iter()
@@ -617,20 +619,41 @@ fn parsed_set<T: Ord>(
         .collect()
 }
 
-/// The assignment `row` holds, its envelope's roles read in `tx`.
-fn assignment(tx: &Statements<'_>, row: &Row) -> SidResult<RoleAssignment> {
+/// The assignments `rows` hold, the roles of all their envelopes read in
+/// `tx` together.
+fn assignments(tx: &Statements<'_>, rows: &[Row]) -> SidResult<Vec<RoleAssignment>> {
+    let mut administering = Vec::new();
+    for row in rows {
+        if get_bool(row, "administers")? {
+            let assignment_id = id(row, "id", RoleAssignmentId::from_slice)?;
+            administering.push(bin(assignment_id.as_bytes()));
+        }
+    }
+    let mut roles: HashMap<RoleAssignmentId, BTreeSet<RoleId>> =
+        HashMap::with_capacity(administering.len());
+    for row in &tx.run_for_keys(
+        "MATCH (e:SidAdminRole) WHERE e.assignment_id IN $keys
+         RETURN e.assignment_id AS assignment_id, e.role_id AS role_id",
+        &administering,
+    )? {
+        roles
+            .entry(id(row, "assignment_id", RoleAssignmentId::from_slice)?)
+            .or_default()
+            .insert(id(row, "role_id", RoleId::from_slice)?);
+    }
+    rows.iter().map(|row| assignment(row, &mut roles)).collect()
+}
+
+/// The assignment `row` holds, its envelope's roles taken from `roles`.
+fn assignment(
+    row: &Row,
+    roles: &mut HashMap<RoleAssignmentId, BTreeSet<RoleId>>,
+) -> SidResult<RoleAssignment> {
     let assignment_id = id(row, "id", RoleAssignmentId::from_slice)?;
     let admin = if get_bool(row, "administers")? {
-        let rows = tx.run(
-            "MATCH (e:SidAdminRole) WHERE e.assignment_id = $id RETURN e.role_id AS role_id",
-            Params::default().with("id", bin(assignment_id.as_bytes())),
-        )?;
         Some(AdminEnvelope {
             operations: parsed_set(row, "admin_operations", AdminOperation::parse)?,
-            roles: rows
-                .iter()
-                .map(|r| id(r, "role_id", RoleId::from_slice))
-                .collect::<SidResult<_>>()?,
+            roles: roles.remove(&assignment_id).unwrap_or_default(),
             permission_ceiling: opt_texts(row, "admin_ceiling")?
                 .unwrap_or_default()
                 .into_iter()
@@ -677,7 +700,7 @@ fn get_assignment(
         &format!("MATCH (a:SidRoleAssignment) WHERE a.id = $id RETURN {ASSIGNMENT}"),
         Params::default().with("id", bin(assignment_id.as_bytes())),
     )?;
-    rows.first().map(|row| assignment(tx, row)).transpose()
+    Ok(assignments(tx, &rows)?.pop())
 }
 
 /// The assignments `filter` (over `a`, with its `$value`) selects.
@@ -690,7 +713,7 @@ fn assignments_where(
         &format!("MATCH (a:SidRoleAssignment) WHERE {filter} RETURN {ASSIGNMENT}"),
         Params::default().with("value", value),
     )?;
-    rows.iter().map(|row| assignment(tx, row)).collect()
+    assignments(tx, &rows)
 }
 
 /// Write what removing or adding an assignment of `principal` to `role_id`
@@ -1226,12 +1249,8 @@ pub(super) fn check_authority(tx: &Statements<'_>, basis: &AuthorityBasis) -> Si
 fn check_assignment_fence(tx: &Statements<'_>, fence: &AssignmentFence) -> SidResult<()> {
     check_authority(tx, &fence.basis)?;
     let (role_id, checked) = &fence.role;
-    let same = get_role(tx, *role_id)?.is_some_and(|r| {
-        r.permissions
-            .into_iter()
-            .collect::<std::collections::BTreeSet<_>>()
-            == *checked
-    });
+    let same = get_role(tx, *role_id)?
+        .is_some_and(|r| r.permissions.into_iter().collect::<BTreeSet<_>>() == *checked);
     if !same {
         return Err(SidError::Fenced(
             "the role's permissions changed since it was checked".into(),
@@ -1434,29 +1453,18 @@ impl CoordinodeBackend {
         self.read(move |tx| get_role(tx, role_id)).await
     }
 
-    /// The stored roles among `ids`, read a bounded batch of ids per
-    /// statement rather than one statement per id: on a CoordiNode server
-    /// each statement is a round trip, and an assignment check reads the
-    /// roles of many grants at once.
+    /// The stored roles among `ids`: an assignment check reads the roles of
+    /// many grants at once.
     pub(super) async fn get_roles(&self, ids: &[RoleId]) -> SidResult<Vec<Role>> {
-        /// Ids per statement: bounds the statement's parameters.
-        const BATCH: usize = 1024;
-        let ids = ids.to_vec();
-        self.read(move |tx| {
-            let mut found = Vec::new();
-            for batch in ids.chunks(BATCH) {
-                let rows = tx.run(
-                    &format!("MATCH (r:SidRole) WHERE r.id IN $ids RETURN {ROLE}"),
-                    Params::default().with(
-                        "ids",
-                        Value::Array(batch.iter().map(|id| bin(id.as_bytes())).collect()),
-                    ),
-                )?;
-                for row in &rows {
-                    found.push(role(row)?);
-                }
-            }
-            Ok(found)
+        let ids = ids.iter().map(|id| bin(id.as_bytes())).collect();
+        self.read_for_keys(ids, |tx, ids| {
+            tx.run_for_keys(
+                &format!("MATCH (r:SidRole) WHERE r.id IN $keys RETURN {ROLE}"),
+                ids,
+            )?
+            .iter()
+            .map(role)
+            .collect()
         })
         .await
     }
@@ -1954,6 +1962,27 @@ impl CoordinodeBackend {
     ) -> SidResult<Vec<RoleAssignment>> {
         self.list_assignments("a.role_id = $value", bin(role_id.as_bytes()))
             .await
+    }
+
+    pub(super) async fn role_assignments_of_profiles(
+        &self,
+        role_id: RoleId,
+        profiles: &[ProfileId],
+    ) -> SidResult<Vec<RoleAssignment>> {
+        self.read_for_keys(super::profile::distinct(profiles), move |tx, profiles| {
+            let mut rows = tx.run_for_keys(
+                &format!(
+                    "MATCH (a:SidRoleAssignment) WHERE a.profile_id IN $keys RETURN {ASSIGNMENT}"
+                ),
+                profiles,
+            )?;
+            // The role is compared here, so the profile index alone picks
+            // the rows and a role many hold is never read whole.
+            let role = bin(role_id.as_bytes());
+            rows.retain(|row| row.get("role_id") == Some(&role));
+            assignments(tx, &rows)
+        })
+        .await
     }
 
     pub(super) async fn list_expiring_role_assignments(

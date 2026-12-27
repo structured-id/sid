@@ -564,6 +564,15 @@ pub(super) fn placeholders(n: usize) -> String {
     vec!["?"; n].join(", ")
 }
 
+/// `ids` without repeats: one repeated across two runs of [`IN_LIST_CHUNK`]
+/// would be answered by both.
+pub(super) fn each_once(ids: &[ProfileId]) -> Vec<ProfileId> {
+    let mut ids = ids.to_vec();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
 /// Attach to `assignments` their approved ceilings, policy authority and the
 /// envelopes of the administrative ones: a fixed number of reads, whatever
 /// the number of assignments.
@@ -1243,6 +1252,31 @@ impl SqliteBackend {
             .await
             .map_err(|e| SidError::Storage(e.to_string()))?;
         read_assignments(&self.pool, &rows).await
+    }
+
+    /// One query per bounded run of profiles, not one per profile.
+    pub(crate) async fn role_assignments_of_profiles_impl(
+        &self,
+        role_id: RoleId,
+        profile_ids: &[ProfileId],
+    ) -> SidResult<Vec<RoleAssignment>> {
+        let mut assignments = Vec::new();
+        for run in each_once(profile_ids).chunks(IN_LIST_CHUNK) {
+            let list = placeholders(run.len());
+            let mut read = sqlx::query(sqlx::AssertSqlSafe(format!(
+                "SELECT * FROM role_assignments WHERE role_id = ? AND profile_id IN ({list})"
+            )))
+            .bind(role_id);
+            for id in run {
+                read = read.bind(*id);
+            }
+            let rows = read
+                .fetch_all(&self.pool)
+                .await
+                .map_err(|e| SidError::Storage(format!("read profiles' role assignments: {e}")))?;
+            assignments.extend(read_assignments(&self.pool, &rows).await?);
+        }
+        Ok(assignments)
     }
 
     pub(crate) async fn list_expiring_role_assignments_impl(

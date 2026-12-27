@@ -423,6 +423,64 @@ pub async fn test_role_assignments_by_principal(backend: &dyn StorageBackend) {
     );
 }
 
+/// The assignments of one role to several profiles are those profiles' own
+/// ones of that role: not another role's, not another holder's, and not one
+/// a named profile only reaches through its group.
+pub async fn test_role_assignments_of_profiles(backend: &dyn StorageBackend) {
+    use sid_core::models::{Group, GroupMember};
+
+    let role = stored_role(backend).await;
+    let other_role = stored_role(backend).await;
+    let first = assignee(backend).await;
+    let second = assignee(backend).await;
+    let without = assignee(backend).await;
+    let not_named = assignee(backend).await;
+    let group = Group::new(role.project_id, format!("of-{}", Uuid::now_v7().simple()));
+    backend.create_group(&group, test_audit()).await.unwrap();
+    backend
+        .add_to_group(&GroupMember::new(group.id, without), test_audit())
+        .await
+        .unwrap();
+
+    let to =
+        |profile, role_id| RoleAssignment::new(RoleAssignmentPrincipal::Profile(profile), role_id);
+    let of_first = to(first, role.id);
+    let of_second = to(second, role.id);
+    let others = [
+        to(first, other_role.id),
+        to(not_named, role.id),
+        RoleAssignment::new(RoleAssignmentPrincipal::Group(group.id), role.id),
+    ];
+    for a in [&of_first, &of_second].into_iter().chain(&others) {
+        backend
+            .create_role_assignment(a, test_audit())
+            .await
+            .unwrap();
+    }
+
+    let mut found: Vec<_> = backend
+        .role_assignments_of_profiles(role.id, &[first, second, without, first])
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|a| (a.id, a.principal))
+        .collect();
+    found.sort_by_key(|(id, _)| *id);
+    let mut expected = vec![
+        (of_first.id, of_first.principal.clone()),
+        (of_second.id, of_second.principal.clone()),
+    ];
+    expected.sort_by_key(|(id, _)| *id);
+    assert_eq!(found, expected);
+    assert!(
+        backend
+            .role_assignments_of_profiles(role.id, &[])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
 /// A profile holds its own assignments and those of every group it is a
 /// member of, each with its envelope, and no other group's or profile's; a
 /// membership that ends takes its group's assignments with it. Roles read

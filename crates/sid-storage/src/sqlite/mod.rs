@@ -1148,6 +1148,13 @@ impl StorageBackend for SqliteBackend {
         self.get_profile_impl(id).await
     }
 
+    async fn profiles_by_ids(
+        &self,
+        ids: &[sid_core::models::ProfileId],
+    ) -> SidResult<Vec<sid_core::models::Profile>> {
+        self.profiles_by_ids_impl(ids).await
+    }
+
     async fn get_profile_by_username(
         &self,
         username: &str,
@@ -2634,6 +2641,15 @@ impl StorageBackend for SqliteBackend {
         role_id: sid_core::models::RoleId,
     ) -> SidResult<Vec<sid_core::models::RoleAssignment>> {
         self.list_role_assignments_for_role_impl(role_id).await
+    }
+
+    async fn role_assignments_of_profiles(
+        &self,
+        role_id: sid_core::models::RoleId,
+        profile_ids: &[sid_core::models::ProfileId],
+    ) -> SidResult<Vec<sid_core::models::RoleAssignment>> {
+        self.role_assignments_of_profiles_impl(role_id, profile_ids)
+            .await
     }
 
     async fn list_expiring_role_assignments(
