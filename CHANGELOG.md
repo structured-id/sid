@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.125](https://github.com/structured-id/sid/compare/v0.2.124...v0.2.125) - 2026-12-27
+
+### Added
+
+- *(storage)* read several profiles in one batch ([#1275](https://github.com/structured-id/sid/pull/1275))
+
 ## [0.2.124](https://github.com/structured-id/sid/compare/v0.2.123...v0.2.124) - 2026-12-27
 
 ### Fixed
