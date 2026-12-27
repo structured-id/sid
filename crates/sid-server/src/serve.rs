@@ -248,7 +248,7 @@ impl CeServices {
         c.enrollment_svc
             .invite_through(crate::grpc::enrollment_service::PlatformInvitations {
                 site: site.clone(),
-                platform: crate::init::build_platform_invitations()?,
+                platform: crate::init::build_platform_invitations(&c.peers)?,
             });
 
         // Services whose calls outlive a request (event streams) end them
@@ -386,7 +386,7 @@ impl CeServices {
                 ),
             ))
             .await
-            .add(FederatedEntryServiceServer::new(federated_entry(c)?))
+            .add(FederatedEntryServiceServer::new(federated_entry(c)))
             .await
             .add(FederationSiteServiceServer::new(
                 crate::grpc::federation_site_service::FederationSiteServiceImpl::new(
@@ -565,35 +565,30 @@ impl CeServices {
 /// and returns only where `c.auth_svc` lets a sign-in return.
 pub fn federated_entry(
     c: &CeComponents,
-) -> anyhow::Result<crate::grpc::federated_entry_service::FederatedEntryServiceImpl> {
-    use sid_authn::federated_entry::FederatedEntry;
-    let http = sid_plugin::client_builder()
-        .map_err(|e| anyhow::anyhow!("entry connection issuer client: {e}"))?
-        .build()
-        .map_err(|e| anyhow::anyhow!("entry connection issuer client: {e}"))?;
+) -> crate::grpc::federated_entry_service::FederatedEntryServiceImpl {
+    use sid_authn::federated_entry::{EntryIssuers, FederatedEntry};
+    let issuers: std::sync::Arc<dyn EntryIssuers> = std::sync::Arc::new(c.peers.clone());
     let ceremonies: std::sync::Arc<dyn sid_plugin::CeremonyStateStore> = c.storage.clone();
     let keys = c.key_manager.clone();
     let entries: crate::grpc::federated_entry_service::Entries =
         std::sync::Arc::new(move |trusted, issuer| {
             FederatedEntry::new(
                 trusted,
-                http.clone(),
+                issuers.clone(),
                 ceremonies.clone(),
                 keys.clone(),
                 sid_authn::browser_session::BrowserCookie::for_issuer(&issuer.handle),
             )
         });
-    Ok(
-        crate::grpc::federated_entry_service::FederatedEntryServiceImpl::new(
-            entries,
-            c.entry_connections.clone(),
-            c.storage.clone(),
-            c.auth_svc.clone(),
-            c.identities.clone(),
-        )
-        .with_sign_in_page(c.sign_in_page.clone())
-        .with_site(std::sync::Arc::new(crate::init::federation_site(c))),
+    crate::grpc::federated_entry_service::FederatedEntryServiceImpl::new(
+        entries,
+        c.entry_connections.clone(),
+        c.storage.clone(),
+        c.auth_svc.clone(),
+        c.identities.clone(),
     )
+    .with_sign_in_page(c.sign_in_page.clone())
+    .with_site(std::sync::Arc::new(crate::init::federation_site(c)))
 }
 
 /// The URL the SCIM endpoint is served under (its `/scim/v2` paths follow).

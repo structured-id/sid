@@ -14,6 +14,19 @@ pub fn api_method(path: &str) -> Option<&str> {
     method.starts_with('/').then_some(method)
 }
 
+/// The gRPC paths another installation calls an issuer at, below the issuer's
+/// own path (`/i/{handle}/api/...`): what a relying party and a recipient of
+/// its identities ask it. Each request names the issuer too, and must name
+/// the one its path does.
+pub const PEER_METHODS: &[&str] = &[
+    "/sid.v1.authn.OidcProviderService/GetProviderMetadata",
+    "/sid.v1.authn.OidcProviderService/GetJwks",
+    "/sid.v1.authn.AuthService/OAuth2Token",
+    "/sid.v1.federation.ClaimFreshnessService/CheckClaimFreshness",
+    "/sid.v1.federation.PlatformCaService/GetPlatformCas",
+    "/sid.v1.federation.PlatformCaService/GetPlatformCaCrl",
+];
+
 /// What an issuer endpoint does with its issuer's browser-session cookie.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionCookieUse {

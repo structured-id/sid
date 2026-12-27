@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! The answers of an issuer's public endpoints for every service serving
-//! one: its JWKS and its UserInfo refusals.
+//! one: its JWKS and its UserInfo refusals, and the check that a request
+//! names the issuer it was addressed to.
 
-use sid_authn::issuer::JwksCachePolicy;
+use sid_authn::issuer::{AddressedIssuer, JwksCachePolicy};
 use sid_authn::provider::UserInfoRefusal;
 use sid_authn::resource::Scheme;
 use sid_proto::sid::v1::JsonWebKeySet;
@@ -10,6 +11,26 @@ use tonic::metadata::MetadataValue;
 use tonic::{Response, Status};
 
 use crate::grpc_error::{ApiError, ErrorReason};
+
+/// Refuses a request naming another issuer than the one its path addressed
+/// ([`AddressedIssuer`]): the issuer it names is not served there. A call
+/// that no path addressed names its issuer by the message alone.
+pub fn names_addressed_issuer(
+    extensions: &tonic::Extensions,
+    issuer_handle: &str,
+) -> Result<(), Status> {
+    match extensions.get::<AddressedIssuer>() {
+        Some(AddressedIssuer(addressed)) if addressed.handle.as_str() != issuer_handle => {
+            Err(ApiError::new(
+                ErrorReason::OidcIssuerNotFound,
+                "the addressed issuer does not have this handle",
+            )
+            .with_resource("OidcIssuer", issuer_handle)
+            .into())
+        }
+        _ => Ok(()),
+    }
+}
 
 /// `keys` as the JWKS endpoint answers them: with the `Cache-Control` of the
 /// policy that also decides when a Standby key may sign, so no client

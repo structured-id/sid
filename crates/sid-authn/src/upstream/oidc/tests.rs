@@ -394,15 +394,6 @@ async fn serve(routes: impl FnOnce(&str) -> Vec<(String, serde_json::Value)>) ->
     base
 }
 
-fn document(issuer: &str, jwks_uri: Option<&str>) -> serde_json::Value {
-    json!({
-        "issuer": issuer,
-        "authorization_endpoint": format!("{issuer}/oauth2/authorize"),
-        "token_endpoint": format!("{issuer}/oauth2/token"),
-        "jwks_uri": jwks_uri,
-    })
-}
-
 /// A client under the host's TLS selection, as the server builds one; the
 /// first test to run selects it for the process.
 fn http() -> Client {
@@ -410,49 +401,30 @@ fn http() -> Client {
     sid_plugin::client_builder().unwrap().build().unwrap()
 }
 
-// The discovery of an exact issuer identifier is the document at that
-// issuer's well-known path, naming that issuer and its key set.
+// A provider's discovery document is read as it states itself; a missing one
+// is an error, never an empty document.
 #[tokio::test]
-async fn an_issuer_is_discovered_at_its_own_path() {
+async fn a_discovery_document_is_fetched_or_fails() {
     let base = serve(|base| {
         vec![(
-            "/i/central/.well-known/openid-configuration".into(),
-            document(&format!("{base}/i/central"), Some("https://k.example/jwks")),
+            format!("/provider{DISCOVERY_SUFFIX}"),
+            json!({
+                "issuer": format!("{base}/provider"),
+                "authorization_endpoint": format!("{base}/provider/authorize"),
+                "token_endpoint": format!("{base}/provider/token"),
+                "jwks_uri": "https://k.example/jwks",
+            }),
         )]
     })
     .await;
-    let issuer = format!("{base}/i/central");
-    let discovery = discover(&http(), &issuer).await.unwrap();
-    assert_eq!(discovery.issuer, issuer);
+    let at = |path: &str| format!("{base}/{path}{DISCOVERY_SUFFIX}");
+    let discovery = fetch_discovery(&http(), &at("provider")).await.unwrap();
+    assert_eq!(discovery.issuer, format!("{base}/provider"));
     assert_eq!(
         discovery.jwks_uri.as_deref(),
         Some("https://k.example/jwks")
     );
-}
-
-// Regression guard: a document naming another issuer, or no key set, is
-// refused (OpenID Connect Discovery 1.0 §4.3); a missing document fails.
-#[tokio::test]
-async fn a_document_of_another_issuer_or_without_keys_is_refused() {
-    let base = serve(|base| {
-        vec![
-            (
-                "/other/.well-known/openid-configuration".into(),
-                document("https://elsewhere.example/other", Some("https://k.example")),
-            ),
-            (
-                "/keyless/.well-known/openid-configuration".into(),
-                document(&format!("{base}/keyless"), None),
-            ),
-        ]
-    })
-    .await;
-    for path in ["other", "keyless", "missing"] {
-        assert!(
-            discover(&http(), &format!("{base}/{path}")).await.is_err(),
-            "{path}"
-        );
-    }
+    assert!(fetch_discovery(&http(), &at("missing")).await.is_err());
 }
 
 // An issuer's key set is read from its JWK Set document; a failing one is

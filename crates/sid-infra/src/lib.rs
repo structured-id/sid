@@ -29,6 +29,10 @@ pub mod nats_event_bus;
 pub mod nats_topology;
 #[cfg(feature = "oauth-http")]
 pub mod oauth_http;
+#[cfg(feature = "peer-client")]
+pub mod peer;
+#[cfg(feature = "peer-client")]
+pub mod peer_issuer;
 #[cfg(feature = "platform-ca")]
 pub mod platform_ca;
 #[cfg(feature = "redis")]

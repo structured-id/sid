@@ -1,70 +1,37 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! The transport of an installation's claim freshness questions to an
-//! issuer: `POST {issuer}/federation/claim-freshness`
-//! (`sid.v1.federation.ClaimFreshnessService.CheckClaimFreshness`, its
-//! proto3 JSON mapping), below the issuer's own path.
-//!
-//! It follows no redirect and bounds the time and the size of an answer.
+//! issuer, `sid.v1.federation.ClaimFreshnessService`, at the issuer's own
+//! path; and the same answers as an issuer sends them.
 
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD;
-use prost::Message;
 use sid_plugin::claim_freshness::{
-    ClaimFact, ClaimFreshnessTransport, FreshnessAnswer, FreshnessCheckError, SignedFreshness,
+    ClaimFact, ClaimFreshnessTransport, FreshnessAnswer, FreshnessCheckError, FreshnessRefused,
+    SignedFreshness,
 };
 use sid_proto::sid::v1::federation as wire;
-use sid_proto::sid::v1::federation::CheckClaimFreshnessResponse;
 use sid_proto::sid::v1::federation::check_claim_freshness_response::Answer;
+use sid_proto::sid::v1::federation::claim_freshness_service_client::ClaimFreshnessServiceClient;
+use sid_proto::sid::v1::federation::{CheckClaimFreshnessRequest, CheckClaimFreshnessResponse};
 
-use super::site_admission::refusal_reason;
-use super::{CONNECT_TIMEOUT, MAX_BODY, PublicationError, TIMEOUT, below_issuer};
+use crate::grpc_error::refuse::dependency_unavailable;
+use crate::grpc_error::{ApiError, ErrorReason};
+use crate::peer::{CallFailure, MAX_ANSWER, PeerError, Peers, failure};
 
-/// Where below an issuer its questions are answered.
-const CHECK_PATH: &str = "federation/claim-freshness";
-/// The proto file the answer is defined in, and the answer's message.
-const FILE: &str = "sid/v1/federation/claim_freshness.proto";
-const MESSAGE: &str = "sid.v1.federation.CheckClaimFreshnessResponse";
-
-/// Issuers asked over HTTPS.
+/// Issuers asked over native gRPC.
 pub struct IssuerClaimFreshness {
-    client: reqwest::Client,
-    message: prost_reflect::MessageDescriptor,
+    peers: Peers,
 }
 
 impl IssuerClaimFreshness {
-    pub fn new() -> Result<Self, PublicationError> {
-        let client = sid_plugin::client_builder()
-            .map_err(|e| PublicationError::Client(e.to_string()))?
-            .https_only(true)
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(CONNECT_TIMEOUT)
-            .timeout(TIMEOUT)
-            .build()
-            .map_err(|e| PublicationError::Client(e.to_string()))?;
-        Ok(Self {
-            client,
-            message: answer_message()?,
-        })
+    pub fn new(peers: &Peers) -> Self {
+        Self {
+            peers: peers.clone(),
+        }
     }
 }
 
-/// The descriptor of the answer's message.
-fn answer_message() -> Result<prost_reflect::MessageDescriptor, PublicationError> {
-    prost_reflect::DescriptorPool::decode(
-        sid_proto::descriptor_set_of(|file| file == FILE).as_slice(),
-    )
-    .map_err(|e| PublicationError::Malformed(e.to_string()))?
-    .get_message_by_name(MESSAGE)
-    .ok_or_else(|| PublicationError::Malformed(format!("no {MESSAGE} descriptor")))
-}
-
-/// The answer the JSON `body` states; none when it is not one.
-fn read(message: &prost_reflect::MessageDescriptor, body: &[u8]) -> Option<FreshnessAnswer> {
-    let mut json = serde_json::Deserializer::from_slice(body);
-    let read = prost_reflect::DynamicMessage::deserialize(message.clone(), &mut json).ok()?;
-    json.end().ok()?;
-    let wire = CheckClaimFreshnessResponse::decode(read.encode_to_vec().as_slice()).ok()?;
-    Some(match wire.answer? {
+/// The answer `response` states; none when it states none.
+fn read(response: CheckClaimFreshnessResponse) -> Option<FreshnessAnswer> {
+    Some(match response.answer? {
         Answer::Facts(facts) => FreshnessAnswer::Facts(
             facts
                 .claims
@@ -113,46 +80,12 @@ pub fn response(answer: FreshnessAnswer) -> CheckClaimFreshnessResponse {
 
 /// The status an issuer, or a source a question is relayed to, refuses it
 /// with; what failed is never told.
-#[cfg(feature = "grpc")]
-pub fn refusal(refused: sid_plugin::claim_freshness::FreshnessRefused) -> tonic::Status {
-    use crate::grpc_error::refuse::dependency_unavailable;
-    use crate::grpc_error::{ApiError, ErrorReason};
-    use sid_plugin::claim_freshness::FreshnessRefused;
+pub fn refusal(refused: FreshnessRefused) -> tonic::Status {
     match refused {
         FreshnessRefused::NotPermitted => {
             ApiError::new(ErrorReason::ClaimFreshnessNotPermitted, refused.to_string()).into()
         }
         FreshnessRefused::Unavailable { what, cause } => dependency_unavailable(what, cause),
-    }
-}
-
-/// How the issuer's answer of `status` with `body` reads.
-fn answer(
-    message: &prost_reflect::MessageDescriptor,
-    status: reqwest::StatusCode,
-    body: &[u8],
-) -> Result<FreshnessAnswer, FreshnessCheckError> {
-    if status.is_success() {
-        return read(message, body)
-            .ok_or_else(|| FreshnessCheckError::Unavailable("an answer that is none".into()));
-    }
-    let described = format!(
-        "{} {}",
-        status.as_u16(),
-        refusal_reason(body)
-            .as_deref()
-            .unwrap_or("without a reason")
-    );
-    // An issuer that does not answer, is overloaded or does not serve the
-    // route may be asked again; a refusal of the question is final.
-    if status.is_server_error()
-        || status == reqwest::StatusCode::TOO_MANY_REQUESTS
-        || status == reqwest::StatusCode::NOT_FOUND
-        || status == reqwest::StatusCode::REQUEST_TIMEOUT
-    {
-        Err(FreshnessCheckError::Unavailable(described))
-    } else {
-        Err(FreshnessCheckError::Refused(described))
     }
 }
 
@@ -163,27 +96,31 @@ impl ClaimFreshnessTransport for IssuerClaimFreshness {
         issuer: &url::Url,
         request: &[u8],
     ) -> Result<FreshnessAnswer, FreshnessCheckError> {
-        let endpoint = below_issuer(issuer, CHECK_PATH)
-            .map_err(|e| FreshnessCheckError::Refused(e.to_string()))?;
-        let unavailable = |e: reqwest::Error| FreshnessCheckError::Unavailable(e.to_string());
-        let mut response = self
-            .client
-            .post(endpoint)
-            .json(&serde_json::json!({ "request": STANDARD.encode(request) }))
-            .send()
-            .await
-            .map_err(unavailable)?;
-        let status = response.status();
-        let mut body = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(unavailable)? {
-            if body.len() + chunk.len() > MAX_BODY {
-                return Err(FreshnessCheckError::Unavailable(format!(
-                    "an answer larger than {MAX_BODY} bytes"
-                )));
+        let peer = self.peers.at(issuer.as_str()).map_err(|e| match e {
+            PeerError::Address(_) => FreshnessCheckError::Refused(e.to_string()),
+            PeerError::ProviderNotSelected | PeerError::Channel(_) => {
+                FreshnessCheckError::Unavailable(e.to_string())
             }
-            body.extend_from_slice(&chunk);
+        })?;
+        let answered = ClaimFreshnessServiceClient::with_origin(peer.channel(), peer.origin())
+            .max_decoding_message_size(MAX_ANSWER)
+            .check_claim_freshness(CheckClaimFreshnessRequest {
+                issuer_handle: peer.issuer_handle(),
+                request: request.to_vec(),
+            })
+            .await;
+        match answered {
+            Ok(response) => read(response.into_inner())
+                .ok_or_else(|| FreshnessCheckError::Unavailable("an answer that is none".into())),
+            Err(status) => Err(match failure(&status) {
+                CallFailure::Refused { reason } => FreshnessCheckError::Refused(reason),
+                // The question only reads: it may be asked again whether or
+                // not the issuer saw it.
+                away @ (CallFailure::NotSent(_) | CallFailure::Uncertain(_)) => {
+                    FreshnessCheckError::Unavailable(away.to_string())
+                }
+            }),
         }
-        answer(&self.message, status, &body)
     }
 }
 

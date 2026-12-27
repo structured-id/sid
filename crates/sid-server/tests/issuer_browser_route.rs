@@ -176,7 +176,7 @@ async fn nothing_else_is_published_under_the_prefix() {
     let seen = Seen::default();
     let handle = svc.issuer.handle.to_string();
     for path in [
-        format!("/i/{handle}/api/sid.v1.authn.AuthService/OAuth2Token"),
+        format!("/i/{handle}/api/sid.v1.authn.AuthService/OAuth2Introspect"),
         format!("/i/{handle}/api/sid.v1.admin.AdminService/ListProfiles"),
         format!("/i/{handle}/grpc{LOGIN_START}"),
         format!("/i/{handle}/apix{LOGIN_START}"),
@@ -331,6 +331,69 @@ fn browser_methods_exist_in_the_protocol() {
     }
 }
 
+/// What another installation calls an issuer for reaches its service below
+/// the issuer's path as native gRPC, with that issuer attached, and each
+/// such request can name the issuer its path does.
+/// Bug prevented: a method an installation asks its peer for unpublished at
+/// the peer's address, or one whose message could not say which issuer of a
+/// shared host is meant.
+#[tokio::test]
+async fn a_peers_calls_reach_the_addressed_issuer() {
+    let pool = prost_reflect::DescriptorPool::decode(sid_proto::FILE_DESCRIPTOR_SET).unwrap();
+    let svc = TestServices::new(MockStorage::new());
+    let handle = svc.issuer.handle.to_string();
+    for method in sid_infra::route::PEER_METHODS {
+        let (service, name) = method[1..].split_once('/').unwrap();
+        let names_issuer = pool
+            .get_service_by_name(service)
+            .and_then(|s| s.methods().find(|m| m.name() == name))
+            .unwrap_or_else(|| panic!("{method}: no such method"))
+            .input()
+            .get_field_by_name("issuer_handle")
+            .is_some_and(|field| matches!(field.kind(), prost_reflect::Kind::String));
+        assert!(names_issuer, "{method} names no issuer");
+
+        let seen = Seen::default();
+        let received = format!("/i/{handle}/api{method}");
+        assert_eq!(through_route(&svc, &seen, &received).await, None);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [(
+                (*method).to_owned(),
+                Some(handle.clone()),
+                Some(TranscodedRequest::new("POST", received)),
+            )]
+        );
+    }
+}
+
+/// A code is redeemed only at the issuer its path addressed: a request
+/// naming another is refused before the client or the code is looked at.
+#[tokio::test]
+async fn a_redemption_is_bound_to_the_addressed_issuer() {
+    use sid_proto::sid::v1::OAuth2TokenRequest;
+    use sid_proto::sid::v1::auth_service_server::AuthService;
+    use tonic_types::StatusExt;
+
+    let svc = TestServices::new(MockStorage::new());
+    let mut other = svc.issuer.clone();
+    other.handle = sid_core::models::IssuerHandle::generate();
+    let reason = async |addressed: &sid_core::models::OidcIssuer| {
+        let mut request = tonic::Request::new(OAuth2TokenRequest {
+            grant_type: "authorization_code".into(),
+            issuer_handle: svc.issuer.handle.to_string(),
+            ..Default::default()
+        });
+        request
+            .extensions_mut()
+            .insert(AddressedIssuer(addressed.clone()));
+        let refused = svc.auth.o_auth2_token(request).await.unwrap_err();
+        refused.get_details_error_info().unwrap().reason
+    };
+    assert_eq!(reason(&other).await, "OIDC_ISSUER_NOT_FOUND");
+    assert_ne!(reason(&svc.issuer).await, "OIDC_ISSUER_NOT_FOUND");
+}
+
 /// The gRPC status of a gRPC-Web answer: in its headers when it has no
 /// body, else in its trailer frame (gRPC-Web protocol: a frame is a flag
 /// byte, a 4-byte length and the payload; trailers carry flag 0x80).
@@ -421,7 +484,7 @@ async fn grpc_web_through_the_transcoder() {
     .await;
     assert_eq!(refused, "5");
     for path in [
-        format!("/i/{handle}/api/sid.v1.authn.AuthService/OAuth2Token"),
+        format!("/i/{handle}/api/sid.v1.authn.AuthService/OAuth2Introspect"),
         LOGIN_START.to_owned(),
         format!("/grpc{LOGIN_START}"),
         format!("/i/{handle}/grpc{LOGIN_START}"),

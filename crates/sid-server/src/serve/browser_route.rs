@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Browser calls on the HTTP port, mounted under the public API path.
+//! Calls on the HTTP port mounted under the public API path: a browser's, and
+//! another installation's to one issuer.
 //!
 //! A browser speaks gRPC-Web, and reaches the services only under `/api/`:
 //! `/api/{package.Service}/{Method}` on this single-authority surface, or
@@ -9,8 +10,11 @@
 //! issuer of this installation; the sign-in surface and the methods admitting
 //! the browser's own session are published under it. Either way the call
 //! reaches the service at its gRPC path,
-//! carrying the path it was received on (and the issuer it addressed). Native
-//! gRPC keeps its own paths.
+//! carrying the path it was received on (and the issuer it addressed).
+//!
+//! Native gRPC keeps its own paths, and reaches one issuer of a shared host
+//! below that issuer's path as a browser does: another installation asks it
+//! there for its metadata, keys, tokens and what its identities still state.
 
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -18,7 +22,7 @@ use std::task::{Context, Poll};
 use sid_authn::issuer::{AddressedIssuer, IssuerRegistry};
 use sid_infra::authn::resource::TranscodedRequest;
 use sid_infra::grpc_error::{ApiError, ErrorReason, refuse};
-use sid_infra::route::{BrowserSurface, api_method};
+use sid_infra::route::{BrowserSurface, PEER_METHODS, api_method};
 use tonic::Status;
 use tonic::body::Body;
 use tonic::codegen::{BoxFuture, Service, http};
@@ -97,15 +101,18 @@ pub const BROWSER_METHODS: &[&str] = &[
 ];
 
 /// Whether `method` (a gRPC path) is served under an issuer path of an
-/// installation whose browser surface is `surface`: the sign-in surface, and
-/// every method admitting the browser's own session on that surface, which an
+/// installation whose browser surface is `surface`: the sign-in surface, what
+/// other installations call the issuer for ([`PEER_METHODS`]), and every
+/// method admitting the browser's own session on that surface, which an
 /// installation reached only through its issuer path (a hosted site) answers
 /// there to its own pages. A host's own service is on the surface only where
 /// the host enabled it, so the others served beside SID's stay off the issuer
 /// path. The access guard still admits each call by its rule, the
 /// installation's session and the page's origin.
 pub(crate) fn published(method: &str, surface: &BrowserSurface) -> bool {
-    BROWSER_METHODS.contains(&method) || surface.admits_own_session(method)
+    BROWSER_METHODS.contains(&method)
+        || PEER_METHODS.contains(&method)
+        || surface.admits_own_session(method)
 }
 
 /// The handle and the gRPC path of a call to `/i/{handle}/api/...`; `None`

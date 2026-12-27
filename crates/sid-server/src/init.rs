@@ -25,6 +25,7 @@ use sid_authn::revocation_cascade::RevocationCascadeService;
 use sid_authn::webauthn::WebAuthnServer;
 use sid_authn::work_runner::RunnerConfig;
 use sid_core::models::AuditEntry;
+use sid_infra::peer::Peers;
 use sid_plugin::cache::CacheBackend;
 use sid_plugin::event_bus::EventBus;
 use sid_plugin::storage::StorageBackend;
@@ -192,6 +193,9 @@ pub struct CeComponents {
     /// The exact origin of the shared host the installation is served on,
     /// when its host serves it there.
     pub shared_entry: Option<url::Origin>,
+    /// The connections to other installations: the issuers sign-ins arrive
+    /// from, the platform and the organizations' publications.
+    pub peers: Peers,
     /// Accepts the Binding Passport and presentation of an identity signed
     /// in through a connection: the classical recipient over the
     /// installation's store, or, set by the host before serving, the one
@@ -834,6 +838,9 @@ pub struct CeHost {
     pub registered_issuer: Option<sid_core::models::oidc_issuer::IssuerHandle>,
     /// Where the installation's main passkey sign-in comes from.
     pub passkey_sign_in: PasskeySignInSource,
+    /// The connections to other installations, which the host's own parts
+    /// calling them (its [`recipient`](Self::recipient)) share by a clone.
+    pub peers: Peers,
 }
 
 /// Where an installation's main passkey sign-in (RP ID and main origin)
@@ -1160,7 +1167,7 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
     let identities: Arc<dyn sid_fed::recipient::PresentedIdentities> = match &host.recipient {
         Some(source) => source(storage.clone()).await?,
         None => {
-            let recipient = classical_recipient(storage.clone())?;
+            let recipient = classical_recipient(storage.clone(), &host.peers)?;
             hold_build_platform_cas(&recipient).await?;
             Arc::new(recipient)
         }
@@ -2038,6 +2045,7 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
         upstream_svc,
         entry_connections,
         shared_entry: host.shared_entry.clone(),
+        peers: host.peers,
         identities,
     })
 }
@@ -2049,9 +2057,10 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
 /// newer set between two builds: what the installation already holds keeps
 /// deciding without it, and a build made for no platform asks nobody. The
 /// platform's discovery records are read beside the publication; without a
-/// usable resolver the HTTPS step alone refreshes.
+/// usable resolver the publication alone refreshes, asked over `peers`.
 pub fn of_build_platform<V: sid_fed::recipient::Verdict>(
     recipient: sid_fed::recipient::Recipient<V>,
+    peers: &Peers,
 ) -> anyhow::Result<sid_fed::recipient::Recipient<V>> {
     use sid_infra::platform_ca::PublishedPlatformCas;
     use sid_infra::platform_ca::discovery::DiscoveryResolver;
@@ -2061,12 +2070,12 @@ pub fn of_build_platform<V: sid_fed::recipient::Verdict>(
         info!("this build names no platform: its platform CA set is refreshed from nowhere");
         return Ok(recipient);
     };
-    let mut source = PublishedPlatformCas::new();
+    let mut source = PublishedPlatformCas::new(peers);
     match DiscoveryResolver::new() {
         Ok(discovery) => source = source.with_discovery(Arc::new(discovery)),
         Err(reason) => tracing::warn!(
             %reason,
-            "no DNS resolver for the platform CA discovery records; the HTTPS publication alone refreshes the set"
+            "no DNS resolver for the platform CA discovery records; the publication alone refreshes the set"
         ),
     }
     info!(%publication, "platform CA publication");
@@ -2105,17 +2114,20 @@ pub async fn hold_build_platform_cas<V: sid_fed::recipient::Verdict>(
 
 /// The recipient a self-managed installation verifies presented identities
 /// with: classical signature checks, under the platform CA set held in
-/// `storage`.
+/// `storage`, asking other installations over `peers`.
 pub fn classical_recipient(
     storage: Arc<dyn StorageBackend>,
+    peers: &Peers,
 ) -> anyhow::Result<sid_fed::recipient::Recipient> {
     // An organization's list missing or past its time is read where the
     // installation is connected to that organization.
-    let publications =
-        Arc::new(crate::organization_publications::ConnectedPublications::new(storage.clone()));
+    let publications = Arc::new(
+        crate::organization_publications::ConnectedPublications::new(storage.clone(), peers),
+    );
     of_build_platform(
         sid_fed::recipient::Recipient::new(storage, sid_fed::recipient::ClassicalVerdict)
             .with_organization_publications(publications),
+        peers,
     )
 }
 
@@ -2208,7 +2220,7 @@ pub fn engine(
         }),
         site_admissions: Some(Arc::new(sid::federation_site::AdmissionPublications::new(
             Arc::new(federation_site(c)),
-            build_platform_admissions()?,
+            build_platform_admissions(&c.peers)?,
         ))),
         audit_storage: c.audit_storage,
         migration_deadline_days: c.migration_deadline_days,
@@ -2227,10 +2239,11 @@ pub fn engine(
 
 /// The transport of the site's admission statements to the platform this
 /// build was made for; none for a build made for no platform.
-fn build_platform_admissions()
--> anyhow::Result<Option<Arc<dyn sid_plugin::site_admission::AdmissionPublisher>>> {
+fn build_platform_admissions(
+    peers: &Peers,
+) -> anyhow::Result<Option<Arc<dyn sid_plugin::site_admission::AdmissionPublisher>>> {
     Ok(
-        sid_infra::platform_ca::site_admission::PlatformAdmissions::of_build()
+        sid_infra::platform_ca::site_admission::PlatformAdmissions::of_build(peers)
             .context("the build's platform")?
             .map(|platform| {
                 Arc::new(platform) as Arc<dyn sid_plugin::site_admission::AdmissionPublisher>
@@ -2240,10 +2253,11 @@ fn build_platform_admissions()
 
 /// The transport of the site's registration invitations to the platform
 /// this build was made for; none for a build made for no platform.
-pub(crate) fn build_platform_invitations()
--> anyhow::Result<Option<Arc<dyn sid_plugin::registration_invitation::InvitationTransport>>> {
+pub(crate) fn build_platform_invitations(
+    peers: &Peers,
+) -> anyhow::Result<Option<Arc<dyn sid_plugin::registration_invitation::InvitationTransport>>> {
     Ok(
-        sid_infra::platform_ca::registration_invitation::PlatformInvitations::of_build()
+        sid_infra::platform_ca::registration_invitation::PlatformInvitations::of_build(peers)
             .context("the build's platform")?
             .map(|platform| {
                 Arc::new(platform)
