@@ -242,6 +242,8 @@ impl KeyedCommand {
     /// this attempt was refused for: a value it took, a state it moved on, a
     /// record it removed), that attempt's recorded answer is this one's; when
     /// another command completed under the key meanwhile, the key conflicts.
+    /// When that cannot be read, its failure is the answer: the command may
+    /// have completed, so the refusal is not known to be its outcome.
     pub async fn settle<T, E>(
         &self,
         storage: &(impl OperationResultStore + ?Sized),
@@ -252,13 +254,10 @@ impl KeyedCommand {
     {
         match answer {
             Ok(answer) => Ok(answer),
-            Err(refusal) => match self.replay::<T>(storage).await {
-                Ok(Some(recorded)) => Ok(recorded),
-                Err(OperationError::KeyConflict) => {
-                    Err(CommandError::Operation(OperationError::KeyConflict))
-                }
-                _ => Err(CommandError::Refused(refusal)),
-            },
+            Err(refusal) => {
+                self.refused(storage, decode, CommandError::Refused(refusal))
+                    .await
+            }
         }
     }
 
@@ -436,24 +435,26 @@ impl KeyedCommand {
         }
     }
 
-    /// An effect's `refusal`, unless a concurrent attempt of this command
-    /// committed meanwhile: then that attempt's result.
+    /// `refusal` when no attempt of this command is recorded, else the result
+    /// the recorded one left. A lookup that fails is answered as itself:
+    /// answering `refusal` would tell the caller that nothing was done.
     async fn refused<T, E>(
         &self,
         storage: &(impl OperationResultStore + ?Sized),
         decode: fn(&[u8]) -> Result<T, OperationError>,
         refusal: CommandError<E>,
     ) -> Result<T, CommandError<E>> {
-        match self.completed(storage).await {
-            Ok(Some(result)) => Ok(decode(&result)?),
-            _ => Err(refusal),
+        match self.completed(storage).await? {
+            Some(result) => Ok(decode(&result)?),
+            None => Err(refusal),
         }
     }
 
     /// Why a commit of this command failed in its store: an already
     /// completed key resolves to the result another attempt committed, and so
     /// does any other failure that attempt's effect caused before the key was
-    /// reached (a unique value it took, a revision it moved on).
+    /// reached (a unique value it took, a revision it moved on). When that
+    /// lookup fails too, its failure is the answer, as in [`Self::refused`].
     async fn not_committed(
         &self,
         storage: &(impl OperationResultStore + ?Sized),
@@ -465,13 +466,13 @@ impl KeyedCommand {
                 Err(OperationError::PeriodRefused(refusal))
             }
             sid_core::Error::ResourceExhausted(why) => Err(OperationError::Exhausted(why)),
-            e => match self.completed(storage).await {
-                Ok(Some(result)) => Ok(result),
-                _ => {
+            e => {
+                let recorded = self.completed(storage).await;
+                if !matches!(recorded, Ok(Some(_))) {
                     tracing::warn!(method = self.method, error = %e, "keyed command not committed");
-                    Err(OperationError::Store(e))
                 }
-            },
+                recorded?.ok_or(OperationError::Store(e))
+            }
         }
     }
 

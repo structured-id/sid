@@ -371,6 +371,99 @@ async fn test_a_refusal_after_the_command_completed_answers_its_result() {
     assert_eq!(answered, winner);
 }
 
+/// Make the completions unreadable (`false`) or readable again (`true`).
+async fn completions_readable(storage: &SqliteBackend, readable: bool) {
+    let rename = if readable {
+        "ALTER TABLE unreadable_results RENAME TO operation_results"
+    } else {
+        "ALTER TABLE operation_results RENAME TO unreadable_results"
+    };
+    sqlx::query(rename).execute(storage.writer()).await.unwrap();
+}
+
+/// The name of the refusals below, told apart from any other outcome.
+#[derive(Debug, PartialEq)]
+struct Limit;
+
+/// Regression: an attempt refused after a concurrent attempt of the same
+/// command committed answered its own refusal when the completion could not
+/// be read then, a definite "not done" the caller ends its retry on. The
+/// failed read is the answer, by each path that resolves a refusal; once the
+/// store is readable the same command answers the recorded result and has
+/// run once.
+#[tokio::test]
+async fn test_a_refusal_is_not_answered_while_the_completion_cannot_be_read() {
+    use prost::Message;
+    let storage = SqliteBackend::new_in_memory().await.unwrap();
+    let before = storage.list_projects(0, 100).await.unwrap().len();
+    let period = period(&storage).await;
+    let recorded = create("winner");
+    // How the attempt learns of its refusal: by its effect, by a keyed
+    // command its effect ran, by its commit, or outside `execute`.
+    for (n, path) in ["refused", "operation", "store", "settle"]
+        .into_iter()
+        .enumerate()
+    {
+        let context = OperationContext::new(OperationKey::parse(path).unwrap(), period);
+        let command = KeyedCommand::of::<CreateProject>("profile:a", context, &create("p"));
+        let answered: Result<CreateProjectRequest, CommandError<Limit>> = if path == "settle" {
+            commit(&storage, &command, &recorded.encode_to_vec()).await;
+            completions_readable(&storage, false).await;
+            command.settle(&storage, Err(Limit)).await
+        } else {
+            command
+                .execute(&storage, || async {
+                    commit(&storage, &command, &recorded.encode_to_vec()).await;
+                    completions_readable(&storage, false).await;
+                    Err(match path {
+                        "refused" => Effect::Refused(Limit),
+                        "operation" => Effect::Operation(OperationError::KeyConflict),
+                        _ => Effect::Store(sid_core::Error::Internal("the name is taken".into())),
+                    })
+                })
+                .await
+        };
+        assert!(
+            matches!(
+                answered,
+                Err(CommandError::Operation(OperationError::Store(
+                    sid_core::Error::Storage(_)
+                )))
+            ),
+            "{path}: {answered:?}"
+        );
+
+        completions_readable(&storage, true).await;
+        let repeated: CreateProjectRequest = command
+            .execute(&storage, || async { Err(Effect::Refused(Limit)) })
+            .await
+            .unwrap();
+        assert_eq!(repeated, recorded, "{path}");
+        assert_eq!(
+            storage.list_projects(0, 100).await.unwrap().len(),
+            before + n + 1,
+            "{path}: applied once"
+        );
+    }
+}
+
+/// A refusal of a command nothing recorded stands as it is.
+#[tokio::test]
+async fn test_a_refusal_with_no_completion_stands() {
+    let storage = SqliteBackend::new_in_memory().await.unwrap();
+    let context = OperationContext::new(
+        OperationKey::parse("k-refused").unwrap(),
+        period(&storage).await,
+    );
+    let command = KeyedCommand::of::<CreateProject>("profile:a", context, &create("p"));
+    let executed: Result<CreateProjectRequest, _> = command
+        .execute(&storage, || async { Err(Effect::Refused(Limit)) })
+        .await;
+    assert!(matches!(executed, Err(CommandError::Refused(Limit))));
+    let settled: Result<CreateProjectRequest, _> = command.settle(&storage, Err(Limit)).await;
+    assert!(matches!(settled, Err(CommandError::Refused(Limit))));
+}
+
 /// A ceremony's own record carries no period and resolves its own retry.
 #[tokio::test]
 async fn test_ceremony_record_resolves_without_period() {

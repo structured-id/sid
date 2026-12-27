@@ -6099,6 +6099,7 @@ dependencies = [
  "sid-plugin",
  "sid-proto",
  "sid-storage",
+ "sqlx",
  "structured-email-address",
  "structured-webauthn",
  "subtle",
