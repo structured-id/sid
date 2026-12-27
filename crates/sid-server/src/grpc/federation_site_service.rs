@@ -15,6 +15,7 @@ use sid_infra::grpc_error::refuse::{
     changed_concurrently, dependency_unavailable, internal, invalid_field, storage_failure,
 };
 use sid_infra::grpc_error::{ApiError, ErrorReason, IntoStatus};
+use sid_plugin::registration_invitation::InvitationError;
 use sid_proto::sid::v1 as wire;
 use sid_proto::sid::v1::federation_site_service_server::FederationSiteService;
 use tonic::{Request, Response, Status};
@@ -64,6 +65,25 @@ pub fn refusal(e: FederationSiteError) -> Status {
             "PLATFORM_NOT_CONFIGURED",
             "FederationSite",
             "the installation's build names no platform",
+        )
+        .into(),
+        FederationSiteError::Invitation(InvitationError::Exhausted) => ApiError::new(
+            ErrorReason::QuotaExceeded,
+            "the organization has no registration invitation left",
+        )
+        .with_quota_violation(
+            "registration_invitations",
+            "the platform's operator sets how many the organization may issue",
+        )
+        .into(),
+        FederationSiteError::Invitation(InvitationError::Ended) => ApiError::new(
+            ErrorReason::InvalidState,
+            "the invitation of this operation key can no longer be used",
+        )
+        .with_precondition(
+            "REGISTRATION_INVITATION_ENDED",
+            "RegistrationInvitation",
+            "invite the visitor again under a new operation key",
         )
         .into(),
         // Only a refusal reaches here: an absent platform is undecided.

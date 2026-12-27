@@ -44,7 +44,7 @@ fn invited() -> Invitation {
         organization: organization(),
         site: site(),
         mount: Mount::parse(MOUNT).unwrap(),
-        code: [7; CODE_LEN],
+        request: Uuid::from_u128(7),
         not_before: now() - 60,
         not_after: now() + 240,
         certificate: fixture("admission/site"),
@@ -73,8 +73,8 @@ fn verify(jws: &[u8]) -> Result<VerifiedInvitation, InvitationError> {
     )
 }
 
-// A site's invitation is accepted as that site's own: the code and entry are
-// read back as signed, and the inviter is the organization and site its
+// A site's invitation is accepted as that site's own: the reference and entry
+// are read back as signed, and the inviter is the organization and site its
 // certificate enrolls. Bug prevented: a platform attributing a registration
 // to another inviter than the one that signed.
 #[test]
@@ -122,12 +122,12 @@ fn a_site_invites_only_for_itself() {
 }
 
 // The invitation is signed by the enrolled key, over the exact bytes, as
-// this kind of statement, and within its time. Another key, a changed code
-// under the original signature, a site admission envelope carrying the same
-// bytes, an invitation before or after its window, and one without an
-// admitted intermediate are refused. Bug prevented: a visitor altering the
-// code to reuse a signature, or a statement signed for another purpose
-// accepted as an invitation.
+// this kind of statement, and within its time. Another key, a changed
+// reference under the original signature, a site admission envelope carrying
+// the same bytes, an invitation before or after its window, and one without
+// an admitted intermediate are refused. Bug prevented: one signature reused
+// for further references, each another invitation, or a statement signed for
+// another purpose accepted as an invitation.
 #[test]
 fn only_the_signed_invitation_in_its_time_is_accepted() {
     let invitation = invited();
@@ -137,12 +137,12 @@ fn only_the_signed_invitation_in_its_time_is_accepted() {
         Err(InvitationError::Envelope(PresentationError::Signature))
     );
 
-    let recoded = Invitation {
-        code: [8; CODE_LEN],
+    let another = Invitation {
+        request: Uuid::from_u128(8),
         ..invitation.clone()
     };
     let mut altered: Value = serde_json::from_slice(&genuine).unwrap();
-    altered["payload"] = json!(URL_SAFE_NO_PAD.encode(recoded.payload()));
+    altered["payload"] = json!(URL_SAFE_NO_PAD.encode(another.payload()));
     assert_eq!(
         verify(&serde_json::to_vec(&altered).unwrap()),
         Err(InvitationError::Envelope(PresentationError::Signature))
@@ -208,8 +208,8 @@ fn the_spelling_does_not_follow_the_map_build() {
 }
 
 // An invitation has one spelling and exactly its members. An unknown
-// member, another type, version or purpose, a code that is not 256 bits, a
-// window longer than an invitation is kept, spacing and a missing
+// member, another type, version or purpose, a reference that is no canonical
+// UUID, a window longer than an invitation is kept, spacing and a missing
 // certificate are refused. Bug prevented: a long-lived invitation stood in
 // for an account grant, or a member the verifier cannot check rode along.
 #[test]
@@ -227,18 +227,18 @@ fn an_invitation_has_one_spelling() {
     extra["roles"] = json!(["admin"]);
     refused(extra, "not exactly the version 1 members");
     let mut missing = document();
-    missing.as_object_mut().unwrap().remove("code");
+    missing.as_object_mut().unwrap().remove("request");
     refused(missing, "not exactly the version 1 members");
     for (member, value, why) in [
         ("type", json!("SIDLoginAdmission"), "of another type"),
         ("version", json!(2), "of another version"),
         ("purpose", json!("login-admission"), "for another purpose"),
         (
-            "code",
-            json!(URL_SAFE_NO_PAD.encode([1_u8; 16])),
-            "without a 256-bit code",
+            "request",
+            json!(Uuid::from_u128(7).simple().to_string()),
+            "without a canonical identifier",
         ),
-        ("code", json!("not base64url!"), "without a 256-bit code"),
+        ("request", json!(7), "without a canonical identifier"),
         ("not_before", json!(1.5), "without exact integer times"),
         ("x5c", json!([]), "without a site certificate"),
     ] {
