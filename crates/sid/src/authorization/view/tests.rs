@@ -105,19 +105,22 @@ fn test_policy_to_proto_permit_and_forbid() {
     );
 }
 
-/// An unspecified effect permits, as the stored policy does; only an
-/// explicit forbid forbids.
+/// An unspecified effect states none, never a permit; an unknown number is
+/// refused on its field.
 #[test]
-fn test_policy_effect_of_each_value() {
+fn test_stated_policy_effect_of_each_value() {
+    use sid_proto::sid::v1::PolicyEffect;
+    for (wire, stated) in [
+        (PolicyEffect::Unspecified, None),
+        (PolicyEffect::Permit, Some(DomainPolicyEffect::Permit)),
+        (PolicyEffect::Forbid, Some(DomainPolicyEffect::Forbid)),
+    ] {
+        assert_eq!(stated_policy_effect(wire.into(), "effect").unwrap(), stated);
+    }
     assert_eq!(
-        policy_effect(sid_proto::sid::v1::PolicyEffect::Permit.into()),
-        DomainPolicyEffect::Permit
+        field_of(stated_policy_effect(99, "effect").unwrap_err()),
+        "effect"
     );
-    assert_eq!(
-        policy_effect(sid_proto::sid::v1::PolicyEffect::Forbid.into()),
-        DomainPolicyEffect::Forbid
-    );
-    assert_eq!(policy_effect(0), DomainPolicyEffect::Permit);
 }
 
 /// Each policy scope survives the message and back; a missing scope or a

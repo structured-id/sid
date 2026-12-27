@@ -42,7 +42,7 @@ async fn test_add_permit_gains_access() {
     let changes = vec![ProposedChange::CreatePolicy {
         name: "allow_read".into(),
         policy_text: r#"permit(principal, action == Action::"read", resource);"#.into(),
-        effect: PolicyEffect::Permit,
+        effect: Some(PolicyEffect::Permit),
     }];
 
     let result = sim
@@ -138,7 +138,7 @@ async fn a_resource_target_keeps_its_own_policies_when_simulated() {
     let changes = vec![ProposedChange::CreatePolicy {
         name: "allow_read".into(),
         policy_text: r#"permit(principal, action == Action::"read", resource);"#.into(),
-        effect: PolicyEffect::Permit,
+        effect: Some(PolicyEffect::Permit),
     }];
 
     let result = sim
@@ -166,7 +166,7 @@ async fn a_proposed_policy_of_an_unrelated_project_is_refused() {
     let changes = vec![ProposedChange::CreatePolicy {
         name: "allow_read".into(),
         policy_text: r#"permit(principal, action == Action::"read", resource);"#.into(),
-        effect: PolicyEffect::Permit,
+        effect: Some(PolicyEffect::Permit),
     }];
     for parent in [Some(ProjectId::generate()), None] {
         let target = storage.register_resource(parent);
@@ -198,7 +198,7 @@ async fn test_invalid_cedar_reports_error() {
     let changes = vec![ProposedChange::CreatePolicy {
         name: "bad".into(),
         policy_text: "not cedar!!!".into(),
-        effect: PolicyEffect::Permit,
+        effect: Some(PolicyEffect::Permit),
     }];
 
     let result = sim
@@ -214,6 +214,49 @@ async fn test_invalid_cedar_reports_error() {
 
     assert!(!result.errors.is_empty());
     assert!(result.errors[0].contains("bad"));
+}
+
+/// Bug prevented: a dry-run accepting a proposal whose stated effect its text
+/// does not have, which storing it refuses.
+#[tokio::test]
+async fn test_a_contradicting_effect_is_an_error_of_the_proposal() {
+    let (sim, storage, pid) = setup().await;
+    let stored = CedarPolicy::new(
+        PolicyScope::Project(pid),
+        "allow_read",
+        r#"permit(principal, action == Action::"read", resource);"#,
+        PolicyEffect::Permit,
+    );
+    storage
+        .create_cedar_policy(&stored, AuditEntry::system("test", "test").into())
+        .await
+        .unwrap();
+    for change in [
+        ProposedChange::CreatePolicy {
+            name: "shown_as_permit".into(),
+            policy_text: "forbid(principal, action, resource);".into(),
+            effect: Some(PolicyEffect::Permit),
+        },
+        ProposedChange::UpdatePolicy {
+            id: stored.id,
+            policy_text: None,
+            effect: Some(PolicyEffect::Forbid),
+            enabled: Some(false),
+        },
+    ] {
+        let result = sim
+            .simulate(
+                pid,
+                &[change],
+                &[subject(1)],
+                &["read".into()],
+                &resource(pid),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.errors.len(), 1, "{:?}", result.errors);
+        assert_eq!(result.total_unchanged, 1, "the proposal is not applied");
+    }
 }
 
 // ── Update policy text ──
@@ -326,12 +369,12 @@ async fn test_forbid_overrides_permit() {
         ProposedChange::CreatePolicy {
             name: "allow_all".into(),
             policy_text: r#"permit(principal, action, resource);"#.into(),
-            effect: PolicyEffect::Permit,
+            effect: Some(PolicyEffect::Permit),
         },
         ProposedChange::CreatePolicy {
             name: "deny_delete".into(),
             policy_text: r#"forbid(principal, action == Action::"delete", resource);"#.into(),
-            effect: PolicyEffect::Forbid,
+            effect: Some(PolicyEffect::Forbid),
         },
     ];
 
@@ -394,7 +437,7 @@ async fn test_a_proposed_forbid_takes_a_role_grant() {
     let changes = vec![ProposedChange::CreatePolicy {
         name: "no_writes".into(),
         policy_text: r#"forbid(principal, action == Action::"write", resource);"#.into(),
-        effect: PolicyEffect::Forbid,
+        effect: Some(PolicyEffect::Forbid),
     }];
     let result = sim
         .simulate(pid, &changes, &[holder], &["write".into()], &resource(pid))
@@ -440,7 +483,7 @@ async fn test_multiple_subjects_and_actions() {
     let changes = vec![ProposedChange::CreatePolicy {
         name: "allow_read".into(),
         policy_text: r#"permit(principal, action == Action::"read", resource);"#.into(),
-        effect: PolicyEffect::Permit,
+        effect: Some(PolicyEffect::Permit),
     }];
 
     let subjects = vec![subject(1), subject(2)];
@@ -481,7 +524,7 @@ async fn test_combined_add_and_delete() {
         ProposedChange::CreatePolicy {
             name: "allow_write".into(),
             policy_text: r#"permit(principal, action == Action::"write", resource);"#.into(),
-            effect: PolicyEffect::Permit,
+            effect: Some(PolicyEffect::Permit),
         },
     ];
 

@@ -40,6 +40,30 @@ fn test_validate_forbid_policy() {
     assert!(result.valid);
 }
 
+/// The effect is the text's own; one stated beside it is only checked. A
+/// condition naming the other word does not turn it over.
+#[test]
+fn test_policy_effect_is_the_texts_own() {
+    let svc = service();
+    let permit = r#"permit(principal, action, resource) when { context.why == "forbid" };"#;
+    let forbid = "forbid(principal, action, resource);";
+    for (text, own, other) in [
+        (permit, PolicyEffect::Permit, PolicyEffect::Forbid),
+        (forbid, PolicyEffect::Forbid, PolicyEffect::Permit),
+    ] {
+        assert_eq!(svc.policy_effect(text, None), Ok(own));
+        assert_eq!(svc.policy_effect(text, Some(own)), Ok(own));
+        assert_eq!(
+            svc.policy_effect(text, Some(other)),
+            Err(PolicyEffectError::Contradicts(own))
+        );
+    }
+    assert!(matches!(
+        svc.policy_effect("not a policy", None),
+        Err(PolicyEffectError::InvalidPolicy(_))
+    ));
+}
+
 #[test]
 fn test_evaluate_permit_all() {
     let svc = service();

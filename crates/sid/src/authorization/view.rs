@@ -215,11 +215,18 @@ pub(super) fn envelope_from_proto(e: AdminEnvelope) -> Result<DomainEnvelope, Au
     Ok(envelope)
 }
 
-/// The effect a request names; an unspecified one permits.
-pub(super) fn policy_effect(proto: i32) -> DomainPolicyEffect {
-    match sid_proto::sid::v1::PolicyEffect::try_from(proto) {
-        Ok(sid_proto::sid::v1::PolicyEffect::Forbid) => DomainPolicyEffect::Forbid,
-        _ => DomainPolicyEffect::Permit,
+/// The effect a request states beside a policy's text, if any; a number that
+/// names none is refused on `field`.
+pub(super) fn stated_policy_effect(
+    proto: i32,
+    field: &'static str,
+) -> Result<Option<DomainPolicyEffect>, AuthorizationError> {
+    use sid_proto::sid::v1::PolicyEffect;
+    match PolicyEffect::try_from(proto) {
+        Ok(PolicyEffect::Unspecified) => Ok(None),
+        Ok(PolicyEffect::Permit) => Ok(Some(DomainPolicyEffect::Permit)),
+        Ok(PolicyEffect::Forbid) => Ok(Some(DomainPolicyEffect::Forbid)),
+        Err(_) => Err(invalid_field(field, "not a policy effect")),
     }
 }
 
