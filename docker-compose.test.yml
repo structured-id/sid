@@ -2,6 +2,16 @@
 # `down -v` removes. Redis, which persists nothing, and the servers' caches
 # stay in memory, within each service's limit.
 
+# A check starts a process in its container. It runs every second only while
+# the service comes up, which `up --wait` waits for; a stack left running is
+# then as good as idle.
+x-check-schedule: &check-schedule
+  start_period: 2m
+  start_interval: 1s
+  interval: 5m
+  timeout: 5s
+  retries: 2
+
 services:
   postgres-test:
     image: postgres:19-alpine
@@ -22,10 +32,8 @@ services:
       - postgres:/var/lib/postgresql
       - ./docker/test-init:/docker-entrypoint-initdb.d:ro
     healthcheck:
+      <<: *check-schedule
       test: ["CMD-SHELL", "pg_isready -U sid"]
-      interval: 2s
-      timeout: 2s
-      retries: 15
 
   # The shared cache the BFF session store and every replay/rate-limit check
   # run on. Its atomic commands are the thing under test, so they are tested
@@ -38,10 +46,8 @@ services:
     ports:
       - "63799:6379"
     healthcheck:
+      <<: *check-schedule
       test: ["CMD", "redis-cli", "ping"]
-      interval: 2s
-      timeout: 2s
-      retries: 5
 
   # A separately running CoordiNode server for the storage adapter's network
   # placement; each scenario works in a namespace of its own on it.
@@ -57,6 +63,8 @@ services:
     # The image owns /data as its non-root user; a new volume takes that over.
     volumes:
       - coordinode:/data
+    # The image's own check, on this stack's schedule.
+    healthcheck: *check-schedule
 
   nats-test:
     image: nats:2.15-alpine
@@ -69,10 +77,8 @@ services:
     volumes:
       - nats:/tmp/nats
     healthcheck:
+      <<: *check-schedule
       test: ["CMD", "wget", "--spider", "-q", "http://127.0.0.1:8222/healthz"]
-      interval: 2s
-      timeout: 2s
-      retries: 5
 
 volumes:
   postgres:
