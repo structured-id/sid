@@ -1540,9 +1540,9 @@ dependencies = [
 
 [[package]]
 name = "curve25519-dalek"
-version = "4.1.3"
+version = "4.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "97fb8b7c4503de7d6ae7b42ab72a5a59857b4c937ec27a3d4539dba95b5ab2be"
+checksum = "00ec63202285a38b173f6a32e4d8accb41002d00329bffad4e59b9f2741dc8e2"
 dependencies = [
  "cfg-if",
  "cpufeatures 0.2.17",
@@ -1883,7 +1883,7 @@ version = "2.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "70e796c081cee67dc755e1a36a0a172b897fab85fc3f6bc48307991f64e4eca9"
 dependencies = [
- "curve25519-dalek 4.1.3",
+ "curve25519-dalek 4.1.4",
  "ed25519 2.2.3",
  "sha2 0.10.9",
  "signature 2.2.0",
@@ -2077,9 +2077,9 @@ dependencies = [
 
 [[package]]
 name = "error-code"
-version = "3.4.0"
+version = "3.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0b5343afd4a8365a643ac588dab4cf234a190c7f6c88c9f6dd6ffe00837661b7"
+checksum = "95ed5e28ad74ffc073f621053b6e5e3e71a105add6990d4a060a455a52a53057"
 
 [[package]]
 name = "etcetera"
@@ -7248,9 +7248,9 @@ checksum = "7da8b5736845d9f2fcb837ea5d9e2628564b3b043a70948a3f0b778838c5fb4f"
 
 [[package]]
 name = "structured-asn1"
-version = "0.34.5"
+version = "0.34.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cd6d91bd7076ac4c1184bab923ef24f6e3666b52a3e439be522c39aed58953f9"
+checksum = "8186eef8b5a6c7285105e2898bece43b867783d662ba7e42636c14a852c5b6af"
 dependencies = [
  "allocator-api2 0.2.22",
  "allocator-api2 0.4.0",
@@ -7320,9 +7320,9 @@ dependencies = [
 
 [[package]]
 name = "structured-pkix"
-version = "0.34.5"
+version = "0.34.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "23e4f02e9c6f53b990d124b7d0eaf8462b7221c22fb340c80721a8879acc930d"
+checksum = "05c4e4c5b54310d4e1ccc0d51ab8cfef46b300f0c24a63b46f894420f02777e2"
 dependencies = [
  "structured-asn1",
  "structured-email-address",

@@ -369,6 +369,26 @@ impl KeyedCommand {
         }
     }
 
+    /// Record this command as done, once, with `audit`: for a command whose
+    /// answer belongs to another component and may end there, so a retry asks
+    /// that component again and nothing here answers for it. The completion
+    /// carries no result; a repeat, concurrent or later, records nothing.
+    pub async fn record_done(
+        &self,
+        storage: &(impl OperationResultStore + ?Sized),
+        audit: sid_core::models::AuditEntry,
+    ) -> Result<(), OperationError> {
+        if self.completed(storage).await?.is_some() {
+            return Ok(());
+        }
+        let ctx = sid_core::models::MutationContext::from(audit)
+            .with_operation(self.completion(Vec::new()));
+        match storage.record_outcome(ctx).await {
+            Ok(()) => Ok(()),
+            Err(e) => self.not_committed(storage, e).await.map(|_| ()),
+        }
+    }
+
     /// After this command's commit, the state its store recorded in that
     /// commit ([`sid_core::models::MutationContext::record_effect`]): the
     /// answer, never a state read before or after it.

@@ -20,6 +20,8 @@ const ISSUER: &str = "https://b.sid.example.com";
 /// platform set.
 struct Installed {
     storage: Arc<dyn StorageBackend>,
+    /// What the store's changes recorded.
+    audit: sid_storage::sqlite::SqliteAuditLog,
     recipient: Arc<Recipient>,
     site: FederationSite,
     organization: OrgId,
@@ -29,7 +31,9 @@ struct Installed {
 }
 
 async fn installed() -> Installed {
-    let storage: Arc<dyn StorageBackend> = storage().await;
+    let backend = storage().await;
+    let audit = sid_storage::sqlite::SqliteAuditLog::new(backend.pool().clone());
+    let storage: Arc<dyn StorageBackend> = backend;
     let keys = keys();
     // The organization and site key the participant fixtures certify.
     let mut fixed = sid_core::models::Organization::implicit_community();
@@ -72,6 +76,7 @@ async fn installed() -> Installed {
     Installed {
         site: FederationSite::new(storage.clone(), keys, recipient.clone(), organization.id),
         storage,
+        audit,
         recipient,
         organization: organization.id,
         admin,

@@ -346,6 +346,137 @@ async fn a_service_without_the_role_on_the_enrollment_api_is_refused() {
     );
 }
 
+/// The platform, answering every request with one invitation and counting
+/// what it was asked.
+#[derive(Default)]
+struct Platform(std::sync::atomic::AtomicUsize);
+
+#[async_trait::async_trait]
+impl sid_plugin::registration_invitation::InvitationTransport for Platform {
+    async fn issue(
+        &self,
+        _: &[u8],
+    ) -> Result<
+        sid_plugin::registration_invitation::IssuedInvitation,
+        sid_plugin::registration_invitation::InvitationError,
+    > {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(sid_plugin::registration_invitation::IssuedInvitation {
+            link: url::Url::parse("https://sid.example.com/register/continue?r=a").unwrap(),
+            expires_at: "2030-01-02T03:04:05Z".parse().unwrap(),
+        })
+    }
+}
+
+/// An enrolled federation site over its own store, and the address it is
+/// entered at.
+async fn enrolled_site() -> (Arc<sid::federation_site::FederationSite>, String) {
+    use sid_core::models::{InstanceSecret, OrgId, Organization};
+    use sid_fed::recipient::{ClassicalVerdict, Recipient};
+    use sid_fed::test_support::{ORGANIZATIONS, SITE_KEY, enroll, hold_platform, site_key};
+
+    let storage: Arc<dyn sid_plugin::StorageBackend> = Arc::new(
+        sid_storage::sqlite::SqliteBackend::new_in_memory()
+            .await
+            .unwrap(),
+    );
+    let keys = common::test_key_manager();
+    // The organization, site key and address the participant fixtures certify.
+    let mut organization = Organization::implicit_community();
+    organization.id = OrgId::from_uuid(ORGANIZATIONS[1]).unwrap();
+    storage
+        .insert_instance_organization(
+            &organization,
+            AuditEntry::system("organization.created", "test").into(),
+        )
+        .await
+        .unwrap();
+    sid_authn::instance_secret::load_or_create(
+        storage.as_ref(),
+        keys.as_ref(),
+        InstanceSecret::FederationSiteKey,
+        || Ok::<_, std::convert::Infallible>(site_key(SITE_KEY)),
+    )
+    .await
+    .unwrap();
+    let issuer = sid_authn::issuer::ensure_base_issuer(
+        storage.as_ref(),
+        keys.as_ref(),
+        &url::Url::parse("https://b.sid.example.com").unwrap(),
+        organization.id,
+    )
+    .await
+    .unwrap();
+    let recipient = Arc::new(Recipient::new(storage.clone(), ClassicalVerdict));
+    hold_platform(recipient.as_ref(), 1, &[]).await;
+    let site = sid::federation_site::FederationSite::new(storage, keys, recipient, organization.id);
+    let mut admin = Request::new(());
+    let jwt = common::test_jwt();
+    let token = issue_admin_token(&jwt, sid_core::models::ProfileId::generate());
+    admin
+        .metadata_mut()
+        .insert("authorization", format!("Bearer {token}").parse().unwrap());
+    let admin = sid_infra::authn::caller::authenticate(
+        &admin,
+        &jwt.shared_verifier(),
+        &common::test_revocation(),
+    )
+    .await
+    .unwrap();
+    let request = site.enrollment_request(&admin).await.unwrap();
+    let certificate = enroll(
+        organization.id.into_uuid(),
+        uuid::Uuid::from_u128(0x0192_f3a4_0000_7000_8000_0000_0000_0c0c),
+        &request.public_key,
+        &[issuer.canonical_url.as_str()],
+    );
+    site.hold(&admin, certificate, vec![]).await.unwrap();
+    (Arc::new(site), issuer.canonical_url)
+}
+
+/// A retry of an invitation already answered needs the service's right as it
+/// stands now: with the role withdrawn it is refused, before the platform is
+/// asked. Bug prevented: a service that may no longer invite reading its
+/// earlier link back with the same operation key.
+#[tokio::test]
+async fn a_retried_platform_invitation_needs_the_role_it_was_made_with() {
+    use sid_proto::sid::v1::admin::InviteToRegisterRequest;
+    let i = invites().await;
+    let assignment = i.grant_on(i.resource.id).await;
+    let token = i.enrollment_token().await;
+    let (site, mount) = enrolled_site().await;
+    let platform = Arc::new(Platform::default());
+    i.enrollment
+        .invite_through(sid_server::grpc::enrollment_service::PlatformInvitations {
+            site,
+            platform: Some(platform.clone()),
+        });
+    let invite = || {
+        let mut request = Request::new(InviteToRegisterRequest {
+            mount: mount.clone(),
+        });
+        request
+            .metadata_mut()
+            .insert("authorization", format!("Bearer {token}").parse().unwrap());
+        common::name_command(request.metadata_mut(), "invite-visitor-1");
+        i.enrollment.invite_to_register(request)
+    };
+    let asked = || platform.0.load(std::sync::atomic::Ordering::SeqCst);
+
+    let first = invite().await.unwrap().into_inner();
+    assert_eq!(invite().await.unwrap().into_inner(), first);
+    assert_eq!(asked(), 2, "the platform answers every attempt");
+
+    i.svc
+        .storage
+        .delete_role_assignment(assignment.id, AuditEntry::system("test", "revoke").into())
+        .await
+        .unwrap();
+    let refused = invite().await.unwrap_err();
+    assert_eq!(refused.code(), Code::PermissionDenied, "{refused:?}");
+    assert_eq!(asked(), 2, "nothing asked without the right");
+}
+
 /// The machine user's token for another API is no enrollment credential,
 /// whatever roles it holds: it is refused as unauthenticated.
 #[tokio::test]

@@ -1,64 +1,72 @@
-use sid_proto::sid::v1::federation::RegistrationInvitationAdmission;
-use tonic::Status;
-
 use super::*;
-use crate::grpc_error::ErrorReason;
 use crate::peer::tests::{Installation, nobody, stated};
 
 fn at(origin: &str) -> PlatformInvitations {
     PlatformInvitations::at(url::Url::parse(origin).unwrap(), &Peers::default())
 }
 
-// An invitation goes to the platform as signed and answers where the
-// visitor continues.
+fn end() -> jiff::Timestamp {
+    "2030-01-02T03:04:05Z".parse().unwrap()
+}
+
+/// An answer with `link`, ending at [`end`].
+fn answer(link: impl Into<String>) -> IssuedRegistrationInvitation {
+    IssuedRegistrationInvitation {
+        link: link.into(),
+        expires_at: Some(sid_proto::time::to_proto(end())),
+    }
+}
+
+// A request goes to the platform as signed and answers the issued link with
+// its end.
 #[tokio::test]
-async fn an_invitation_is_admitted_by_the_platform() {
-    // The platform continues on the origin it was called at.
+async fn the_platform_issues_the_invitation_asked_for() {
+    // The platform's link is on the origin it was called at.
     let origin = std::sync::Arc::new(std::sync::OnceLock::<String>::new());
     let served = Installation::answering({
         let origin = origin.clone();
         move |_| {
-            Ok(RegistrationInvitationAdmission {
-                continue_at: format!("{}/register/continue?r=abc", origin.get().unwrap()),
-            })
+            Ok(answer(format!(
+                "{}/register/continue?r=abc",
+                origin.get().unwrap()
+            )))
         }
     })
     .await;
     origin.set(served.origin.clone()).unwrap();
+    let issued = at(&served.origin).issue(b"the request").await.unwrap();
     assert_eq!(
-        at(&served.origin)
-            .admit(b"the invitation")
-            .await
-            .unwrap()
-            .as_str(),
+        issued.link.as_str(),
         format!("{}/register/continue?r=abc", served.origin)
     );
+    assert_eq!(issued.expires_at, end());
     let call = served.only_call();
     assert!(
         call.path
-            .ends_with(".RegistrationInvitationService/AdmitRegistrationInvitation"),
+            .ends_with(".RegistrationInvitationService/IssueRegistrationInvitation"),
         "{}",
         call.path
     );
     assert_eq!(
-        call.message::<AdmitRegistrationInvitationRequest>()
-            .invitation,
-        b"the invitation"
+        call.message::<IssueRegistrationInvitationRequest>().request,
+        b"the request"
     );
 }
 
-// An admission answers the platform's own address to send the visitor to;
-// an address on another origin or over plain http is refused, and a success
-// without an address is not taken as one. Bug prevented: a site sending its
-// visitor wherever an answer pointed.
+// The link is the platform's own address; one on another origin or over
+// plain http is refused, and a success without a link or its end is not taken
+// as one. Bug prevented: a site sending its visitor wherever an answer
+// pointed, or giving out a link with no known end.
 #[test]
-fn an_admission_answers_only_the_platforms_address() {
+fn only_the_platforms_own_link_is_taken() {
     let platform = url::Url::parse("https://sid.example.com").unwrap();
+    let own = "https://sid.example.com/register/continue?r=abc";
     assert_eq!(
-        continuation(&platform, "https://sid.example.com/register/continue?r=abc")
-            .unwrap()
-            .as_str(),
-        "https://sid.example.com/register/continue?r=abc"
+        issued(&platform, answer(own)).unwrap(),
+        IssuedInvitation {
+            link: url::Url::parse(own).unwrap(),
+            expires_at: end(),
+        }
     );
     for elsewhere in [
         "https://evil.example.com/register",
@@ -67,38 +75,58 @@ fn an_admission_answers_only_the_platforms_address() {
     ] {
         assert!(
             matches!(
-                continuation(&platform, elsewhere),
+                issued(&platform, answer(elsewhere)),
                 Err(InvitationError::Refused(_))
             ),
             "{elsewhere}"
         );
     }
-    assert!(matches!(
-        continuation(&platform, ""),
-        Err(InvitationError::Unavailable(_))
-    ));
+    for incomplete in [
+        answer(""),
+        IssuedRegistrationInvitation {
+            expires_at: None,
+            ..answer(own)
+        },
+    ] {
+        assert!(matches!(
+            issued(&platform, incomplete),
+            Err(InvitationError::Unavailable(_))
+        ));
+    }
 }
 
-// A platform that is away may be asked again; a refusal of the invitation
-// is final and names its reason. Bug prevented: a refused organization's
-// invitation retried as if the platform were down.
+// A platform that is away or overloaded may be asked again; a refusal, an
+// exhausted allowance and an ended invitation are each final and told apart.
+// Bug prevented: an organization without invitations left retried as if the
+// platform were busy, or an overloaded platform reported as an allowance
+// spent.
 #[tokio::test]
 async fn refusals_read_as_the_site_needs_them() {
     let answered = |status: Status| async move {
         let served = Installation::answering(move |_| {
-            Err::<RegistrationInvitationAdmission, _>(status.clone())
+            Err::<IssuedRegistrationInvitation, _>(status.clone())
         })
         .await;
-        at(&served.origin).admit(b"invitation").await
+        at(&served.origin).issue(b"request").await
     };
     let refused = ErrorReason::InsufficientPermissions;
     assert!(matches!(
         answered(stated(refused)).await,
         Err(InvitationError::Refused(why)) if why == refused.as_str()
     ));
+    assert!(matches!(
+        answered(stated(ErrorReason::QuotaExceeded)).await,
+        Err(InvitationError::Exhausted)
+    ));
+    assert!(matches!(
+        answered(stated(ErrorReason::InvalidState)).await,
+        Err(InvitationError::Ended)
+    ));
     for away in [
         Status::unavailable("away"),
         Status::resource_exhausted("busy"),
+        stated(ErrorReason::RateLimitExceeded),
+        stated(ErrorReason::ServiceMaintenance),
         Status::unimplemented("not served"),
     ] {
         let read = answered(away.clone()).await;
@@ -108,7 +136,7 @@ async fn refusals_read_as_the_site_needs_them() {
         );
     }
     assert!(matches!(
-        at(&nobody().await).admit(b"invitation").await,
+        at(&nobody().await).issue(b"request").await,
         Err(InvitationError::Unavailable(_))
     ));
 }

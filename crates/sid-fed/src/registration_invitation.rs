@@ -1,19 +1,20 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! A site's signed invitation of one visitor to register an account with the
-//! platform.
+//! A site's signed request for an invitation of one visitor to register an
+//! account with the platform.
 //!
 //! In plain words: a platform can keep its own registration closed and let
 //! only the organizations it permits invite new people from their own sites.
-//! The inviting site draws a single-use code for one visitor, writes it down
-//! with the entry the visitor came through and a short validity window, and
-//! signs that with the key the platform enrolled its site with. The platform
-//! learns from the signature alone which organization and site invited the
-//! visitor; nothing the browser carries can name another inviter.
+//! The inviting site writes down a reference of its own for one visitor, with
+//! the entry the visitor came through and a short validity window, and signs
+//! that with the key the platform enrolled its site with. The platform learns
+//! from the signature alone which organization and site asks, and issues the
+//! invitation itself; nothing the browser carries can name another inviter.
 //!
-//! The statement proves that the named site invited someone with this code.
-//! It is not an account, grants no role and says nothing about who the
-//! visitor is. Whether the organization may invite now, and whether the code
-//! was already used, are the platform's to decide.
+//! The statement proves that the named site asked for an invitation under
+//! this reference. It is not the invitation, grants no role and says nothing
+//! about who the visitor is. Whether the organization may invite now, how
+//! long the invitation lasts and whether it was used are the platform's to
+//! decide.
 //!
 //! This module VERIFIES: the site's participant certificate on its path to
 //! an admitted platform intermediate, the site's signature over the exact
@@ -46,12 +47,8 @@ pub const STATEMENT_TYPE: &str = "SIDRegistrationInvitation";
 /// The statement's purpose: registering an account with the platform.
 pub const ACCOUNT_REGISTRATION: &str = "account-registration";
 
-/// The bytes of an invitation code: 32, unique to the visitor the site
-/// invites; it identifies the invitation and is no secret by itself.
-pub const CODE_LEN: usize = 32;
-
-/// The longest validity window a statement may state, in seconds: an
-/// invitation is handed over at once, not kept.
+/// The longest validity window a statement may state, in seconds: a request
+/// is handed over at once, not kept.
 pub const MAX_WINDOW_SECS: i64 = 15 * 60;
 
 /// Why an invitation was not accepted.
@@ -84,9 +81,10 @@ pub struct Invitation {
     pub site: Uuid,
     /// The entry the visitor came through.
     pub mount: Mount,
-    /// The single-use code the site drew for this visitor.
-    pub code: [u8; CODE_LEN],
-    /// The first and last second the invitation speaks for.
+    /// The site's reference of this request: one reference is one
+    /// invitation, however often it is asked for. No secret.
+    pub request: Uuid,
+    /// The first and last second the request speaks for.
     pub not_before: i64,
     pub not_after: i64,
     /// The site's participant certificate (DER): `x5c[0]`.
@@ -105,12 +103,12 @@ impl Invitation {
         let mut put = |name: &str, value: Value| {
             statement.insert(name.to_owned(), value);
         };
-        put("code", json!(URL_SAFE_NO_PAD.encode(self.code)));
         put("mount", json!(self.mount.as_str()));
         put("not_after", json!(self.not_after));
         put("not_before", json!(self.not_before));
         put("organization", json!(self.organization.to_string()));
         put("purpose", json!(ACCOUNT_REGISTRATION));
+        put("request", json!(self.request.to_string()));
         put("site", json!(self.site.to_string()));
         put("type", json!(STATEMENT_TYPE));
         put("version", json!(1));
@@ -145,7 +143,7 @@ impl Invitation {
                 "organization",
                 "site",
                 "mount",
-                "code",
+                "request",
                 "not_before",
                 "not_after",
                 "x5c",
@@ -177,11 +175,6 @@ impl Invitation {
             .as_str()
             .and_then(Mount::parse)
             .ok_or(malformed("without an entry mount"))?;
-        let code = statement["code"]
-            .as_str()
-            .and_then(|text| URL_SAFE_NO_PAD.decode(text).ok())
-            .and_then(|bytes| <[u8; CODE_LEN]>::try_from(bytes).ok())
-            .ok_or(malformed("without a 256-bit code"))?;
         let (not_before, not_after) = (second("not_before")?, second("not_after")?);
         if not_before > not_after {
             return Err(malformed("with an empty time"));
@@ -208,7 +201,7 @@ impl Invitation {
             organization: identifier("organization")?,
             site: identifier("site")?,
             mount,
-            code,
+            request: identifier("request")?,
             not_before,
             not_after,
             certificate,

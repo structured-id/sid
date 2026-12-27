@@ -36,12 +36,12 @@ use sid_fed::passport_path::AcceptedParticipant;
 use sid_fed::recipient::{PresentedIdentities, RecipientError};
 use sid_fed::site_key::{SiteKey, SiteKeyError};
 use sid_keys::KeyManager;
-use sid_plugin::registration_invitation::{InvitationError, InvitationTransport};
+use sid_plugin::registration_invitation::{InvitationError, InvitationTransport, IssuedInvitation};
 use sid_plugin::site_admission::{AdmissionPublisher, PublishError, Published};
 use sid_plugin::storage::StorageBackend;
 
-/// How long a site's registration invitation is good for: it is handed to
-/// the platform at once, not kept.
+/// How long a site's request for a registration invitation is good for: it is
+/// handed to the platform at once, not kept.
 const INVITATION_VALIDITY: Duration = Duration::from_secs(5 * 60);
 
 /// How long a site's freshness question stands: it is answered at once. Well
@@ -161,7 +161,7 @@ pub enum FederationSiteError {
     /// This build names no platform to invite to.
     #[error("this installation names no platform to invite to")]
     NoPlatform,
-    /// The platform refused the invitation or did not answer.
+    /// The platform issued no usable invitation or did not answer.
     #[error(transparent)]
     Invitation(#[from] InvitationError),
     /// The login settings wait for the administrator's comparison with what
@@ -522,15 +522,16 @@ impl FederationSite {
         self.signed(held, &accepted, mount, now).await
     }
 
-    /// The site's signed invitation of one visitor who came through its
-    /// entry `mount` to register an account with the platform under the
-    /// single-use `code`, good for a few minutes and no longer than the
-    /// site's certificate stands. Who may ask for it is decided where the
-    /// call enters: the application's own server, never a browser.
+    /// The site's signed request, under its reference `request`, for an
+    /// invitation of one visitor who came through its entry `mount` to
+    /// register an account with the platform; good for a few minutes and no
+    /// longer than the site's certificate stands. Who may ask for it is
+    /// decided where the call enters: the application's own server, never a
+    /// browser.
     pub async fn invitation(
         &self,
         mount: &Mount,
-        code: [u8; sid_fed::registration_invitation::CODE_LEN],
+        request: uuid::Uuid,
     ) -> Result<Vec<u8>, FederationSiteError> {
         use sid_fed::registration_invitation::{Invitation, sealed};
         let now = SystemTime::now();
@@ -553,7 +554,7 @@ impl FederationSite {
             organization: accepted.participant.organization,
             site: accepted.participant.site,
             mount: mount.clone(),
-            code,
+            request,
             not_before: second(now)?,
             not_after: second((now + INVITATION_VALIDITY).min(accepted.until))?,
             certificate: held.certificate,
@@ -566,17 +567,18 @@ impl FederationSite {
     }
 
     /// Invite one visitor who came through `mount` to register with the
-    /// platform through `platform`, under `code`: the address to send the
-    /// visitor to. The platform admits an invitation once by its site and
-    /// code, so the same code invites the same visitor again.
+    /// platform through `platform`, under the reference `request`: the
+    /// invitation the platform issued. It issues one invitation per site and
+    /// reference, so the same reference answers the same invitation while it
+    /// can be used.
     pub async fn invite(
         &self,
         platform: &dyn InvitationTransport,
         mount: &Mount,
-        code: [u8; sid_fed::registration_invitation::CODE_LEN],
-    ) -> Result<url::Url, FederationSiteError> {
-        let invitation = self.invitation(mount, code).await?;
-        Ok(platform.admit(&invitation).await?)
+        request: uuid::Uuid,
+    ) -> Result<IssuedInvitation, FederationSiteError> {
+        let signed = self.invitation(mount, request).await?;
+        Ok(platform.issue(&signed).await?)
     }
 
     /// Whether a site certificate is held: only an enrolled site signs what
