@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.122](https://github.com/structured-id/sid/compare/v0.2.121...v0.2.122) - 2026-12-27
+
+### Added
+
+- *(federation)* call other installations over native gRPC ([#1266](https://github.com/structured-id/sid/pull/1266))
+
+### Other
+
+- update Cargo.lock dependencies
+
 ## [0.2.121](https://github.com/structured-id/sid/compare/v0.2.120...v0.2.121) - 2026-12-26
 
 ### Added
