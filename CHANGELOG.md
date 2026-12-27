@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.129](https://github.com/structured-id/sid/compare/v0.2.128...v0.2.129) - 2026-12-27
+
+### Added
+
+- *(storage)* replace resource access when expected ([#1287](https://github.com/structured-id/sid/pull/1287))
+
 ## [0.2.128](https://github.com/structured-id/sid/compare/v0.2.127...v0.2.128) - 2026-12-27
 
 ### Fixed
