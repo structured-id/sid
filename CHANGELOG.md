@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.127](https://github.com/structured-id/sid/compare/v0.2.126...v0.2.127) - 2026-12-27
+
+### Added
+
+- *(authz)* list the wider policies a scope is under ([#1281](https://github.com/structured-id/sid/pull/1281))
+
 ## [0.2.126](https://github.com/structured-id/sid/compare/v0.2.125...v0.2.126) - 2026-12-27
 
 ### Fixed
