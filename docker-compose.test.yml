@@ -1,13 +1,12 @@
-# The stores keep their data on disk, in volumes `down -v` removes, and every
-# service's memory is bounded: a stack left running holds no test data in RAM.
+# The databases' files are on disk, in volumes that outlive a restart and that
+# `down -v` removes. Redis, which persists nothing, and the servers' caches
+# stay in memory, within each service's limit.
 
 services:
   postgres-test:
     image: postgres:19-alpine
     container_name: sid-test-postgres
     mem_limit: 2g
-    # The data is disposable: nothing waits for the disk.
-    command: ["postgres", "-c", "fsync=off"]
     environment:
       POSTGRES_USER: sid
       POSTGRES_PASSWORD: sid_dev

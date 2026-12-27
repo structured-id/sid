@@ -21,6 +21,8 @@ cargo build
 # Run tests (requires PostgreSQL on port 54399)
 docker compose -f docker-compose.test.yml up -d
 cargo nextest run --workspace
+# Stop the test databases and delete their data
+docker compose -f docker-compose.test.yml down -v
 
 # Lint
 cargo clippy --all-targets --all-features -- -D warnings
