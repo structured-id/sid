@@ -84,7 +84,9 @@ sid-proto-build = { path = "crates/sid-proto-build", version = "0.2" }
 # build carries the Postgres and SQLite paths and nothing else. (The lockfile
 # still records every optional dependency of `sqlx`, the MySQL driver included;
 # that is how Cargo writes lockfiles and is unaffected by feature selection.)
-sqlx = { version = "0.9", default-features = false, features = [
+# 0.9.1 is the first release that admits the SQLite fixed for
+# RUSTSEC-2026-0459.
+sqlx = { version = "0.9.1", default-features = false, features = [
     "runtime-tokio",
     "macros",
     "migrate",
@@ -119,7 +121,7 @@ uuid = { version = "1", features = ["v4", "v5", "v7", "serde"] }
 
 # Time: instants are `jiff::Timestamp`, spans `jiff::SignedDuration`.
 jiff = { version = "1", features = ["serde"] }
-# PostgreSQL encoding of jiff values (resolves to the patched sqlx below).
+# PostgreSQL encoding of jiff values.
 jiff-sqlx = { version = "1", features = ["postgres"] }
 
 # Cryptography (OPAQUE)
@@ -261,15 +263,6 @@ sid-serve = { path = "crates/sid-serve" }
 sid-opaque-ke = { path = "crates/sid-opaque-ke" }
 sid-voprf = { path = "crates/sid-voprf" }
 sid-crypto = { path = "crates/sid-crypto" }
-# sqlx 0.9.0 caps libsqlite3-sys below 0.38; the SQLite fixed for
-# RUSTSEC-2026-0459 (CVE-2026-119375) is libsqlite3-sys 0.39, which sqlx main
-# admits (launchbadge/sqlx#4502) and no release does yet. Removed when one does.
-sqlx = { git = "https://github.com/launchbadge/sqlx", branch = "main" }
-sqlx-core = { git = "https://github.com/launchbadge/sqlx", branch = "main" }
-sqlx-macros = { git = "https://github.com/launchbadge/sqlx", branch = "main" }
-sqlx-macros-core = { git = "https://github.com/launchbadge/sqlx", branch = "main" }
-sqlx-postgres = { git = "https://github.com/launchbadge/sqlx", branch = "main" }
-sqlx-sqlite = { git = "https://github.com/launchbadge/sqlx", branch = "main" }
 
 # Line tables keep file:line in panics and backtraces at a fraction of full
 # debuginfo. Build scripts and proc-macros get the same setting, so a crate
