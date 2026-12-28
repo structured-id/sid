@@ -8,9 +8,9 @@
 //! shared origin. Several issuers share the host there, and the sign-in RPCs
 //! carry no issuer of their own, so the path names it. The handle must name an
 //! issuer of this installation; the sign-in surface and the methods admitting
-//! the browser's own session are published under it. Either way the call
-//! reaches the service at its gRPC path,
-//! carrying the path it was received on (and the issuer it addressed).
+//! the browser's own session or a client's own token are published under it.
+//! Either way the call reaches the service at its gRPC path, carrying the
+//! path it was received on (and the issuer it addressed).
 //!
 //! Native gRPC keeps its own paths, and reaches one issuer of a shared host
 //! below that issuer's path as a browser does: another installation asks it
@@ -22,7 +22,7 @@ use std::task::{Context, Poll};
 use sid_authn::issuer::{AddressedIssuer, IssuerRegistry};
 use sid_infra::authn::resource::TranscodedRequest;
 use sid_infra::grpc_error::{ApiError, ErrorReason, refuse};
-use sid_infra::route::{BrowserSurface, PEER_METHODS, api_method};
+use sid_infra::route::{BrowserSurface, PEER_METHODS, admits_client_token, api_method};
 use tonic::Status;
 use tonic::body::Body;
 use tonic::codegen::{BoxFuture, Service, http};
@@ -105,7 +105,9 @@ pub const BROWSER_METHODS: &[&str] = &[
 /// other installations call the issuer for ([`PEER_METHODS`]), and every
 /// method admitting the browser's own session on that surface, which an
 /// installation reached only through its issuer path (a hosted site) answers
-/// there to its own pages. A host's own service is on the surface only where
+/// there to its own pages. It answers its organization's own services there
+/// too: the methods of the public API admitting a client's own token
+/// ([`admits_client_token`]). A host's own service is on the surface only where
 /// the host enabled it, so the others served beside SID's stay off the issuer
 /// path. The access guard still admits each call by its rule, the
 /// installation's session and the page's origin.
@@ -113,6 +115,7 @@ pub(crate) fn published(method: &str, surface: &BrowserSurface) -> bool {
     BROWSER_METHODS.contains(&method)
         || PEER_METHODS.contains(&method)
         || surface.admits_own_session(method)
+        || admits_client_token(method)
 }
 
 /// The handle and the gRPC path of a call to `/i/{handle}/api/...`; `None`
