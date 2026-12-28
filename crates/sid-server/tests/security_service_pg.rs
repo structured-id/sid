@@ -7,7 +7,7 @@
 //!
 //! Run with: cargo test --test security_service_pg -- --test-threads=1
 
-mod common;
+use crate::common;
 
 use common::{issue_admin_token, test_jwt};
 use sid_authn::jwt::JwtService;

@@ -3,7 +3,7 @@
 //! provider accepts the connection, and a canonical refusal saying why not
 //! otherwise, never a success flag with the provider's text.
 
-mod common;
+use crate::common;
 
 use common::mock_storage::MockStorage;
 use common::{error_reason, issue_admin_token, test_jwt, test_key_manager, test_revocation};

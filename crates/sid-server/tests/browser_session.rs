@@ -5,7 +5,7 @@
 //! native client gets the access token in `authorization` metadata and no
 //! cookie; any other browser request is refused.
 
-mod common;
+use crate::common;
 
 use common::mock_storage::MockStorage;
 use common::opaque_client::{

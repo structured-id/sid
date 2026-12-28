@@ -3,7 +3,7 @@
 //! export not ready or past its window is FAILED_PRECONDITION, never an
 //! internal error, and only a ready export inside its window is acknowledged.
 
-mod common;
+use crate::common;
 
 use common::mock_storage::MockStorage;
 use common::{TestServices, issue_token, test_profile};

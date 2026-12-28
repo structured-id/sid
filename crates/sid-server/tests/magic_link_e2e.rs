@@ -6,7 +6,7 @@
 //!
 //! Requires sid-test-postgres on port 54399.
 
-mod common;
+use crate::common;
 
 use sid_authn::magic_link::{MagicLinkService, MagicLinkVerifyResult};
 use sid_core::models::{AuditEntry, MagicLinkSession};

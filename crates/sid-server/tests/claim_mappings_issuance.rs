@@ -4,7 +4,7 @@
 //! issuer's fields as they are without mappings; mappings that break field
 //! ownership fail the grant, and no token is returned.
 
-mod common;
+use crate::common;
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use common::TestServices;

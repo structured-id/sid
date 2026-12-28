@@ -4,7 +4,7 @@
 //! administrator. Without this, anyone could register an OAuth client or mint
 //! an initial access token for dynamic client registration.
 
-mod common;
+use crate::common;
 
 use common::mock_storage::MockStorage;
 use common::{TestServices, issue_admin_token, issue_token};

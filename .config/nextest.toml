@@ -9,7 +9,8 @@ experimental = ["setup-scripts"]
 # queued on the migrator's lock, in every test. Only the tests that reach a
 # shared database run its script, so suites on SQLite or no database stay
 # runnable without the compose stack. A test reaching a database its script
-# did not prepare fails, naming the cause: add its binary here.
+# did not prepare fails, naming the cause: add its binary here, and for
+# sid-server its file, which is a module of one of the suites.
 [scripts.setup.engine-database]
 command = "bash ci/prepare-test-database.sh engine"
 
@@ -31,16 +32,17 @@ command = "bash ci/prepare-test-database.sh coordinode"
 filter = """
 binary_id(sid-scim::scim_integration)
 | binary_id(structured-id::audit_partition) | binary_id(structured-id::closure_lifecycle)
-| binary_id(sid-server::anomaly_event_log) | binary_id(sid-server::authz_service_authz)
-| binary_id(sid-server::authz_service_errors) | binary_id(sid-server::device_location_integration)
-| binary_id(sid-server::email_handles) | binary_id(sid-server::enrollment_pg)
-| binary_id(sid-server::ip_allowlist_integration) | binary_id(sid-server::ip_reputation_integration)
-| binary_id(sid-server::keyed_assign_role) | binary_id(sid-server::keyed_store_conflicts)
-| binary_id(sid-server::machine_credential_pg) | binary_id(sid-server::magic_link_e2e)
-| binary_id(sid-server::mfa_enrollment) | binary_id(sid-server::new_ip_detection)
-| binary_id(sid-server::pat_admin_pg) | binary_id(sid-server::reset_sign_in_race)
-| binary_id(sid-server::role_administration)
-| binary_id(sid-server::role_administration_api) | binary_id(sid-server::set_role_assignments)
+| (binary_id(sid-server::accounts) & (
+    test(/^email_handles::/) | test(/^enrollment_pg::/) | test(/^mfa_enrollment::/)))
+| (binary_id(sid-server::administration) & (
+    test(/^authz_service_authz::/) | test(/^authz_service_errors::/) | test(/^keyed_assign_role::/)
+    | test(/^keyed_store_conflicts::/) | test(/^role_administration::/) | test(/^role_administration_api::/)
+    | test(/^set_role_assignments::/)))
+| (binary_id(sid-server::applications) & (test(/^machine_credential_pg::/) | test(/^pat_admin_pg::/)))
+| (binary_id(sid-server::sign_in) & (
+    test(/^anomaly_event_log::/) | test(/^device_location_integration::/) | test(/^ip_allowlist_integration::/)
+    | test(/^ip_reputation_integration::/) | test(/^magic_link_e2e::/) | test(/^new_ip_detection::/)
+    | test(/^reset_sign_in_race::/)))
 """
 setup = "engine-database"
 
@@ -55,19 +57,23 @@ setup = "storage-database"
 [[profile.default.scripts]]
 filter = """
 binary_id(sid-storage::postgres_integration) | binary_id(sid-authz::postgres_decisions)
-| binary_id(sid-authn::installation_dek) | binary_id(sid-server::account_integration_pg) | binary_id(sid-server::admitted_sign_in)
-| binary_id(sid-server::upstream_sign_in) | binary_id(sid-server::enrollment_pg)
-| binary_id(sid-server::flow_action_pg) | binary_id(sid-server::magic_link_e2e)
-| binary_id(sid-server::operation_retry_transports) | binary_id(sid-server::otp_mail_pg)
-| binary_id(sid-server::passwordless_registration_pg) | binary_id(sid-server::scim_http)
-| binary_id(sid-server::first_factor_enrollment_pg) | binary_id(sid-server::installation_work_pg)
-| binary_id(sid-server::security_service_pg) | binary_id(sid-server::shared_database_replicas)
-| binary_id(sid-server::reported_sessions) | binary_id(sid-server::email_settings_pg)
-| binary_id(sid-server::account_contact_confirmation_pg) | binary_id(sid-server::inherited_policies_pg)
-| (binary_id(sid-server::passkey_replicas) & test(/_on_postgres_replicas$/))
-| (binary_id(sid-server::backchannel_logout) & test(/_on_postgres$/))
+| binary_id(sid-authn::installation_dek)
+| (binary_id(sid-server::accounts) & (
+    test(/^account_contact_confirmation_pg::/) | test(/^account_integration_pg::/) | test(/^enrollment_pg::/)
+    | test(/^first_factor_enrollment_pg::/) | test(/^passwordless_registration_pg::/)
+    | test(/^security_service_pg::/)))
+| (binary_id(sid-server::administration) & (
+    test(/^email_settings_pg::/) | test(/^flow_action_pg::/) | test(/^inherited_policies_pg::/)
+    | test(/^scim_http::/)))
+| (binary_id(sid-server::applications) & test(/^backchannel_logout::.*_on_postgres$/))
+| (binary_id(sid-server::installation) & (
+    test(/^installation_work_pg::/) | test(/^operation_retry_transports::/)
+    | test(/^shared_database_replicas::/)))
+| (binary_id(sid-server::sign_in) & (
+    test(/^admitted_sign_in::/) | test(/^magic_link_e2e::/) | test(/^otp_mail_pg::/)
+    | test(/^reported_sessions::/) | test(/^upstream_sign_in::/)
+    | test(/^passkey_replicas::.*_on_postgres_replicas$/) | test(/^maintenance_sign_in::.*_on_postgres$/)))
 | (binary_id(sid-storage::maintenance_barrier) & test(/^postgres::/))
-| (binary_id(sid-server::maintenance_sign_in) & test(/_on_postgres$/))
 | (binary_id(structured-id) & test(/_on_postgres$/))
 """
 setup = "template-database"
@@ -122,7 +128,7 @@ slow-timeout = { period = "60s", terminate-after = 5 }
 # edit test commits three such changes). The budget catches a hang; it is
 # not a performance bound.
 [[profile.default.overrides]]
-filter = "binary_id(sid-server::zkpp_password_change) | test(a_depth_edit_compares_its_window_through_committed_changes)"
+filter = "test(/^zkpp_password_change::/) | test(a_depth_edit_compares_its_window_through_committed_changes)"
 slow-timeout = { period = "60s", terminate-after = 5 }
 
 # The installed single-thread TS prover generates four genuine proofs, plus

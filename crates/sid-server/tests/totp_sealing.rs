@@ -5,7 +5,7 @@
 //! codes. These tests pin that the database holds no usable seed and that a
 //! sealed seed moved to another profile's row is useless there.
 
-mod common;
+use crate::common;
 
 use common::mock_storage::MockStorage;
 use common::{TestServices, issue_token_with_session, test_profile};

@@ -4,7 +4,7 @@
 //! Exactly one account gets it, keeping its own spelling as the contact;
 //! the other is refused and stores nothing.
 
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

@@ -4,7 +4,7 @@
 //! through the built-in invite issuer role. An administrator keeps every
 //! invite operation; nobody else gets one.
 
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

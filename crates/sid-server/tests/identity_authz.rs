@@ -4,7 +4,7 @@
 //! and a personal access token never manages credentials, login handles or
 //! sessions.
 
-mod common;
+use crate::common;
 
 use common::mock_storage::MockStorage;
 use common::{

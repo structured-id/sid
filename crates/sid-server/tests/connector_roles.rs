@@ -4,7 +4,7 @@
 //! not retired. The engine then lets it perform SCIM actions there and
 //! nothing else.
 
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

@@ -7,7 +7,7 @@
 //! the caller's authority covers every managed role, the empty request
 //! included; administrative assignments of a managed role stay.
 
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

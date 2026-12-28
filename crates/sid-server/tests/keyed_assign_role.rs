@@ -7,7 +7,7 @@
 //! key is refused; retried role creation and membership removal answer as
 //! their first call and undo no later change.
 
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

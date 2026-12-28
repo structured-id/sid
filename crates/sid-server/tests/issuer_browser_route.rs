@@ -6,7 +6,7 @@
 //! attached; anything else under the prefix is refused there, and nothing
 //! falls back to another issuer.
 
-mod common;
+use crate::common;
 
 use std::convert::Infallible;
 use std::net::SocketAddr;

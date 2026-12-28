@@ -7,7 +7,7 @@
 //! account integration this server provisions is the client the host signs
 //! in as.
 
-mod common;
+use crate::common;
 
 use std::net::SocketAddr;
 use std::sync::Arc;

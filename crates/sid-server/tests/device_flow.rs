@@ -4,7 +4,7 @@
 //! from the token endpoint's device_code grant (RFC 8628 §3.4). Every refusal
 //! names its RFC 8628 §3.5 or RFC 6749 §5.2 code in `oauthError`.
 
-mod common;
+use crate::common;
 
 use common::mock_storage::MockStorage;
 use common::{TestServices, oauth_error, test_client, test_profile};

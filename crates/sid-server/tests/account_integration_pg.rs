@@ -4,7 +4,7 @@
 //! Each run gets an installation of its own, since the integration is a
 //! singleton of the database it lives in.
 
-mod common;
+use crate::common;
 
 use sid_authn::system_integration::{
     AccountSettings, account_integration, ensure_account_integration,

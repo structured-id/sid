@@ -6,7 +6,7 @@
 //! and after the issuer ends the session the listing shows the site's
 //! termination pending until the site confirms the addressed logout.
 
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 use std::time::Duration;

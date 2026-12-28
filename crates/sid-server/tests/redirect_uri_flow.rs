@@ -3,7 +3,7 @@
 //! client calls: a native application's loopback port, and a callback that
 //! was removed after a code was issued for it.
 
-mod common;
+use crate::common;
 
 use common::TestServices;
 use common::mock_storage::MockStorage;

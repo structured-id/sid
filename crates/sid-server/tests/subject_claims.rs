@@ -8,7 +8,7 @@
 //! identifier is a dedicated continuity flow, never an extra claim
 //! (`sid_legacy_sub` or any equivalent).
 
-mod common;
+use crate::common;
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use common::TestServices;

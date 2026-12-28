@@ -3,7 +3,7 @@
 //! only with an admin grant, only for a user's live sign-in, and only for as
 //! long as the recorded impersonation session exists.
 
-mod common;
+use crate::common;
 
 use common::mock_storage::MockStorage;
 use common::{TestServices, issue_token, issue_token_with_session, test_profile};

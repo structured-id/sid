@@ -4,7 +4,7 @@
 //! Tests invite CRUD lifecycle through EnrollmentServiceImpl
 //! with real PostgreSQL storage (port 54399).
 
-mod common;
+use crate::common;
 
 use common::test_jwt;
 use sid_core::models::AuditEntry;

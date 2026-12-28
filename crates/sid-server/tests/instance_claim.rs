@@ -7,7 +7,7 @@
 //! the token starts the same registration for that account and keeps its
 //! own.
 
-mod common;
+use crate::common;
 
 use common::mock_storage::MockStorage;
 use common::opaque_client::{login, try_register};

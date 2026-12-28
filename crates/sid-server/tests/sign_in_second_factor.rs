@@ -5,7 +5,7 @@
 //! session with a new credential. Before, the first factor was refused and
 //! the second could never be given.
 
-mod common;
+use crate::common;
 
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};

@@ -3,7 +3,7 @@
 //! email provider. Whoever controls it receives every outgoing magic link and
 //! reset email, so an unverified header must not be enough.
 
-mod common;
+use crate::common;
 
 use common::mock_storage::MockStorage;
 use common::{issue_admin_token, issue_token, test_jwt, test_revocation};

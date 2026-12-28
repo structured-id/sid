@@ -4,7 +4,7 @@
 //! requirement added later asks the user to step up, naming each unmet one by
 //! kind, and a policy that cannot be read admits nothing.
 
-mod common;
+use crate::common;
 
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};

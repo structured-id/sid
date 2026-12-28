@@ -4,7 +4,7 @@
 //! sign-ins, so a few callback retries cannot make an address or a country
 //! look familiar.
 
-mod common;
+use crate::common;
 
 use std::net::{IpAddr, SocketAddr};
 

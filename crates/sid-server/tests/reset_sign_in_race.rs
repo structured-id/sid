@@ -6,7 +6,7 @@
 //! the commit closes (session-management.md, credential reset and in-flight
 //! sign-in).
 
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

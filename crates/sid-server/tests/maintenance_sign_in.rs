@@ -4,7 +4,7 @@
 //! sign-in needs commit under BACKUP, while a registration, a change, meets
 //! the store's commit barrier however it reached the store.
 
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

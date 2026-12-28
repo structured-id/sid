@@ -3,7 +3,7 @@
 //! profile's record is not found as an unknown one is, and a failed read or
 //! an unknown input is refused instead of answered as something else.
 
-mod common;
+use crate::common;
 
 use common::mock_storage::MockStorage;
 use common::{TestServices, issue_admin_token, issue_token, test_profile};

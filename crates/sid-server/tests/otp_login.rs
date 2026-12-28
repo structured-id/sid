@@ -2,7 +2,7 @@
 //! Email OTP sign-in: an unknown address takes the same path as a known one,
 //! and a verified code signs in the profile the address routes to.
 
-mod common;
+use crate::common;
 
 use common::TestServices;
 use common::mock_storage::MockStorage;

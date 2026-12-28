@@ -5,7 +5,7 @@
 //! whose Profile is filled and who already shared a name and an email with the
 //! client.
 
-mod common;
+use crate::common;
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use common::mock_storage::MockStorage;

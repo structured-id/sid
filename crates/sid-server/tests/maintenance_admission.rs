@@ -4,7 +4,7 @@
 //! sign-in, FULL keeps only the use of issued credentials, and a service
 //! with a method that declares no purpose is never served.
 
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

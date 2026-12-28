@@ -7,7 +7,7 @@
 //! The test sets process settings, so it is the only test of its binary.
 #![cfg(all(feature = "http", feature = "storage-pg"))]
 
-mod common;
+use crate::common;
 
 use prost::Message;
 use sid_authn::browser_session::{BrowserCookie, BrowserCsrf, BrowserSecret};

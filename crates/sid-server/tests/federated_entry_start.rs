@@ -6,7 +6,7 @@
 //! entry asking for nothing, and is not started at all while the site cannot
 //! sign; an ordinary client carries no request and needs no site.
 
-mod common;
+use crate::common;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};

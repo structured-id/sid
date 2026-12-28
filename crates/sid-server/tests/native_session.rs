@@ -5,7 +5,7 @@
 //! generation again for a retried exchange, ends the session on a retired
 //! credential, and checks the proof against the request as addressed.
 
-mod common;
+use crate::common;
 
 use common::TestServices;
 use common::mock_storage::MockStorage;

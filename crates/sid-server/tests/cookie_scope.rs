@@ -2,7 +2,7 @@
 //! The installation cookie's domain scope at the HTTP edge: what the
 //! services receive and what the browser is sent under each scope setting.
 
-mod common;
+use crate::common;
 
 use std::sync::{Arc, Mutex};
 

@@ -5,8 +5,6 @@
 //! get_designated_countries() with real PostgreSQL (port 54399)
 //! and the full pipeline: designated locations → impossible travel suppression.
 
-mod common;
-
 use sid_authn::anomaly::{AnomalyDetector, LoginContext, RuleReaction};
 use sid_core::models::session::Session;
 use sid_core::models::{AuditEntry, Profile, ProfileId};

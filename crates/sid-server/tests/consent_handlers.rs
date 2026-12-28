@@ -5,7 +5,7 @@
 //! UpdateClaimConsent, DisconnectSite) via handler-level calls (MockStorage +
 //! real JWT); storage is covered by the storage conformance suite.
 
-mod common;
+use crate::common;
 
 use common::mock_storage::MockStorage;
 use common::{TestServices, issue_token, test_client, test_profile};

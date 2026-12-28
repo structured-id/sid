@@ -4,7 +4,7 @@
 //! Tests SecurityService.GetAnomalyEventLog RPC with real event persistence.
 //! Handler-level tests (MockStorage) + PostgreSQL integration (port 54399).
 
-mod common;
+use crate::common;
 
 use common::mock_storage::MockStorage;
 use common::{TestServices, issue_admin_token};

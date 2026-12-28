@@ -4,7 +4,7 @@
 //! The two admissions are independent, off until set, and the settings this
 //! build does not serve are neither reported nor accepted.
 
-mod common;
+use crate::common;
 
 use common::mock_storage::MockStorage;
 use common::{issue_admin_token, issue_token, test_jwt, test_key_manager, test_revocation};

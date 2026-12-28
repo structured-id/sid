@@ -4,7 +4,7 @@
 //! all, and a temporary role is that project role with an expiry. A request
 //! for a role the project does not define is refused when filed.
 
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

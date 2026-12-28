@@ -4,7 +4,7 @@
 //! password, its evidence and its OPRF key in one write, and the record the
 //! change stores opens only under the password the proof was made for.
 
-mod common;
+use crate::common;
 
 use common::mock_storage::MockStorage;
 use common::{TestServices, zkpp_client as client};

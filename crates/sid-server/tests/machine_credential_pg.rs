@@ -3,7 +3,7 @@
 //! 54399), where concurrent attempts of one command race for the user's
 //! last credential slot.
 
-mod common;
+use crate::common;
 
 use common::{issue_admin_token, test_jwt};
 use sid_core::models::machine_user::MAX_ACTIVE_CREDENTIALS;

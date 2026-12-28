@@ -4,7 +4,7 @@
 //! of them is instance administration; without this, anyone could enumerate
 //! every token and revoke the tokens of other users.
 
-mod common;
+use crate::common;
 
 use common::test_jwt;
 use sid_core::models::{AuditEntry, PersonalAccessToken, ProfileId, profile::Profile};

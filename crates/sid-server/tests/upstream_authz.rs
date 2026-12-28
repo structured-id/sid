@@ -5,7 +5,7 @@
 //! Without this, anyone could register an identity provider of their own and
 //! sign in as users it vouches for.
 
-mod common;
+use crate::common;
 
 use common::mock_storage::MockStorage;
 use common::{TestServices, issue_admin_token, issue_token};

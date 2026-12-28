@@ -3,7 +3,7 @@
 //! reveal whose session it is. The caller authenticates; only the owner or an
 //! administrator learns the ProfileId and validity.
 
-mod common;
+use crate::common;
 
 use common::mock_storage::MockStorage;
 use common::{TestServices, issue_admin_token, issue_token, test_profile};
