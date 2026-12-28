@@ -11,21 +11,21 @@ experimental = ["setup-scripts"]
 # runnable without the compose stack. A test reaching a database its script
 # did not prepare fails, naming the cause: add its binary here.
 [scripts.setup.engine-database]
-command = "cargo run --locked --quiet -p sid-storage --features test-support --example prepare_test_database -- engine"
+command = "bash ci/prepare-test-database.sh engine"
 
 [scripts.setup.storage-database]
-command = "cargo run --locked --quiet -p sid-storage --features test-support --example prepare_test_database -- storage"
+command = "bash ci/prepare-test-database.sh storage"
 
 # A test about the installation as a whole runs in a database of its own,
 # copied from this template (CREATE DATABASE ... TEMPLATE), not migrated per
 # test.
 [scripts.setup.template-database]
-command = "cargo run --locked --quiet -p sid-storage --features test-support --example prepare_test_database -- template"
+command = "bash ci/prepare-test-database.sh template"
 
 # Each CoordiNode test opens a copy of one store with SID's schema declared;
 # declaring it per test (every constraint and index) took seconds each.
 [scripts.setup.coordinode-template]
-command = "cargo run --locked --quiet -p sid-storage --features test-support,storage-coordinode --example prepare_test_database -- coordinode"
+command = "bash ci/prepare-test-database.sh coordinode"
 
 [[profile.default.scripts]]
 filter = """

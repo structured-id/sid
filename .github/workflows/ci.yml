@@ -70,40 +70,45 @@ jobs:
       matrix:
         include:
           - group: storage
-            args: -p sid-storage -p sid-authz
+            packages: -p sid-storage -p sid-authz
           - group: crypto
             # The last three by their path: the engine takes their releases from
             # the registry, so beside it their names mean two packages. The
             # runner's shell expands the variable.
-            args: >-
+            packages: >-
               -p sid-authn -p sid-core -p sid-keys
-              -p "path+file://$GITHUB_WORKSPACE/crates/sid-opaque-ke"
-              -p "path+file://$GITHUB_WORKSPACE/crates/sid-voprf"
-              -p "path+file://$GITHUB_WORKSPACE/crates/sid-crypto"
+              -p path+file://$GITHUB_WORKSPACE/crates/sid-opaque-ke
+              -p path+file://$GITHUB_WORKSPACE/crates/sid-voprf
+              -p path+file://$GITHUB_WORKSPACE/crates/sid-crypto
           # Named as test targets, not filtered: a filter still builds and
           # links every test binary of the server (over a hundred, five
           # minutes) to run these three.
           - group: server flows
             cache: server
             browser: true
+            packages: -p sid-server
             args: >-
-              -p sid-server --test zkpp_password_change
+              --test zkpp_password_change
               --test packaged_password_client --test zkpp_login
           - group: server
+            packages: -p sid-server
             args: >-
-              -p sid-server -E 'not (binary_id(sid-server::zkpp_password_change)
+              -E 'not (binary_id(sid-server::zkpp_password_change)
               | binary_id(sid-server::packaged_password_client)
               | binary_id(sid-server::zkpp_login))'
           - group: rest
             doc: true
-            args: >-
-              --workspace --exclude sid-storage --exclude sid-authz
+            # sid-storage is left out below: its program that prepares the
+            # test databases is built over this selection.
+            packages: >-
+              --workspace --exclude sid-authz
               --exclude sid-authn --exclude sid-core --exclude sid-keys
               --exclude sid-opaque-ke --exclude sid-voprf --exclude sid-crypto
               --exclude sid-server
+            args: --exclude sid-storage
     env:
       CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C linker-features=-lld -C link-arg=-fuse-ld=mold
-      DEPENDENCIES: profile.dev.package."*".opt-level=0
+      TEST_BUILD_CONFIG: profile.dev.package."*".opt-level=0
     steps:
       - uses: rui314/setup-mold@v1
       - uses: actions/checkout@v7
@@ -152,11 +157,15 @@ jobs:
       # builds; sid-crypto holds the server primitives and runs here.
       - name: Tests
         env:
+          PACKAGES: ${{ matrix.packages }}
           ARGS: ${{ matrix.args }}
-        run: eval cargo nextest run --locked --config '"$DEPENDENCIES"' --all-features --profile ci "$ARGS"
+        run: |
+          eval "export TEST_PACKAGES=\"$PACKAGES\""
+          eval cargo nextest run --locked --config '"$TEST_BUILD_CONFIG"' \
+            "$TEST_PACKAGES" --all-features --profile ci "$ARGS"
       - name: Doc tests
         if: matrix.doc
-        run: cargo test --locked --config "$DEPENDENCIES" --doc --workspace --all-features
+        run: cargo test --locked --config "$TEST_BUILD_CONFIG" --doc --workspace --all-features
 
   # The check the branch rules require: passes only when every group did.
   test:
