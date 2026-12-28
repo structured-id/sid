@@ -97,7 +97,6 @@ jobs:
               | binary_id(sid-server::packaged_password_client)
               | binary_id(sid-server::zkpp_login))'
           - group: rest
-            doc: true
             # sid-storage is left out below: its program that prepares the
             # test databases is built over this selection.
             packages: >-
@@ -105,7 +104,7 @@ jobs:
               --exclude sid-authn --exclude sid-core --exclude sid-keys
               --exclude sid-opaque-ke --exclude sid-voprf --exclude sid-crypto
               --exclude sid-server
-            args: --exclude sid-storage
+            without: --exclude sid-storage
     env:
       CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C linker-features=-lld -C link-arg=-fuse-ld=mold
       TEST_BUILD_CONFIG: profile.dev.package."*".opt-level=0
@@ -158,14 +157,17 @@ jobs:
       - name: Tests
         env:
           PACKAGES: ${{ matrix.packages }}
-          ARGS: ${{ matrix.args }}
+          ARGS: ${{ matrix.without }} ${{ matrix.args }}
         run: |
           eval "export TEST_PACKAGES=\"$PACKAGES\""
           eval cargo nextest run --locked --config '"$TEST_BUILD_CONFIG"' \
             "$TEST_PACKAGES" --all-features --profile ci "$ARGS"
+      # Of the group's own packages, over what their tests compiled.
       - name: Doc tests
-        if: matrix.doc
-        run: cargo test --locked --config "$TEST_BUILD_CONFIG" --doc --workspace --all-features
+        if: ${{ !matrix.cache }}
+        env:
+          PACKAGES: ${{ matrix.packages }} ${{ matrix.without }}
+        run: eval cargo test --locked --config '"$TEST_BUILD_CONFIG"' --doc "$PACKAGES" --all-features
 
   # The check the branch rules require: passes only when every group did.
   test:
