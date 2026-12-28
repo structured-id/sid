@@ -7,22 +7,19 @@
 # (the filter fetches the location database again; a cached layer would keep
 # an old edition)
 #
-# Compilation cache: the registry, the git checkouts and the build directory
-# are BuildKit cache mounts, so a rebuild compiles what changed instead of the
-# whole dependency tree. The host's own cache is deliberately not mounted: a
-# cache key includes the compiler and the target, so a macOS aarch64 cache
-# yields no hits for a linux build and only puts two unrelated caches in one
-# directory. `sharing=locked` is not decoration either: cargo takes an
-# exclusive lock on a build directory, so two builds sharing one must queue
-# rather than corrupt it, and the id keeps this image's directory apart from
-# another image's.
-#
-# The mounts live outside the image, so anything the runtime stage needs is
-# copied out of them inside the same RUN. Reclaimed with
-# `docker buildx prune --filter until=168h`.
+# ── Stage 1: Dependencies ───────────────────────────────────────
+# The dependencies compile in a layer of their own, from the manifests alone:
+# a source change or a new version of the workspace leaves the layer as it is.
+# A layer, not a cache mount, because a layer can be kept in a registry and
+# so outlives the machine that built it.
+FROM docker.io/lukemathwalker/cargo-chef:latest-rust-trixie AS planner
+WORKDIR /build
+COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
+COPY crates/ crates/
+COPY zkpp/ zkpp/
+RUN cargo chef prepare --recipe-path recipe.json
 
-# ── Stage 1: Build ──────────────────────────────────────────────
-FROM docker.io/library/rust:trixie AS builder
+FROM docker.io/library/rust:trixie AS dependencies
 
 WORKDIR /build
 
@@ -34,7 +31,20 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     protobuf-compiler libprotobuf-dev \
     && rm -rf /var/lib/apt/lists/*
 
-# Copy workspace manifests first for layer caching
+COPY --from=planner /usr/local/cargo/bin/cargo-chef /usr/local/cargo/bin/cargo-chef
+COPY --from=planner /build/recipe.json ./
+# Outside the workspace, so the recipe carries no manifest of it.
+COPY zkpp/ zkpp/
+# Not --locked: the recipe gives the workspace's own crates a placeholder
+# version. Every other package keeps the version the lockfile names, and the
+# build below takes the lockfile as it is.
+RUN cargo chef cook --release -p sid-server \
+    --no-default-features \
+    --features embedded-dev,ui
+
+# ── Stage 2: Build ──────────────────────────────────────────────
+FROM dependencies AS builder
+
 COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY crates/ crates/
 # The storage crate compiles its schema migrations in from here.
@@ -58,10 +68,7 @@ COPY platform-cas.jso[n] ./
 # Build embedded mode: SQLite backend, REST beside gRPC and the web UI
 # (`ui`), no telemetry. The event bus is the in-process one: required work lives in
 # SQLite and the work runner executes it, so the image carries no broker.
-RUN --mount=type=cache,id=sid-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
-    --mount=type=cache,id=sid-cargo-git,target=/usr/local/cargo/git,sharing=locked \
-    --mount=type=cache,id=sid-target-embedded,target=/build/target,sharing=locked \
-    cargo build --release -p sid-server \
+RUN cargo build --locked --release -p sid-server \
     --no-default-features \
     --features embedded-dev,ui \
     && strip target/release/sid \

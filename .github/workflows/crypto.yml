@@ -32,6 +32,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: crypto
+          # Only main writes a cache; see ci.yml.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       # Each feature profile's tests, lint and doc tests; every profile runs,
       # then the step fails if any did.
       - name: Feature profiles

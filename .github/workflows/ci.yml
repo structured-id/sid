@@ -16,7 +16,16 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
+  # A panic names its file and line without debug information; leaving it out
+  # makes the builds and the caches smaller.
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_DEV_BUILD_OVERRIDE_DEBUG: 0
 
+# The compile caches of a repository share 10 GB, and past it GitHub removes
+# the least recently used. So only main writes them, a pull request reads
+# them; jobs that build the same dependencies share one; and a job that saves
+# little time by a cache, or is short without it, keeps none.
+#
 # The jobs that build Rust link the host target with mold, installed by
 # their first step: fewer threads and less disk work than the bundled
 # rust-lld. Opting out of rust-lld is stable only on the x86_64 Linux target,
@@ -42,6 +51,8 @@ jobs:
         with:
           tool: protoc
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo fmt --all --check
       - run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 
@@ -68,6 +79,7 @@ jobs:
           # links every test binary of the server (over a hundred, five
           # minutes) to run these three.
           - group: server flows
+            cache: server
             browser: true
             args: >-
               -p sid-server --test zkpp_password_change
@@ -103,7 +115,8 @@ jobs:
           tool: cargo-nextest
       - uses: Swatinem/rust-cache@v2
         with:
-          key: tests-${{ matrix.group }}
+          key: tests-${{ matrix.cache || matrix.group }}
+          save-if: ${{ github.ref == 'refs/heads/main' && !matrix.cache }}
       # PostgreSQL, Redis and NATS as the integration tests expect them locally.
       - name: Test services
         run: docker compose -f docker-compose.test.yml up -d --wait
@@ -176,10 +189,13 @@ jobs:
           - cluster: each feature 2/2
             parts: "each-workspace:2/2"
           - cluster: server powerset 1/2
+            uncached: true
             parts: "each-server:1/2"
           - cluster: server powerset 2/2
+            uncached: true
             parts: "each-server:2/2"
           - cluster: closures and consumers
+            uncached: true
             parts: "closure crypto transport consumers each-migrate"
     env:
       CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C linker-features=-lld -C link-arg=-fuse-ld=mold
@@ -199,8 +215,10 @@ jobs:
         with:
           tool: cargo-hack
       - uses: Swatinem/rust-cache@v2
+        if: ${{ !matrix.uncached }}
         with:
           key: isolation-${{ matrix.parts }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       # Each package builds with the features it declares itself: a workspace
       # build unifies features across packages and hides a missing declaration.
       # Client-facing packages also must not pull server or storage crates.
@@ -305,4 +323,6 @@ jobs:
         with:
           tool: cargo-zigbuild
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo zigbuild --locked --release -p sid-server --target x86_64-unknown-linux-musl

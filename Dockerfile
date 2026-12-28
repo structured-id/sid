@@ -8,11 +8,19 @@
 #
 # The binary compiles in a Debian build stage of the release the runtime
 # runs: it then needs the runtime's glibc and the baseline x86-64 ISA, never
-# what the machine running the build happens to have. Cache mounts are the
-# same as in Dockerfile.embedded, under their own ids.
+# what the machine running the build happens to have.
 
-# ── Stage 1: Build ──────────────────────────────────────────────
-FROM docker.io/library/rust:trixie AS builder
+# ── Stage 1: Dependencies ───────────────────────────────────────
+# The dependencies compile in a layer of their own, from the manifests alone:
+# a source change or a new version of the workspace leaves the layer as it is.
+FROM docker.io/lukemathwalker/cargo-chef:latest-rust-trixie AS planner
+WORKDIR /build
+COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
+COPY crates/ crates/
+COPY zkpp/ zkpp/
+RUN cargo chef prepare --recipe-path recipe.json
+
+FROM docker.io/library/rust:trixie AS dependencies
 
 WORKDIR /build
 
@@ -21,6 +29,18 @@ WORKDIR /build
 RUN apt-get update && apt-get install -y --no-install-recommends \
     protobuf-compiler libprotobuf-dev \
     && rm -rf /var/lib/apt/lists/*
+
+COPY --from=planner /usr/local/cargo/bin/cargo-chef /usr/local/cargo/bin/cargo-chef
+COPY --from=planner /build/recipe.json ./
+# Outside the workspace, so the recipe carries no manifest of it.
+COPY zkpp/ zkpp/
+# Not --locked: the recipe gives the workspace's own crates a placeholder
+# version. Every other package keeps the version the lockfile names, and the
+# build below takes the lockfile as it is.
+RUN cargo chef cook --release -p sid-server
+
+# ── Stage 2: Build ──────────────────────────────────────────────
+FROM dependencies AS builder
 
 COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY crates/ crates/
@@ -41,10 +61,7 @@ ENV SID_BUILD_PLATFORM_CAS=${SID_BUILD_PLATFORM:+/build/platform-cas.json}
 # fetched.
 COPY platform-cas.jso[n] ./
 
-RUN --mount=type=cache,id=sid-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
-    --mount=type=cache,id=sid-cargo-git,target=/usr/local/cargo/git,sharing=locked \
-    --mount=type=cache,id=sid-target-ce,target=/build/target,sharing=locked \
-    cargo build --locked --release -p sid-server \
+RUN cargo build --locked --release -p sid-server \
     && strip target/release/sid \
     && install -D target/release/sid /out/sid
 
@@ -78,7 +95,7 @@ FROM docker.io/library/rust:trixie AS geoip
 COPY crates/sid-server/packaging/geoip/ /geoip/
 RUN sh /geoip/fetch.sh /geoip/dbip-country-lite.mmdb
 
-# ── Stage 2: Runtime ────────────────────────────────────────────
+# ── Stage 3: Runtime ────────────────────────────────────────────
 FROM docker.io/library/debian:trixie-slim
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
