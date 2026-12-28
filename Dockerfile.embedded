@@ -75,7 +75,7 @@ RUN cargo build --locked --release -p sid-server \
     && install -D target/release/sid /out/sid \
     && install -d -m 0700 /out/data
 
-# ── Stage 2: Web UI ─────────────────────────────────────────────
+# ── Stage 3: Web UI ─────────────────────────────────────────────
 # The account pages and the administration console, built the way the UI
 # workspace's own CI builds them: each application installs its locked
 # dependencies and builds its static bundle. The workspace is fetched at the
@@ -104,7 +104,7 @@ FROM docker.io/library/rust:trixie AS geoip
 COPY crates/sid-server/packaging/geoip/ /geoip/
 RUN sh /geoip/fetch.sh /geoip/dbip-country-lite.mmdb
 
-# ── Stage 3: Runtime ────────────────────────────────────────────
+# ── Stage 4: Runtime ────────────────────────────────────────────
 FROM gcr.io/distroless/cc-debian13:nonroot
 
 COPY --from=builder /out/sid /usr/local/bin/sid

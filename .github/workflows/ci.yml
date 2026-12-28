@@ -103,6 +103,7 @@ jobs:
               --exclude sid-server
     env:
       CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C linker-features=-lld -C link-arg=-fuse-ld=mold
+      DEPENDENCIES: profile.dev.package."*".opt-level=0
     steps:
       - uses: rui314/setup-mold@v1
       - uses: actions/checkout@v7
@@ -152,10 +153,10 @@ jobs:
       - name: Tests
         env:
           ARGS: ${{ matrix.args }}
-        run: eval cargo nextest run --locked --all-features --profile ci "$ARGS"
+        run: eval cargo nextest run --locked --config '"$DEPENDENCIES"' --all-features --profile ci "$ARGS"
       - name: Doc tests
         if: matrix.doc
-        run: cargo test --locked --doc --workspace --all-features
+        run: cargo test --locked --config "$DEPENDENCIES" --doc --workspace --all-features
 
   # The check the branch rules require: passes only when every group did.
   test:

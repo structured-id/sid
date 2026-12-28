@@ -18,6 +18,9 @@ services:
     image: postgres:19-alpine
     container_name: sid-test-postgres
     mem_limit: 2g
+    # Nothing here outlives the host's crash, so no commit and no dropped
+    # database waits for the disk.
+    command: ["postgres", "-c", "fsync=off", "-c", "full_page_writes=off"]
     environment:
       POSTGRES_USER: sid
       POSTGRES_PASSWORD: sid_dev
