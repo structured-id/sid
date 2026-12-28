@@ -6,7 +6,7 @@
 //! client's; an inspector acts under its own restrictions, and when the
 //! permission cannot be decided no claim is disclosed.
 
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

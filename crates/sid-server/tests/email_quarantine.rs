@@ -5,7 +5,7 @@
 //! exactly as for an address nobody holds. An administrator repairs it on an
 //! address they assert; the owner alone cannot without confirming it.
 
-mod common;
+use crate::common;
 
 use common::TestServices;
 use common::mock_storage::MockStorage;

@@ -5,7 +5,7 @@
 //! answer with the winner's recorded result; a command's answer is the state
 //! its own commit left, never one read before it.
 
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

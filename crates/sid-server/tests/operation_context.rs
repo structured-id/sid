@@ -4,7 +4,7 @@
 //! any method runs, a call with one goes on, and over HTTP both headers
 //! reach the boundary through the transcoder.
 
-mod common;
+use crate::common;
 
 use std::net::SocketAddr;
 use std::sync::Arc;

@@ -4,8 +4,6 @@
 //! Tests has_recent_session_from_ip() with real PostgreSQL (port 54399)
 //! and the full pipeline: session history → LoginContext.new_ip → anomaly rule.
 
-mod common;
-
 use sid_authn::anomaly::{AnomalyDetector, LoginContext, RuleReaction};
 use sid_core::models::session::Session;
 use sid_core::models::{AuditEntry, ProfileId};

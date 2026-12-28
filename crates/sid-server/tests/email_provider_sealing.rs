@@ -4,7 +4,7 @@
 //! whoever holds them sends mail as the instance, so a database dump must not
 //! yield them.
 
-mod common;
+use crate::common;
 
 use common::mock_storage::MockStorage;
 use common::{issue_admin_token, test_jwt, test_key_manager, test_revocation};

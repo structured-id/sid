@@ -3,7 +3,7 @@
 //! validated before anything is looked up, and an absent or malformed one is
 //! refused as that field, never answered as an unknown or expired ceremony.
 
-mod common;
+use crate::common;
 
 use common::TestServices;
 use common::mock_storage::MockStorage;

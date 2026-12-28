@@ -2,7 +2,7 @@
 //! Durable operation results: a keyed ordinary mutation retried after its
 //! response was lost returns the original outcome and executes once.
 
-mod common;
+use crate::common;
 
 use common::mock_storage::MockStorage;
 use common::{TestServices, issue_admin_token};

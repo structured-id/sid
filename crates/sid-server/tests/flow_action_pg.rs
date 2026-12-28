@@ -2,7 +2,7 @@
 //! FlowActionService over PostgreSQL (port 54399): an action is addressed
 //! by its project, flow type and id together.
 
-mod common;
+use crate::common;
 
 use common::{issue_admin_token, test_jwt};
 use sid_core::models::{AuditEntry, FlowActionId, ProfileId, ProjectId};

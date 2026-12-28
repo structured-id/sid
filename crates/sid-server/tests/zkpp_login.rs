@@ -3,7 +3,7 @@
 //! OPAQUE login: both run on the one stored server setup under the
 //! credential's own OPRF key, the one the client registered against.
 
-mod common;
+use crate::common;
 
 use common::TestServices;
 use common::mock_storage::MockStorage;

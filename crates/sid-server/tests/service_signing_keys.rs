@@ -5,7 +5,7 @@
 //! It reaches that issuer's keys only; the administrator's session stays
 //! admitted beside it.
 
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

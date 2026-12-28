@@ -4,7 +4,7 @@
 //! derivation or database recovery (which have separate acceptance tests).
 #![cfg(feature = "client-conformance")]
 
-mod common;
+use crate::common;
 
 use common::{TestServices, mock_storage::MockStorage, zkpp_client};
 use serde_json::{Value, json};

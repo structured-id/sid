@@ -4,7 +4,7 @@
 //! host. A local ceremony started from any other page is refused before
 //! anything is spent; a native client keeps its own transport.
 
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

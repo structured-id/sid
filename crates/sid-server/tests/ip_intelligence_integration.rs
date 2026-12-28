@@ -20,9 +20,7 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 use std::time::Duration;
 
-#[path = "../../../tests/support/crypto.rs"]
-mod test_crypto;
-use test_crypto::with_tls;
+use crate::common::crypto::with_tls;
 
 fn no_cache() -> Arc<dyn sid_plugin::cache::CacheBackend> {
     Arc::new(NoCacheBackend)

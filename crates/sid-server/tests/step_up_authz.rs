@@ -4,7 +4,7 @@
 //! cannot reveal another user's enrolled factors or start a WebAuthn
 //! challenge over their passkeys.
 
-mod common;
+use crate::common;
 
 use common::mock_storage::MockStorage;
 use common::{TestServices, issue_token_with_session, test_profile};

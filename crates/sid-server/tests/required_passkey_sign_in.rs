@@ -4,7 +4,7 @@
 //! sign-in, after the factors the requirements ask, and that registration
 //! completes the sign-in once. The registration is never a level of its own.
 
-mod common;
+use crate::common;
 
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};

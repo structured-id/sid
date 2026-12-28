@@ -2,7 +2,7 @@
 //! Sign-in refusals that must not tell whether an account exists or what it
 //! holds, and password guesses that must count toward the lockout.
 
-mod common;
+use crate::common;
 
 use common::TestServices;
 use common::mock_storage::MockStorage;

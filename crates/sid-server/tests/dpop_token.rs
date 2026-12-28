@@ -5,7 +5,7 @@
 //! the issued access token to the key, and a refused one is reported as
 //! `invalid_dpop_proof`.
 
-mod common;
+use crate::common;
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use common::TestServices;

@@ -4,7 +4,7 @@
 //! factor is not extended from a weaker session, and a password-only account
 //! enrolls its first strong factor without a factor it never had.
 
-mod common;
+use crate::common;
 
 use common::mock_storage::MockStorage;
 use common::{TestServices, authenticated_session, stored_session_token};

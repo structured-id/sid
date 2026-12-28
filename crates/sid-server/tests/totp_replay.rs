@@ -3,7 +3,7 @@
 //! refuse a second use of a code after it was accepted, anywhere within its
 //! validity window and on any path that takes it.
 
-mod common;
+use crate::common;
 
 use common::mock_storage::MockStorage;
 use common::{TestServices, issue_token_with_session, test_profile};

@@ -4,7 +4,7 @@
 //! that must not be redirected (RFC 6749 §4.1.2.1). The front channel
 //! redirects only what comes after that point.
 
-mod common;
+use crate::common;
 
 use common::mock_storage::MockStorage;
 use common::{TestServices, test_client, test_profile};

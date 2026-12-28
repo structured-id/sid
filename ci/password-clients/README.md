@@ -15,7 +15,7 @@ to the test-process adapter.
 npm ci --ignore-scripts --prefix ci/password-clients
 ci/password-clients/node_modules/.bin/playwright install chromium
 cargo nextest run --locked -p sid-server --features client-conformance \
-  --test packaged_password_client
+  --test password_flows packaged_password_client::
 ```
 
 Node 24, Chromium and the locked dependency set are used in CI. The test requires actual

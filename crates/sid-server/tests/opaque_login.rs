@@ -3,7 +3,7 @@
 //! whether a guessed password was right, attempts are limited before any
 //! password work, and a login never brings back a revoked password.
 
-mod common;
+use crate::common;
 
 use common::TestServices;
 use common::mock_storage::MockStorage;

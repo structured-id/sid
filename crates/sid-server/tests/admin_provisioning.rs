@@ -3,7 +3,7 @@
 //! not at all: profile, signup principal and contact rows in one write, the
 //! principal linked to the contact row it came from.
 
-mod common;
+use crate::common;
 
 use common::mock_storage::MockStorage;
 use common::{TestServices, issue_admin_token};

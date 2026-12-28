@@ -4,7 +4,7 @@
 //! administrator (the decision, the claim, the last-administrator guard, the
 //! token) sees the same assignment; and the last one is kept.
 
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

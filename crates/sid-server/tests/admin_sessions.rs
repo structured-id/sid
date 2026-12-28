@@ -4,7 +4,7 @@
 //! retry with the first count and stops their tokens at once; ending every
 //! session takes the exact confirmation and changes nothing without it.
 
-mod common;
+use crate::common;
 
 use common::mock_storage::MockStorage;
 use common::{

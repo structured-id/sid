@@ -4,7 +4,7 @@
 //! server's issuer registry over gRPC. Nothing is hand-built: the token
 //! format, the registry answer and the verifier meet as in a deployment.
 
-mod common;
+use crate::common;
 
 use std::net::SocketAddr;
 

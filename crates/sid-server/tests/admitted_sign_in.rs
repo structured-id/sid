@@ -5,7 +5,7 @@
 //! the browser gets the IdP session cookie. The session records the
 //! attested methods and authentication time, never a local method.
 
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

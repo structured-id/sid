@@ -4,7 +4,7 @@
 //! administrator gives the site. The name is the site's label alone: it
 //! changes neither the organization nor the addresses.
 
-mod common;
+use crate::common;
 
 use common::mock_storage::MockStorage;
 use common::{issue_admin_token, issue_token, test_jwt, test_key_manager, test_revocation};

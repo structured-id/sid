@@ -6,7 +6,7 @@
 //!
 //! Requires sid-test-postgres on port 54399.
 
-mod common;
+use crate::common;
 
 use common::{issue_token, test_jwt};
 use sid_authn::revocation_cache::RevocationCache;

@@ -3,7 +3,7 @@
 //! the pass it earns answers that sign-in's retry once, from the same client,
 //! and never lifts a lockout.
 
-mod common;
+use crate::common;
 
 use std::net::{IpAddr, SocketAddr};
 

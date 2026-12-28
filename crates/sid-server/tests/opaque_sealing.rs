@@ -4,7 +4,7 @@
 //! sealing keeps a database dump from yielding the records an offline attack
 //! would start from).
 
-mod common;
+use crate::common;
 
 use common::TestServices;
 use common::mock_storage::MockStorage;

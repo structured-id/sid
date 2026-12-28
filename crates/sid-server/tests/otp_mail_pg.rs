@@ -7,7 +7,7 @@
 //!
 //! Requires sid-test-postgres on port 54399.
 
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 use std::time::Duration;

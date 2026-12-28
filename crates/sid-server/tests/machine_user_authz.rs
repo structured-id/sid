@@ -4,7 +4,7 @@
 //! anyone could mint a service account, issue it a secret and grant it the
 //! right to act as any user.
 
-mod common;
+use crate::common;
 
 use common::mock_storage::MockStorage;
 use common::{TestServices, issue_admin_token, issue_token};

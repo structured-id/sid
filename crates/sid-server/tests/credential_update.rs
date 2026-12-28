@@ -2,7 +2,7 @@
 //! UpdateCredential changes the label of an active credential only: a revoked
 //! credential answers as absent and keeps its state.
 
-mod common;
+use crate::common;
 
 use common::mock_storage::MockStorage;
 use common::{TestServices, fresh_token};

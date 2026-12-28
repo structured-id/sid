@@ -3,7 +3,7 @@
 //! access guard: the session read with its CSRF token from an admitted
 //! origin, and signing out of it.
 
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

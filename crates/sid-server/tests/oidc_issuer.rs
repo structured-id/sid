@@ -3,7 +3,7 @@
 //! issuer URL and public keys, a registered resource its issuer, indicator
 //! and state; anything else yields nothing to fall back on.
 
-mod common;
+use crate::common;
 
 use common::TestServices;
 use common::mock_storage::MockStorage;

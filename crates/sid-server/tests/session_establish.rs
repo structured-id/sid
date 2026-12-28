@@ -4,7 +4,7 @@
 //! selected scope admits, as a host-only cookie there, and nothing else
 //! establishes it.
 
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

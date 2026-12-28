@@ -3,7 +3,7 @@
 //! gRPC and reached over HTTP through the transcoder, as relying parties and
 //! gateways (Kong, Envoy) fetch them.
 
-mod common;
+use crate::common;
 
 use std::net::SocketAddr;
 use std::sync::Arc;

@@ -6,7 +6,7 @@
 //! Every service is mounted as the server mounts it and every method is
 //! called with an empty request, without a token and as an administrator.
 
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

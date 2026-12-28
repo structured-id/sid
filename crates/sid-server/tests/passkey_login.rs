@@ -4,7 +4,7 @@
 //! discoverable assertion finds its account only through the stored
 //! user-handle association.
 
-mod common;
+use crate::common;
 
 use common::TestServices;
 use common::mock_storage::MockStorage;

@@ -4,7 +4,7 @@
 //! Tests gRPC service implementations directly (in-process, no network).
 //! Uses MockStorage and real JWT/OAuth2/WebAuthn/OPAQUE services.
 
-mod common;
+use crate::common;
 
 use common::mock_storage::MockStorage;
 use common::oauth_client::{authorize_code, code_exchange};

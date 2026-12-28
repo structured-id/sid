@@ -2,7 +2,7 @@
 //! The passkey prompt follows the policy sign-in follows: the mode a page is
 //! shown is the mode the sign-in admits under, never a fixed default.
 
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

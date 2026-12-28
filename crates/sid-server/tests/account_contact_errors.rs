@@ -3,7 +3,7 @@
 //! record is not found, the same as one that does not exist, and both name
 //! the record in ResourceInfo.
 
-mod common;
+use crate::common;
 
 use common::mock_storage::MockStorage;
 use common::{TestServices, issue_token, test_profile};

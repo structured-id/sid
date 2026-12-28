@@ -3,7 +3,7 @@
 //! endpoint with an assertion signed by one of its registered keys
 //! (RFC 7591 §2 `jwks`); without its keys it cannot authenticate at all.
 
-mod common;
+use crate::common;
 
 use base64::Engine;
 use common::TestServices;

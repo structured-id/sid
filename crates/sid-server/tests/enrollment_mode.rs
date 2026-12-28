@@ -3,7 +3,7 @@
 //! stores it, and self-registration follows it at its start and again at
 //! its commit.
 
-mod common;
+use crate::common;
 
 use common::mock_storage::MockStorage;
 use common::opaque_client::{try_register, try_register_invited};

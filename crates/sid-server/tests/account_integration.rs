@@ -3,7 +3,7 @@
 //! of its registered keys, and only while the integration is provisioned and
 //! enabled (auth/session-management.md, system account integration).
 
-mod common;
+use crate::common;
 
 use base64::Engine;
 use common::TestServices;

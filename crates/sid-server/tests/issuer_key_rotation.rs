@@ -5,7 +5,7 @@
 //! are checked apart, before and after the activation, with the replicas'
 //! signers already warm.
 
-mod common;
+use crate::common;
 
 use base64::Engine;
 use common::TestServices;

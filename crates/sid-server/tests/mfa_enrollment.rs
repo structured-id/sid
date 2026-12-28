@@ -6,7 +6,7 @@
 //! - Handler-level tests via AuthService trait (MockStorage + real JWT)
 //! - PostgreSQL integration tests for credential persistence (port 54399)
 
-mod common;
+use crate::common;
 
 use common::mock_storage::MockStorage;
 use common::{TestServices, test_profile};

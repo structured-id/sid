@@ -75,23 +75,16 @@ jobs:
           # twice.
           - group: libraries
             packages: --workspace --exclude sid-server
-          # Named as test targets, not filtered: a filter still builds and
-          # links every test binary of the server (over a hundred, five
-          # minutes) to run these three.
+          # Named as a test target, not filtered: a filter still builds and
+          # links every suite of the server to run this one.
           - group: server flows
             cache: server
             browser: true
             packages: -p sid-server -p sid-storage
-            args: >-
-              --test zkpp_password_change
-              --test packaged_password_client --test zkpp_login
+            args: --test password_flows
           - group: server
             packages: -p sid-server -p sid-storage
-            args: >-
-              -E 'package(sid-server)
-              - binary_id(sid-server::zkpp_password_change)
-              - binary_id(sid-server::packaged_password_client)
-              - binary_id(sid-server::zkpp_login)'
+            args: -E 'package(sid-server) - binary_id(sid-server::password_flows)'
     env:
       CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C linker-features=-lld -C link-arg=-fuse-ld=mold
       # The manifest optimizes the dependencies for the macOS linker's sake.

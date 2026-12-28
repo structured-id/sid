@@ -6,7 +6,7 @@
 //! cancelled, so a user (or whoever holds their token) could otherwise close
 //! the account irreversibly at once by sending any court reference.
 
-mod common;
+use crate::common;
 
 use common::mock_storage::MockStorage;
 use common::{TestServices, issue_token, test_profile};

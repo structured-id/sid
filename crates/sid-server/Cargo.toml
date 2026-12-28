@@ -6,6 +6,10 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
+# Every test binary links the whole server, so the files of tests/ are the
+# modules of a few suites and not a binary each. A new file is named in its
+# suite.
+autotests = false
 
 [lib]
 name = "sid_server"
@@ -14,6 +18,30 @@ path = "src/lib.rs"
 [[bin]]
 name = "sid"
 path = "src/main.rs"
+
+[[test]]
+name = "accounts"
+path = "tests/suites/accounts.rs"
+
+[[test]]
+name = "administration"
+path = "tests/suites/administration.rs"
+
+[[test]]
+name = "applications"
+path = "tests/suites/applications.rs"
+
+[[test]]
+name = "installation"
+path = "tests/suites/installation.rs"
+
+[[test]]
+name = "password_flows"
+path = "tests/suites/password_flows.rs"
+
+[[test]]
+name = "sign_in"
+path = "tests/suites/sign_in.rs"
 
 [dependencies]
 sid-core = { workspace = true }

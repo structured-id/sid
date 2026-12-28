@@ -4,7 +4,7 @@
 //! and the endpoint's RFC wire form see the same code; and a confidential
 //! client can authenticate with HTTP Basic (RFC 6749 §2.3.1).
 
-mod common;
+use crate::common;
 
 use base64::Engine;
 use common::TestServices;

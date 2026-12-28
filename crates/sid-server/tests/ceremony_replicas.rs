@@ -4,7 +4,7 @@
 //! refused at finish exactly like a wrong password. A token revoked on one
 //! replica is refused by the other.
 
-mod common;
+use crate::common;
 
 use common::TestServices;
 use common::mock_storage::MockStorage;

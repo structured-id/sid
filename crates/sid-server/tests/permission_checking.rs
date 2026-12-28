@@ -8,7 +8,7 @@
 //! target's issuer, or the subject of an original request established from
 //! that request's own token.
 
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};

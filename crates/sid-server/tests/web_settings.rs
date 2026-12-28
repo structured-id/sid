@@ -5,7 +5,7 @@
 //! them; narrowing the cookie scope ends the browser sessions shared under
 //! the former one.
 
-mod common;
+use crate::common;
 
 use common::mock_storage::MockStorage;
 use common::{issue_admin_token, issue_token, test_jwt, test_key_manager, test_revocation};

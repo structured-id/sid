@@ -2,7 +2,7 @@
 //! Ending a session is one storage transition: the session, the sessions it
 //! authenticated and their refresh tokens end together or not at all.
 
-mod common;
+use crate::common;
 
 use common::mock_storage::MockStorage;
 use sid_authn::revocation_cache::RevocationCache;

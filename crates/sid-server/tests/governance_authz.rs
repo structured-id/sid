@@ -3,7 +3,7 @@
 //! themselves, and only an administrator lists, approves or denies requests and
 //! grants temporary roles.
 
-mod common;
+use crate::common;
 
 use common::mock_storage::MockStorage;
 use common::{issue_admin_token, issue_token, test_jwt, test_revocation};

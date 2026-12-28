@@ -5,7 +5,7 @@
 //! with the deletion and the durable work runner delivers it over real HTTP to
 //! a mock RP.
 
-mod common;
+use crate::common;
 
 use common::mock_storage::MockStorage;
 use sid_authn::backchannel_logout::BackChannelLogoutHandler;

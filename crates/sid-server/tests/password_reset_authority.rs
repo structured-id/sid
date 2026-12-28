@@ -3,7 +3,7 @@
 //! does not sign in an account whose established protection is stronger than
 //! a password: that sign-in still has to pass the account's second factor.
 
-mod common;
+use crate::common;
 
 use common::mock_storage::MockStorage;
 use common::{TestServices, test_profile, zkpp_client as client};

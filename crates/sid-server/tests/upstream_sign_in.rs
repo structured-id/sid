@@ -7,7 +7,7 @@
 //! every sign-in of the authority: a new account only under its enrollment
 //! policy, only an active Profile, under its security policy.
 
-mod common;
+use crate::common;
 #[path = "../../../tests/support/oidc_provider.rs"]
 mod oidc_provider;
 

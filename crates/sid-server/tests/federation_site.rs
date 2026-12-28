@@ -5,7 +5,7 @@
 //! site and gets its signed statement, and each refusal is one the
 //! administrator can tell apart.
 
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 use std::time::SystemTime;
