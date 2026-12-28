@@ -9,10 +9,15 @@
 # final release; a pull request only builds the images. Each
 # architecture builds on its own native runner (emulated arm64 would compile
 # the workspace for hours), pushes by digest, and the manifest joins them.
+#
+# The dependencies are a layer of their own in both Dockerfiles, kept in the
+# registry beside the image: main compiles them when they change, every other
+# build takes them from there.
 name: Image
 
 on:
   push:
+    branches: [main]
     tags: ["v[0-9]*"]
   # Every pull request, any base: the image builds from the whole workspace
   # (sources, manifests, migrations, proto, toolchain) with its own feature
@@ -28,6 +33,7 @@ concurrency:
 
 env:
   IMAGE: ghcr.io/structured-id/sid
+  BUILD_CACHE: ghcr.io/structured-id/sid-build-cache
   # The platform these images are made for, compiled into the server with
   # that platform's CA set, fetched below from its publication: the server
   # verifies under it from its first start, and asks this platform, and no
@@ -39,9 +45,53 @@ env:
   SID_BUILD_PLATFORM_CAS: ${{ github.event_name != 'pull_request' && format('{0}/platform-cas.json', github.workspace) || '' }}
 
 jobs:
+  # When no dependency changed, every layer comes from the cache and this
+  # compiles nothing.
+  dependencies:
+    name: Dependencies ${{ matrix.variant }} (${{ matrix.platform }})
+    if: github.repository_owner == 'structured-id' && github.ref == 'refs/heads/main'
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [embedded, ce]
+        platform: [linux/amd64, linux/arm64]
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-latest
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+          - variant: embedded
+            file: Dockerfile.embedded
+          - variant: ce
+            file: Dockerfile
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: ${{ matrix.file }}
+          target: dependencies
+          platforms: ${{ matrix.platform }}
+          outputs: type=cacheonly
+          cache-from: type=registry,ref=${{ env.BUILD_CACHE }}:${{ matrix.variant }}-${{ matrix.runner }}
+          cache-to: type=registry,ref=${{ env.BUILD_CACHE }}:${{ matrix.variant }}-${{ matrix.runner }},mode=max,compression=zstd
+
   build:
     name: Build ${{ matrix.variant }} (${{ matrix.platform }})
-    if: github.repository_owner == 'structured-id'
+    if: github.repository_owner == 'structured-id' && github.ref != 'refs/heads/main'
     strategy:
       fail-fast: true
       matrix:
@@ -95,7 +145,7 @@ jobs:
       - uses: docker/setup-buildx-action@v4
         if: steps.scope.outputs.run == 'true'
       - uses: docker/login-action@v4
-        if: steps.scope.outputs.run == 'true' && github.event_name != 'pull_request'
+        if: steps.scope.outputs.run == 'true'
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -111,6 +161,7 @@ jobs:
           # The location database is fetched by every build: a cached layer
           # would carry an old edition into a new image.
           no-cache-filters: geoip
+          cache-from: type=registry,ref=${{ env.BUILD_CACHE }}:${{ matrix.variant }}-${{ matrix.runner }}
           # Both images compile inside their build, with the toolchain and
           # glibc of the Debian release they run on: a binary built on the
           # runner's distribution carried its ISA level (x86-64-v3) and glibc
@@ -139,7 +190,7 @@ jobs:
   # run appends the variant itself, as "Publish (ce)".
   publish:
     name: Publish
-    if: github.repository_owner == 'structured-id' && github.event_name != 'pull_request'
+    if: github.repository_owner == 'structured-id' && startsWith(github.ref, 'refs/tags/')
     needs: build
     strategy:
       matrix:

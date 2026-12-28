@@ -4,11 +4,12 @@
 
 # A check starts a process in its container. It runs every second only while
 # the service comes up, which `up --wait` waits for; a stack left running is
-# then as good as idle.
+# then as good as idle. Podman does not know the starting schedule and waits a
+# whole interval for the first check: there TEST_STACK_CHECK_INTERVAL=1s.
 x-check-schedule: &check-schedule
   start_period: 2m
   start_interval: 1s
-  interval: 5m
+  interval: ${TEST_STACK_CHECK_INTERVAL:-5m}
   timeout: 5s
   retries: 2
 
@@ -17,6 +18,9 @@ services:
     image: postgres:19-alpine
     container_name: sid-test-postgres
     mem_limit: 2g
+    # Nothing here outlives the host's crash, so no commit and no dropped
+    # database waits for the disk.
+    command: ["postgres", "-c", "fsync=off", "-c", "full_page_writes=off"]
     environment:
       POSTGRES_USER: sid
       POSTGRES_PASSWORD: sid_dev
