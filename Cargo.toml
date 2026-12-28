@@ -84,7 +84,9 @@ sid-proto-build = { path = "crates/sid-proto-build", version = "0.2" }
 # build carries the Postgres and SQLite paths and nothing else. (The lockfile
 # still records every optional dependency of `sqlx`, the MySQL driver included;
 # that is how Cargo writes lockfiles and is unaffected by feature selection.)
-sqlx = { version = "0.9", default-features = false, features = [
+# 0.9.1 is the first release that admits the SQLite fixed for
+# RUSTSEC-2026-0459.
+sqlx = { version = "0.9.1", default-features = false, features = [
     "runtime-tokio",
     "macros",
     "migrate",
@@ -119,12 +121,15 @@ uuid = { version = "1", features = ["v4", "v5", "v7", "serde"] }
 
 # Time: instants are `jiff::Timestamp`, spans `jiff::SignedDuration`.
 jiff = { version = "1", features = ["serde"] }
-# PostgreSQL encoding of jiff values (resolves to the patched sqlx below).
+# PostgreSQL encoding of jiff values.
 jiff-sqlx = { version = "1", features = ["postgres"] }
 
 # Cryptography (OPAQUE)
-# The OPAQUE and OPRF implementations, kept in this workspace on the current
-# RustCrypto releases and published from it.
+# Developed in this workspace, published from it and taken from the registry by
+# a range, like any other dependency: a host that uses them too, or gets them
+# through another package, shares one copy with the engine. A change to them
+# reaches the engine with its release.
+sid-crypto = { version = "0.1", default-features = false }
 sid-opaque-ke = { version = "4.2", features = ["argon2"] }
 argon2 = "0.6"
 rand = "0.10"
@@ -133,7 +138,7 @@ getrandom = "0.4"
 ed25519-dalek = { version = "3", features = ["rand_core", "alloc"] }
 
 # ZK Proof System (OPAQUE-ZKPP)
-halo2_proofs = { version = "=0.4.2", features = ["batch"] }
+halo2_proofs = { version = "0.4.2", features = ["batch"] }
 pasta_curves = "0.6"
 ff = "0.14"
 group = "0.14"
@@ -246,30 +251,11 @@ sid = { package = "structured-id", path = "crates/sid", version = "0.2" }
 sid-fed = { path = "crates/sid-fed", version = "0.2" }
 sid-storage = { path = "crates/sid-storage", version = "0.2", default-features = false }
 sid-pake-core = { path = "zkpp/crates/sid-pake-core", version = "0.1" }
-sid-crypto = { path = "crates/sid-crypto", version = "0.1", default-features = false }
 sid-org-crypto = { path = "crates/sid-org-crypto", version = "0.2" }
 sid-notify = { path = "crates/sid-notify" }
 sid-auth = { path = "crates/sid-auth" }
 sid-infra = { path = "crates/sid-infra" }
 sid-serve = { path = "crates/sid-serve" }
-
-# The workspace and the ZKPP submodule name the published OPAQUE crates, and
-# CoordiNode's client the published sid-crypto; inside this workspace they
-# build against their sources here, the same code the server uses, one copy
-# each. A patch applies only here, never to a consumer.
-[patch.crates-io]
-sid-opaque-ke = { path = "crates/sid-opaque-ke" }
-sid-voprf = { path = "crates/sid-voprf" }
-sid-crypto = { path = "crates/sid-crypto" }
-# sqlx 0.9.0 caps libsqlite3-sys below 0.38; the SQLite fixed for
-# RUSTSEC-2026-0459 (CVE-2026-119375) is libsqlite3-sys 0.39, which sqlx main
-# admits (launchbadge/sqlx#4502) and no release does yet. Removed when one does.
-sqlx = { git = "https://github.com/launchbadge/sqlx", branch = "main" }
-sqlx-core = { git = "https://github.com/launchbadge/sqlx", branch = "main" }
-sqlx-macros = { git = "https://github.com/launchbadge/sqlx", branch = "main" }
-sqlx-macros-core = { git = "https://github.com/launchbadge/sqlx", branch = "main" }
-sqlx-postgres = { git = "https://github.com/launchbadge/sqlx", branch = "main" }
-sqlx-sqlite = { git = "https://github.com/launchbadge/sqlx", branch = "main" }
 
 # Line tables keep file:line in panics and backtraces at a fraction of full
 # debuginfo. Build scripts and proc-macros get the same setting, so a crate
