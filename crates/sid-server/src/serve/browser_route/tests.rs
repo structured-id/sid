@@ -106,6 +106,29 @@ fn the_own_session_methods_are_published() {
     ));
 }
 
+/// An installation reached only through its issuer path serves its own
+/// services' calls there: every method of the public API that admits a
+/// client's own token, one no page may call included, and it receives none of
+/// the issuer's cookies. A method that admits no such token and no session is
+/// not published by this.
+/// Bug prevented: a hosted site's application server refused its own command
+/// (inviting a visitor to register) with "no such method under an issuer
+/// path", while a site at a root address served it.
+#[test]
+fn the_service_methods_are_published() {
+    let invite = "/sid.v1.admin.EnrollmentService/InviteToRegister";
+    assert!(published(invite, BrowserSurface::builtin()));
+    assert_eq!(
+        sid_infra::route::issuer_cookies(&format!("/api{invite}")),
+        sid_infra::route::IssuerCookies::default()
+    );
+    // The account application's own calls go through its mount.
+    assert!(!published(
+        "/sid.v1.attestation.AttestationService/RevokeDeviceKey",
+        BrowserSurface::builtin()
+    ));
+}
+
 /// A host publishes on the issuer path exactly the services it enables on
 /// the installation's browser surface: their own-session methods, and none
 /// of their neighbours' in the same descriptor set, whose access rules it

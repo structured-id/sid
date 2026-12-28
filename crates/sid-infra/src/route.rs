@@ -316,7 +316,13 @@ impl BrowserSurface {
             let service = pool
                 .get_service_by_name(name)
                 .ok_or_else(|| SurfaceError(format!("{name} is not in its descriptor set")))?;
-            own_session_methods(&pool, &service, |_| true, &mut self.own_session);
+            methods_admitting(
+                OWN_SESSION,
+                &pool,
+                &service,
+                |_| true,
+                &mut self.own_session,
+            );
         }
         Ok(self)
     }
@@ -428,22 +434,8 @@ pub fn admits_own_session(method: &str) -> bool {
 static BUILTIN_SURFACE: std::sync::LazyLock<BrowserSurface> = std::sync::LazyLock::new(|| {
     #[cfg(feature = "issuer-routes")]
     {
-        let pool = prost_reflect::DescriptorPool::decode(sid_proto::FILE_DESCRIPTOR_SET)
-            .expect("the built-in descriptor set decodes");
-        let http = pool
-            .get_extension_by_name("google.api.http")
-            .expect("the built-in set carries the HTTP annotations");
-        let mut own_session = std::collections::HashSet::new();
-        for service in pool.services() {
-            own_session_methods(
-                &pool,
-                &service,
-                |method| method.options().has_extension(&http),
-                &mut own_session,
-            );
-        }
         BrowserSurface {
-            own_session,
+            own_session: builtin_methods_admitting(OWN_SESSION),
             session_pages: std::collections::HashSet::new(),
         }
     }
@@ -451,14 +443,54 @@ static BUILTIN_SURFACE: std::sync::LazyLock<BrowserSurface> = std::sync::LazyLoc
     BrowserSurface::default()
 });
 
+/// Whether `method` (its gRPC path) is of SID's public API and admits a
+/// client's own token (`CREDENTIAL_KIND_CLIENT`): an application's server
+/// calls it as itself, with no user and no cookie. Read from the methods' own
+/// declarations; a method declared for gRPC only is a management step, not of
+/// the public API.
+#[cfg(feature = "issuer-routes")]
+pub fn admits_client_token(method: &str) -> bool {
+    static METHODS: std::sync::LazyLock<std::collections::HashSet<String>> =
+        std::sync::LazyLock::new(|| builtin_methods_admitting(CLIENT));
+    METHODS.contains(method)
+}
+
 /// `sid.v1.common.CredentialKind.CREDENTIAL_KIND_OWN_SESSION`.
 #[cfg(feature = "issuer-routes")]
 const OWN_SESSION: i32 = 1;
 
-/// Add to `into` the gRPC paths of `service`'s methods (of `pool`) that
-/// `on_surface` selects and whose access rule admits the caller's own session.
+/// `sid.v1.common.CredentialKind.CREDENTIAL_KIND_CLIENT`.
 #[cfg(feature = "issuer-routes")]
-fn own_session_methods(
+const CLIENT: i32 = 3;
+
+/// The gRPC paths of every built-in method with an HTTP binding whose access
+/// rule admits the credential kind `kind`.
+#[cfg(feature = "issuer-routes")]
+fn builtin_methods_admitting(kind: i32) -> std::collections::HashSet<String> {
+    let pool = prost_reflect::DescriptorPool::decode(sid_proto::FILE_DESCRIPTOR_SET)
+        .expect("the built-in descriptor set decodes");
+    let http = pool
+        .get_extension_by_name("google.api.http")
+        .expect("the built-in set carries the HTTP annotations");
+    let mut methods = std::collections::HashSet::new();
+    for service in pool.services() {
+        methods_admitting(
+            kind,
+            &pool,
+            &service,
+            |method| method.options().has_extension(&http),
+            &mut methods,
+        );
+    }
+    methods
+}
+
+/// Add to `into` the gRPC paths of `service`'s methods (of `pool`) that
+/// `on_surface` selects and whose access rule admits the credential kind
+/// `kind`.
+#[cfg(feature = "issuer-routes")]
+fn methods_admitting(
+    kind: i32,
     pool: &prost_reflect::DescriptorPool,
     service: &prost_reflect::ServiceDescriptor,
     on_surface: impl Fn(&prost_reflect::MethodDescriptor) -> bool,
@@ -485,7 +517,7 @@ fn own_session_methods(
                         list.as_list()
                             .unwrap_or_default()
                             .iter()
-                            .any(|kind| kind.as_enum_number() == Some(OWN_SESSION))
+                            .any(|admitted| admitted.as_enum_number() == Some(kind))
                     })
                 })
             })
