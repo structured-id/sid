@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.131](https://github.com/structured-id/sid/compare/v0.2.130...v0.2.131) - 2026-12-28
+
+### Fixed
+
+- *(server)* serve service methods under an issuer path ([#1301](https://github.com/structured-id/sid/pull/1301))
+
 ## [0.2.130](https://github.com/structured-id/sid/compare/v0.2.129...v0.2.130) - 2026-12-28
 
 ### Other
