@@ -62,12 +62,13 @@ jobs:
             args: -p sid-storage -p sid-authz
           - group: crypto
             # The last three by their path: the engine takes their releases from
-            # the registry, so beside it their names mean two packages.
+            # the registry, so beside it their names mean two packages. The
+            # runner's shell expands the variable.
             args: >-
               -p sid-authn -p sid-core -p sid-keys
-              -p path+file://${{ github.workspace }}/crates/sid-opaque-ke
-              -p path+file://${{ github.workspace }}/crates/sid-voprf
-              -p path+file://${{ github.workspace }}/crates/sid-crypto
+              -p "path+file://$GITHUB_WORKSPACE/crates/sid-opaque-ke"
+              -p "path+file://$GITHUB_WORKSPACE/crates/sid-voprf"
+              -p "path+file://$GITHUB_WORKSPACE/crates/sid-crypto"
           # Named as test targets, not filtered: a filter still builds and
           # links every test binary of the server (over a hundred, five
           # minutes) to run these three.
