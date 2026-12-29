@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.132](https://github.com/structured-id/sid/compare/v0.2.131...v0.2.132) - 2026-12-29
+
+### Fixed
+
+- *(authz)* end a role assignment at its expiry ([#1304](https://github.com/structured-id/sid/pull/1304))
+
 ## [0.2.131](https://github.com/structured-id/sid/compare/v0.2.130...v0.2.131) - 2026-12-28
 
 ### Fixed
