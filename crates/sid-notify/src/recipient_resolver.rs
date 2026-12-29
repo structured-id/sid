@@ -27,21 +27,31 @@ struct CachedRecipient {
     cached_at: Timestamp,
 }
 
+/// The identity service's client; its clones share one connection.
+type IdentityClient = sid_proto::sid::v1::identity::identity_service_client::IdentityServiceClient<
+    tonic::transport::Channel,
+>;
+
+/// `lookup`, both its calls, within the time of one call to the service.
+async fn in_time<T>(
+    lookup: impl Future<Output = Result<T, tonic::Status>>,
+) -> Result<T, tonic::Status> {
+    tokio::time::timeout(sid_infra::deadline::ISSUER_CALL_TIMEOUT, lookup)
+        .await
+        .unwrap_or_else(|_| {
+            Err(tonic::Status::deadline_exceeded(
+                "the identity service did not answer in time",
+            ))
+        })
+}
+
 /// Resolves recipient contact details from sid-identity via gRPC.
 ///
 /// Falls back to event data extraction when identity service is unavailable
 /// or profile_id is unknown.
 pub(crate) struct RecipientResolver {
     /// gRPC client to sid-identity (None = event data only).
-    identity_client: Option<
-        Arc<
-            RwLock<
-                sid_proto::sid::v1::identity::identity_service_client::IdentityServiceClient<
-                    tonic::transport::Channel,
-                >,
-            >,
-        >,
-    >,
+    identity_client: Option<IdentityClient>,
     /// In-memory TTL cache: profile_id → contact info.
     cache: Arc<RwLock<HashMap<String, CachedRecipient>>>,
     /// Cache TTL duration.
@@ -62,17 +72,10 @@ impl RecipientResolver {
     pub(crate) async fn with_identity(address: &str) -> anyhow::Result<Self> {
         let endpoint = tonic::transport::Channel::from_shared(address.to_string())
             .map_err(|e| anyhow::anyhow!("invalid identity address: {e}"))?
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(3));
-        let channel = endpoint.connect_lazy();
-
-        let client =
-            sid_proto::sid::v1::identity::identity_service_client::IdentityServiceClient::new(
-                channel,
-            );
+            .connect_timeout(Duration::from_secs(5));
 
         Ok(Self {
-            identity_client: Some(Arc::new(RwLock::new(client))),
+            identity_client: Some(IdentityClient::new(endpoint.connect_lazy())),
             cache: Arc::new(RwLock::new(HashMap::new())),
             cache_ttl: Duration::from_secs(DEFAULT_CACHE_TTL_SECS),
         })
@@ -144,39 +147,37 @@ impl RecipientResolver {
         let Some(ref client) = self.identity_client else {
             return Ok(None);
         };
-        let mut client = client.write().await;
-        let classify = |status: tonic::Status| {
-            warn!(error = %status, "the caller's own addresses are unavailable");
-            ResolveError::Unavailable(status.message().to_string())
-        };
+        let mut client = client.clone();
         let mut request =
             tonic::Request::new(sid_proto::sid::v1::identity::GetCurrentProfileRequest {});
         request
             .metadata_mut()
             .insert("authorization", authorization.clone());
-        let profile = client
-            .get_current_profile(request)
-            .await
-            .map_err(classify)?
-            .into_inner()
+        // No Profile named: the caller's own, the one the token holds.
+        let mut own_principals =
+            tonic::Request::new(sid_proto::sid::v1::identity::ListPrincipalsRequest {
+                profile_id: None,
+            });
+        own_principals
+            .metadata_mut()
+            .insert("authorization", authorization.clone());
+        let (profile, principals) = in_time(async {
+            Ok((
+                client.get_current_profile(request).await?.into_inner(),
+                client.list_principals(own_principals).await?.into_inner(),
+            ))
+        })
+        .await
+        .map_err(|status| {
+            warn!(error = %status, "the caller's own addresses are unavailable");
+            ResolveError::Unavailable(status.message().to_string())
+        })?;
+        let profile = profile
             .profile
             .ok_or_else(|| ResolveError::Unavailable("no current profile".into()))?;
         let own = sid_ids_proto::required(profile.id.as_ref())
             .map_err(|e| ResolveError::Unavailable(format!("current profile: {e}")))?;
-        // No Profile named: the caller's own, the one the token holds.
-        let mut request =
-            tonic::Request::new(sid_proto::sid::v1::identity::ListPrincipalsRequest {
-                profile_id: None,
-            });
-        request
-            .metadata_mut()
-            .insert("authorization", authorization.clone());
-        let principals = client
-            .list_principals(request)
-            .await
-            .map_err(classify)?
-            .into_inner()
-            .principals;
+        let principals = principals.principals;
         let phone = principals
             .iter()
             .filter(|p| {
@@ -196,16 +197,10 @@ impl RecipientResolver {
     /// [`Self::resolve_via_grpc`] with its failure classified.
     async fn lookup(
         &self,
-        client: &Arc<
-            RwLock<
-                sid_proto::sid::v1::identity::identity_service_client::IdentityServiceClient<
-                    tonic::transport::Channel,
-                >,
-            >,
-        >,
+        client: &IdentityClient,
         profile_id: &str,
     ) -> Result<CachedRecipient, ResolveError> {
-        self.resolve_via_grpc(client, profile_id)
+        in_time(self.resolve_via_grpc(client, profile_id))
             .await
             .map_err(|status| {
                 if status.code() == tonic::Code::NotFound {
@@ -238,20 +233,14 @@ impl RecipientResolver {
     /// Resolve via gRPC GetProfile + ListIdentifiers.
     async fn resolve_via_grpc(
         &self,
-        client: &Arc<
-            RwLock<
-                sid_proto::sid::v1::identity::identity_service_client::IdentityServiceClient<
-                    tonic::transport::Channel,
-                >,
-            >,
-        >,
+        client: &IdentityClient,
         profile_id: &str,
     ) -> Result<CachedRecipient, tonic::Status> {
         // An event subject that is not a Profile id names no Profile that
         // could exist: answered as not found, so the delivery gives up.
         let id = sid_ids::ProfileId::parse(profile_id)
             .map_err(|e| tonic::Status::not_found(format!("not a profile: {e}")))?;
-        let mut client = client.write().await;
+        let mut client = client.clone();
 
         // GetProfile → email (denormalized).
         let profile_resp = client

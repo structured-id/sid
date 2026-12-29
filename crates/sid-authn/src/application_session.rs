@@ -21,9 +21,10 @@ use rand::TryRng;
 use secrecy::{ExposeSecret, SecretString};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
+use tracing::Instrument as _;
 
 use crate::bff_session::{
-    BffSession, BffSessionStore, RefreshClaim, SessionClaims, TokenReplacement,
+    BffSession, BffSessionStore, RefreshClaim, RefreshHold, SessionClaims, TokenReplacement,
 };
 use crate::issuer_directory::{IssuedTokenRefusal, IssuerDirectory};
 use crate::relying_party::{Connection, SignInChoice, sign_in_cookie};
@@ -32,13 +33,13 @@ use crate::revocation_cache::RevocationCache;
 /// An access token this close to expiry is refreshed before use, so it does
 /// not expire on its way to the API.
 const REFRESH_MARGIN_SECS: i64 = 30;
-/// How long one replica holds a session's refresh: longer than a token
-/// endpoint call.
-pub const REFRESH_HOLD: Duration = Duration::from_secs(15);
+/// How long one replica holds a session's refresh: longer than the refresh
+/// may take, with room for the shared store's clock and the last write.
+pub const REFRESH_HOLD: Duration = Duration::from_secs(75);
 /// How long the holder of a refresh claim may take from claiming it to
-/// storing the result: inside the hold, with room for the shared store's
-/// clock and the last write.
-const REFRESH_WORK: Duration = Duration::from_secs(12);
+/// storing the result: the budget of a call to a loaded issuer, spent once
+/// on the call and everything around it.
+const REFRESH_WORK: Duration = Duration::from_secs(60);
 const _: () = assert!(REFRESH_WORK.as_secs() < REFRESH_HOLD.as_secs());
 /// How often a replica that did not win the refresh looks for its result.
 const REFRESH_POLL: Duration = Duration::from_millis(200);
@@ -74,7 +75,7 @@ pub enum GrantFailure {
 /// The application's client at its issuer: its connection and the token
 /// endpoint calls it makes as that client.
 #[async_trait::async_trait]
-pub trait ApplicationClient: Send + Sync {
+pub trait ApplicationClient: Send + Sync + 'static {
     /// The connection details, or why there are none yet.
     async fn connection(&self) -> Result<&Connection, GrantFailure>;
     /// Redeem an authorization code with the sign-in's PKCE verifier
@@ -291,6 +292,20 @@ pub struct BrowserSessions<C> {
     /// The session cookie's name; each sign-in's correlation cookie is named
     /// after it.
     cookie: String,
+}
+
+/// Written out rather than derived: the clone shares the client, which need
+/// not be `Clone` itself.
+impl<C> Clone for BrowserSessions<C> {
+    fn clone(&self) -> Self {
+        Self {
+            client: self.client.clone(),
+            issuers: self.issuers.clone(),
+            sessions: self.sessions.clone(),
+            revocation: self.revocation.clone(),
+            cookie: self.cookie.clone(),
+        }
+    }
 }
 
 impl<C> std::fmt::Debug for BrowserSessions<C> {
@@ -763,12 +778,14 @@ impl<C: ApplicationClient> BrowserSessions<C> {
     /// store. A refused refresh (the grant was revoked or expired) ends the
     /// session; a refresh that cannot be done now leaves it for the next call.
     ///
-    /// A refresh whose answer was lost may still have rotated the token, so
-    /// the next call presents the replaced one. The issuer accepts a replaced
-    /// token for a grace window after its rotation and rotates again; after
-    /// that window it reads the replay as theft, revokes the family and the
-    /// refusal ends this session: the user signs in again, nothing is left
-    /// holding a token the issuer no longer honours.
+    /// A slow answer within the refresh's time is stored like any other. One
+    /// that was lost may still have rotated the token, so the failure ends
+    /// the claim and the next call presents the replaced one. The issuer
+    /// accepts a replaced token for a grace window after its rotation and
+    /// rotates again; after that window (an answer lost in silence, noticed
+    /// only when the refresh's time ran out) it reads the replay as theft,
+    /// revokes the family and the refusal ends this session: the user signs
+    /// in again, nothing is left holding a token the issuer no longer honours.
     async fn current_token(&self, id: &str, session: BffSession) -> Result<Bearer, SessionFailure> {
         let now = jiff::Timestamp::now().as_second();
         if !due(&session, now) {
@@ -781,34 +798,75 @@ impl<C: ApplicationClient> BrowserSessions<C> {
         // replica may then present the same refresh token: everything up to
         // storing the result ends before, or is abandoned. Counted from before
         // the claim is made, so it never outlasts the claim.
-        let deadline = tokio::time::Instant::now() + REFRESH_WORK;
+        let claimed_at = tokio::time::Instant::now();
         // The session read before the claim may predate a refresh another
         // replica completed under an earlier, now expired claim: the claim
         // hands back what the store holds now, so a refresh token already
         // rotated is never presented.
-        let session = match self
+        let (session, held) = match self
             .sessions
             .claim_refresh(id, &from, REFRESH_HOLD, |current| due(current, now))
             .await
             .map_err(|e| SessionFailure::unavailable("session store", e))?
         {
-            RefreshClaim::Claimed(current) => *current,
+            RefreshClaim::Claimed(current, held) => (*current, held),
             RefreshClaim::Current(current) => return Ok(Bearer::held(id, &current)),
             RefreshClaim::HeldElsewhere => {
                 return self
-                    .refreshed_elsewhere(id, session.access_token.expose_secret())
+                    .refreshed_elsewhere(id, session.access_token.expose_secret(), &from)
                     .await;
             }
             RefreshClaim::Ended => return Err(SessionFailure::NotSignedIn),
         };
-        tokio::time::timeout_at(deadline, self.refresh_claimed(id, session, now))
+        // A task of its own, which ends within its claim: a browser that gives
+        // up drops this call, and dropping the refresh with it would lose a
+        // pair the issuer already rotated.
+        let (sessions, id) = (self.clone(), id.to_owned());
+        let until = claimed_at + REFRESH_WORK;
+        tokio::spawn(
+            async move {
+                sessions
+                    .finish_refresh(&id, session, now, &held, until)
+                    .await
+            }
+            .in_current_span(),
+        )
+        .await
+        .unwrap_or_else(|e| Err(SessionFailure::unavailable("refresh", e)))
+    }
+
+    /// The refresh of `session` under the claim `held`, done by `until`. A
+    /// failed one ends its claim, so nobody waits for it.
+    async fn finish_refresh(
+        &self,
+        id: &str,
+        session: BffSession,
+        now: i64,
+        held: &RefreshHold,
+        until: tokio::time::Instant,
+    ) -> Result<Bearer, SessionFailure> {
+        let refresh = async {
+            // Making the claim may have taken the refresh's whole time; a
+            // timeout still polls its work once, which could send the token.
+            if tokio::time::Instant::now() >= until {
+                return std::future::pending().await;
+            }
+            self.refresh_claimed(id, session, now).await
+        };
+        let outcome = tokio::time::timeout_at(until, refresh)
             .await
             .unwrap_or_else(|_| {
                 Err(SessionFailure::unavailable(
                     "issuer",
                     "the refresh did not finish within its claim",
                 ))
-            })
+            });
+        if outcome.is_err()
+            && let Err(error) = self.sessions.end_failed_refresh(held).await
+        {
+            tracing::warn!(%error, "a failed refresh keeps its claim until it lapses");
+        }
+        outcome
     }
 
     /// The refresh of `session`, whose claim this caller holds.
@@ -877,14 +935,34 @@ impl<C: ApplicationClient> BrowserSessions<C> {
         }
     }
 
-    /// The token another replica's refresh stored, once it is there.
-    async fn refreshed_elsewhere(&self, id: &str, stale: &str) -> Result<Bearer, SessionFailure> {
+    /// The token another replica's refresh of version `from` stored, once it is
+    /// there, or that refresh's failure once it is over.
+    async fn refreshed_elsewhere(
+        &self,
+        id: &str,
+        stale: &str,
+        from: &SecretString,
+    ) -> Result<Bearer, SessionFailure> {
         let deadline = tokio::time::Instant::now() + REFRESH_HOLD;
         while tokio::time::Instant::now() < deadline {
             tokio::time::sleep(REFRESH_POLL).await;
+            // Read before the session: a refresh that succeeds changes the
+            // session and leaves its claim, so an unchanged session read after
+            // the claim was gone is one whose refresh failed.
+            let refreshing = self
+                .sessions
+                .refresh_is_claimed(id, from)
+                .await
+                .map_err(|e| SessionFailure::unavailable("session store", e))?;
             match self.sessions.get_session(id).await {
                 Ok(Some(session)) if session.bearer() != stale => {
                     return Ok(Bearer::held(id, &session));
+                }
+                Ok(Some(_)) if !refreshing => {
+                    return Err(SessionFailure::unavailable(
+                        "issuer",
+                        "another replica's refresh failed",
+                    ));
                 }
                 Ok(Some(_)) => {}
                 Ok(None) => return Err(SessionFailure::NotSignedIn),

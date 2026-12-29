@@ -425,7 +425,7 @@ async fn a_lost_refresh_is_taken_over_once_its_claim_lapses() {
         .await
         .unwrap();
     assert!(
-        matches!(claimed, sid_authn::bff_session::RefreshClaim::Claimed(_)),
+        matches!(claimed, sid_authn::bff_session::RefreshClaim::Claimed(..)),
         "the first replica holds the refresh"
     );
     let connection = w.client.connection().await.unwrap();

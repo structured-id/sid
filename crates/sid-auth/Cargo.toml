@@ -83,7 +83,7 @@ default = ["http"]
 http = ["dep:structured-proxy", "sid-infra/http"]
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
 tonic-health = { workspace = true }
 # Every served method is called to check the error contract.
 sid-serve = { workspace = true, features = ["error-contract"] }

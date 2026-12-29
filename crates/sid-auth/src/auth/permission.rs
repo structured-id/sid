@@ -178,9 +178,11 @@ fn refuses_evidence(status: &tonic::Status) -> bool {
         })
 }
 
-/// How long sid-authz may use a confirmation of a checked proof: enough to
-/// retry the question about the same pending request.
-const CONFIRMATION_WINDOW: jiff::SignedDuration = jiff::SignedDuration::from_secs(30);
+/// How long sid-authz may use a confirmation of a checked proof: as long as
+/// the pending request may wait for its decision
+/// ([`sid_infra::deadline::ISSUER_CALL_TIMEOUT`]), which is also the longest
+/// window sid-authz accepts.
+const CONFIRMATION_WINDOW: jiff::SignedDuration = jiff::SignedDuration::from_secs(60);
 
 /// What the verifier confirms about one original request whose DPoP `proof`
 /// it checked for a token bound to `jkt`: the method, the external URI

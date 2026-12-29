@@ -29,7 +29,7 @@ struct Issued {
 }
 
 /// A failure of the test issuer.
-#[derive(Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 enum Fault {
     #[default]
     None,
@@ -39,8 +39,8 @@ enum Fault {
     TokenUnreachable,
     /// The key set is not answered.
     KeysDown,
-    /// The token endpoint answers correctly, but only after a while.
-    TokenSlow,
+    /// The token endpoint answers correctly, but only after this long.
+    TokenSlow(Duration),
     /// The token endpoint answers tokens without an ID Token.
     NoIdToken,
 }
@@ -178,11 +178,12 @@ impl EntryIssuers for Transport {
         if fault == Fault::TokenUnreachable {
             return Redemption::NotSent("no connection".into());
         }
-        if fault == Fault::TokenSlow {
-            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        // Taken when it arrives, whatever becomes of its answer.
+        self.issued.lock().unwrap().exchanges += 1;
+        if let Fault::TokenSlow(delay) = fault {
+            tokio::time::sleep(delay).await;
         }
-        let mut issued = self.issued.lock().unwrap();
-        issued.exchanges += 1;
+        let issued = self.issued.lock().unwrap();
         if fault == Fault::TokenServerError {
             return Redemption::Unknown("the token endpoint failed".into());
         }
@@ -842,7 +843,7 @@ async fn a_return_during_a_live_exchange_is_told_to_retry() {
     ];
     let browser = begin(&replicas[0], &EntryRequest::default()).await;
     issuer.issue_for(&browser.url, json!({}));
-    issuer.fail(Fault::TokenSlow);
+    issuer.fail(Fault::TokenSlow(Duration::from_millis(400)));
     let (owner, other) = tokio::join!(browser.complete(&replicas[0], "c", REDIRECT), async {
         tokio::time::sleep(std::time::Duration::from_millis(150)).await;
         browser.complete(&replicas[1], "c", REDIRECT).await
@@ -968,13 +969,59 @@ impl CeremonyStateStore for FencedOff {
 // exchange it then makes is answered ambiguous like every other return, not
 // completed. Before, it adopted the later state as its own and completed the
 // abandoned entry while the browser was told to start again.
+//
+// Nor does a late refusal, an answer without an ID Token or a request that
+// never left change what the other return recorded: before, a refusal removed
+// the entry, and the browser told to start again found nothing to continue.
 #[tokio::test]
 async fn a_fenced_off_exchange_completes_nothing() {
-    let issuer = TestIssuer::start().await;
-    let inner: Arc<dyn CeremonyStateStore> = Arc::new(InProcessCeremonyState::new());
-    let keys = crate::test_support::key_manager();
+    for (issued, fault) in [
+        (true, Fault::None),
+        (false, Fault::None),
+        (true, Fault::NoIdToken),
+        (true, Fault::TokenUnreachable),
+    ] {
+        let issuer = TestIssuer::start().await;
+        let keys = crate::test_support::key_manager();
+        let (entry, fenced) = interfered(&issuer, keys.clone());
+        let browser = begin(&entry, &EntryRequest::default()).await;
+        if issued {
+            issuer.issue_for(&browser.url, json!({}));
+        }
+        issuer.fail(fault);
+        *fenced.interfere.lock().unwrap() = Some(Box::new(move |ceremonies, key| {
+            Box::pin(async move {
+                let store: ChallengeStore<Progress> =
+                    ChallengeStore::new(ceremonies, keys, NAMESPACE, PENDING_TTL);
+                store
+                    .insert(
+                        &key,
+                        &Progress::Ambiguous {
+                            continuation: CONTINUATION.into(),
+                            request: EntryRequest::default(),
+                        },
+                    )
+                    .await
+                    .unwrap();
+            })
+        }));
+
+        for _ in 0..2 {
+            match browser.complete(&entry, "c", REDIRECT).await {
+                Err(EntryError::Ambiguous { continuation, .. }) => {
+                    assert_eq!(continuation, CONTINUATION)
+                }
+                other => panic!("the fenced-off entry moved on {fault:?}: {other:?}"),
+            }
+        }
+    }
+}
+
+/// The relying party of `issuer` over a store whose first replacement, taking
+/// an entry's exchange, can be interfered with.
+fn interfered(issuer: &TestIssuer, keys: Arc<dyn KeyManager>) -> (FederatedEntry, Arc<FencedOff>) {
     let fenced = Arc::new(FencedOff {
-        inner: inner.clone(),
+        inner: Arc::new(InProcessCeremonyState::new()),
         interfere: Mutex::new(None),
         after_read: Mutex::new(None),
     });
@@ -982,36 +1029,60 @@ async fn a_fenced_off_exchange_completes_nothing() {
         issuer.trusted(),
         issuer.transport(),
         fenced.clone(),
-        keys.clone(),
+        keys,
         BrowserCookie::new("__Host-sid_platform").unwrap(),
     );
+    (entry, fenced)
+}
+
+/// A store that answers the replacement taking an exchange only after `delay`.
+fn answered_after(delay: Duration) -> Option<Interference> {
+    Some(Box::new(move |_, _| {
+        Box::pin(async move { tokio::time::sleep(delay).await })
+    }))
+}
+
+// An exchange ends within its lease however long recording the lease took:
+// past it another return calls the exchange lost, and an answer used after
+// that would complete an entry the browser was told to start again. Before,
+// the exchange's time started only once the store had answered.
+#[tokio::test(start_paused = true)]
+async fn an_exchange_ends_within_its_lease() {
+    let issuer = TestIssuer::start().await;
+    let (entry, slow) = interfered(&issuer, crate::test_support::key_manager());
     let browser = begin(&entry, &EntryRequest::default()).await;
     issuer.issue_for(&browser.url, json!({}));
-    *fenced.interfere.lock().unwrap() = Some(Box::new(move |ceremonies, key| {
-        Box::pin(async move {
-            let store: ChallengeStore<Progress> =
-                ChallengeStore::new(ceremonies, keys, NAMESPACE, PENDING_TTL);
-            store
-                .insert(
-                    &key,
-                    &Progress::Ambiguous {
-                        continuation: CONTINUATION.into(),
-                        request: EntryRequest::default(),
-                    },
-                )
-                .await
-                .unwrap();
-        })
-    }));
+    issuer.fail(Fault::TokenSlow(Duration::from_secs(55)));
+    *slow.interfere.lock().unwrap() = answered_after(Duration::from_secs(40));
 
-    for _ in 0..2 {
-        match browser.complete(&entry, "c", REDIRECT).await {
-            Err(EntryError::Ambiguous { continuation, .. }) => {
-                assert_eq!(continuation, CONTINUATION)
-            }
-            other => panic!("the fenced-off entry completed: {other:?}"),
-        }
-    }
+    let started = tokio::time::Instant::now();
+    let lost = browser.complete(&entry, "c", REDIRECT).await;
+    assert!(
+        matches!(lost, Err(EntryError::Ambiguous { .. })),
+        "{lost:?}"
+    );
+    assert!(
+        started.elapsed() < EXCHANGE_LEASE,
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+// A lease recorded so slowly that none of its time is left sends no code: the
+// entry stays as it was, and the retry completes it with one exchange.
+#[tokio::test(start_paused = true)]
+async fn an_exchange_without_time_left_is_not_begun() {
+    let issuer = TestIssuer::start().await;
+    let (entry, slow) = interfered(&issuer, crate::test_support::key_manager());
+    let browser = begin(&entry, &EntryRequest::default()).await;
+    issuer.issue_for(&browser.url, json!({}));
+    *slow.interfere.lock().unwrap() = answered_after(EXCHANGE_LEASE);
+
+    let unsent = browser.complete(&entry, "c", REDIRECT).await;
+    assert!(matches!(unsent, Err(EntryError::Issuer(_))), "{unsent:?}");
+    assert_eq!(issuer.exchanges(), 0);
+    browser.complete(&entry, "c", REDIRECT).await.unwrap();
+    assert_eq!(issuer.exchanges(), 1);
 }
 
 // An exchange whose owner stopped (its process died mid-request) is known

@@ -16,6 +16,10 @@ use serde::Serialize;
 
 use crate::ProxyState;
 
+/// How long the upstream may take to answer a readiness probe: a prober
+/// asks again soon, so a probe does not wait as a user's call does.
+const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Health check response.
 #[derive(Debug, Serialize)]
 pub struct HealthResponse {
@@ -46,7 +50,9 @@ async fn liveness() -> StatusCode {
 
 async fn readiness(State(state): State<ProxyState>) -> impl IntoResponse {
     // Real gRPC health check to upstream sid-server.
-    let mut client = tonic_health::pb::health_client::HealthClient::new(state.grpc_channel);
+    let mut client = tonic_health::pb::health_client::HealthClient::new(
+        sid_infra::deadline::Deadline::new(state.grpc_channel, PROBE_TIMEOUT),
+    );
     match client
         .check(tonic_health::pb::HealthCheckRequest {
             service: String::new(),

@@ -446,7 +446,7 @@ async fn wins(s: &BffSessionStore, id: &str, from: &str) -> bool {
         .await
         .unwrap()
     {
-        RefreshClaim::Claimed(_) => true,
+        RefreshClaim::Claimed(..) => true,
         RefreshClaim::HeldElsewhere => false,
         other => panic!("not a claim outcome: {other:?}"),
     }
@@ -464,6 +464,33 @@ async fn test_claim_refresh_has_one_holder() {
     assert!(wins(&a, &id, "refresh").await);
     assert!(!wins(&b, &id, "refresh").await);
     assert!(!wins(&a, &id, "refresh").await);
+}
+
+/// A failed refresh ends its own claim and no other: when its call reaches
+/// the store only after the claim lapsed and another replica claimed the same
+/// version, that claim stands and nobody presents the token beside it.
+#[tokio::test]
+async fn a_failed_refresh_ends_only_its_own_claim() {
+    let (a, b) = replica_pair();
+    let (id, _) = a
+        .create_session("access".into(), Some("refresh".into()), test_claims(), CONN)
+        .await
+        .unwrap();
+    let claim = async |s: &BffSessionStore, hold| match s
+        .claim_refresh(&id, &"refresh".into(), hold, always)
+        .await
+        .unwrap()
+    {
+        RefreshClaim::Claimed(_, held) => held,
+        other => panic!("not claimed: {other:?}"),
+    };
+    let lapsed = claim(&a, Duration::ZERO).await;
+    let live = claim(&b, LONG).await;
+
+    a.end_failed_refresh(&lapsed).await.unwrap();
+    assert!(!wins(&a, &id, "refresh").await, "another's claim was ended");
+    b.end_failed_refresh(&live).await.unwrap();
+    assert!(wins(&a, &id, "refresh").await, "its own claim was not");
 }
 
 /// A claim made from a read older than the session moves to the version the
@@ -497,7 +524,7 @@ async fn test_a_stale_claim_names_the_version_it_refreshes() {
         .await
         .unwrap()
     {
-        RefreshClaim::Claimed(session) => {
+        RefreshClaim::Claimed(session, _) => {
             assert!(session.holds_refresh_token(&"refresh-2".into()));
         }
         other => panic!("the stale read did not win: {other:?}"),

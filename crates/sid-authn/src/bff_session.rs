@@ -323,9 +323,9 @@ impl BffSessionStore {
     ) -> SessionResult<RefreshClaim> {
         let mut from = read.clone();
         for _ in 0..REPLACE_ATTEMPTS {
-            if !self.claim_version(id, &from, hold).await? {
+            let Some(held) = self.claim_version(id, &from, hold).await? else {
                 return Ok(RefreshClaim::HeldElsewhere);
-            }
+            };
             let Some(session) = self.get_session(id).await? else {
                 return Ok(RefreshClaim::Ended);
             };
@@ -336,7 +336,7 @@ impl BffSessionStore {
                     }
                     from = current.clone();
                 }
-                _ => return Ok(RefreshClaim::Claimed(Box::new(session))),
+                _ => return Ok(RefreshClaim::Claimed(Box::new(session), held)),
             }
         }
         Err(SessionStoreError::Backend(sid_core::Error::Storage(
@@ -344,7 +344,7 @@ impl BffSessionStore {
         )))
     }
 
-    /// Claim the refresh of version `from` of session `id`: `true` for exactly
+    /// Claim the refresh of version `from` of session `id`: a hold for exactly
     /// one caller while the claim lives.
     ///
     /// Each version has a claim of its own. A claim left by the refresh of an
@@ -353,19 +353,55 @@ impl BffSessionStore {
     /// expiry. A claim of a version in flight is never taken over, whatever
     /// version the caller read.
     ///
-    /// The claim is never released, only outlived: a release could free a
-    /// version that a later caller would then present again. `hold` outlasts
-    /// a token endpoint call.
+    /// A refresh that succeeded leaves its claim to lapse: the session moved
+    /// to another version, and a caller still holding this one is not to
+    /// present it. One that failed ends its claim ([`Self::end_failed_refresh`]).
+    /// `hold` outlasts the whole refresh.
     async fn claim_version(
         &self,
         id: &str,
         from: &SecretString,
         hold: Duration,
-    ) -> SessionResult<bool> {
+    ) -> SessionResult<Option<RefreshHold>> {
+        let held = RefreshHold {
+            key: refresh_key(id, from),
+            holder: generate_token(),
+        };
+        let claimed = self
+            .store
+            .admit_for(REFRESH, &held.key, held.holder.as_bytes(), hold)
+            .await?;
+        Ok(claimed.then_some(held))
+    }
+
+    /// End the claim `held` of a refresh that failed and stored nothing. The
+    /// next caller may then present the same version at once: a rotation whose
+    /// answer was lost is accepted again only for the issuer's short grace
+    /// window, which the rest of the hold would outlast.
+    ///
+    /// The store ends it only while it is this very claim: a call that reaches
+    /// the store after the claim lapsed leaves another replica's claim of the
+    /// same version alone.
+    pub async fn end_failed_refresh(&self, held: &RefreshHold) -> SessionResult<()> {
+        self.store
+            .replace_ceremony_state(
+                REFRESH,
+                &held.key,
+                held.holder.as_bytes(),
+                &[],
+                Duration::ZERO,
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Whether the refresh of version `from` of session `id` is claimed.
+    pub async fn refresh_is_claimed(&self, id: &str, from: &SecretString) -> SessionResult<bool> {
         Ok(self
             .store
-            .admit_once(REFRESH, &refresh_key(id, from), hold)
-            .await?)
+            .read_ceremony_state(REFRESH, &refresh_key(id, from))
+            .await?
+            .is_some())
     }
 
     /// Replace the tokens of session `id` with those a refresh of
@@ -705,12 +741,22 @@ pub enum TokenRefusal {
     Ended,
 }
 
+/// One caller's claim on a refresh: what it ends a failed one by.
+#[derive(Debug)]
+pub struct RefreshHold {
+    /// The claimed version's key.
+    key: String,
+    /// Names this claim alone, so a later claim of the same version is not
+    /// taken for it.
+    holder: String,
+}
+
 /// The outcome of [`BffSessionStore::claim_refresh`].
 #[derive(Debug)]
 pub enum RefreshClaim {
     /// This caller refreshes, from the session as it is now; the claim names
     /// its refresh token. Boxed: a session should not size every answer.
-    Claimed(Box<BffSession>),
+    Claimed(Box<BffSession>, RefreshHold),
     /// Nothing to refresh: the session holds a newer version that needs no
     /// refresh yet, here as it is. Nothing was claimed for it.
     Current(Box<BffSession>),

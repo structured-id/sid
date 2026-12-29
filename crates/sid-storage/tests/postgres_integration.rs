@@ -123,6 +123,40 @@ async fn test_backend_name() {
     assert_eq!(setup().await.name(), "postgres");
 }
 
+// ─── Upkeep that finds nothing to do ───
+
+/// Regression: every pass of the period upkeep locked the one boundary row
+/// and committed, with nothing to retire, so on a slow disk the replicas'
+/// passes and every other user of the row waited for each other's commits.
+/// With no ended period a pass neither waits for the row nor writes.
+#[tokio::test]
+async fn retiring_no_period_does_not_wait_for_the_boundary() {
+    use sid_plugin::OperationResultStore;
+    in_isolated_postgres(|backend| async move {
+        let now = jiff::Timestamp::now();
+        backend
+            .current_operation_period(now, jiff::SignedDuration::from_hours(1))
+            .await
+            .unwrap();
+        let mut holder = backend.pool().begin().await.unwrap();
+        sqlx::query("SELECT issued_through FROM operation_period_state FOR UPDATE")
+            .execute(&mut *holder)
+            .await
+            .unwrap();
+
+        let retired = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            backend.retire_operation_periods(now),
+        )
+        .await
+        .expect("a pass with nothing to retire waited for the boundary row")
+        .unwrap();
+        assert_eq!(retired, 0);
+        holder.rollback().await.unwrap();
+    })
+    .await;
+}
+
 // ─── Reviewed values held through a decision ───
 
 /// An authorization decision share-locks the reviewed profile until it

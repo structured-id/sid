@@ -101,7 +101,9 @@ impl Default for RunnerConfig {
     fn default() -> Self {
         Self {
             concurrency: 8,
-            lease: Duration::from_secs(60),
+            // Longer than one call to a loaded service (60 s) with the steps
+            // around it: a slow attempt is not run a second time beside itself.
+            lease: Duration::from_secs(90),
             scan_interval: Duration::from_secs(5),
         }
     }

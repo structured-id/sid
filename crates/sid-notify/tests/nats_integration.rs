@@ -759,7 +759,8 @@ async fn test_a_terminal_outcome_after_handoff_is_not_revived() {
                 &sid_core::models::WorkFailure {
                     error: "worker restarted".into(),
                     ambiguous: false,
-                    retry_at: Some(jiff::Timestamp::now()),
+                    // Due on the store's clock too, which may be behind.
+                    retry_at: Some(jiff::Timestamp::now() - jiff::SignedDuration::from_mins(1)),
                     on_dead: None,
                     cancelled: false,
                 },

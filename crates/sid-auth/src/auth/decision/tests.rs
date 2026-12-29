@@ -540,6 +540,50 @@ async fn test_token_state_unavailable_has_no_verdict() {
     }
 }
 
+/// An issuer that reports every token active, but only after this long.
+struct SlowIssuer(std::time::Duration);
+
+#[async_trait::async_trait]
+impl sid_authn::issuer_state::IssuerState for SlowIssuer {
+    fn issuer(&self) -> &str {
+        ISSUER
+    }
+
+    async fn active(
+        &self,
+        _: &str,
+    ) -> Result<bool, sid_authn::issuer_state::IssuerStateUnavailable> {
+        tokio::time::sleep(self.0).await;
+        Ok(true)
+    }
+}
+
+/// A loaded issuer that takes most of a minute still decides the request;
+/// one that never answers leaves it without a verdict when the time of one
+/// issuer call is over.
+#[tokio::test(start_paused = true)]
+async fn a_decision_waits_for_a_loaded_issuer_within_its_time() {
+    use std::time::Duration;
+    let decided_by = async |delay| {
+        let mut f = fixture();
+        f.pdp.token_state = Some(Arc::new(SlowIssuer(delay)));
+        let bearer = format!("Bearer {}", access_token(&f.key, ISSUER, ORDERS, 300));
+        let headers = [("authorization", bearer.as_str())];
+        decide(&f.pdp, "orders", Method::GET, "/dashboard", &headers).await
+    };
+    let verdict = decided_by(Duration::from_secs(45)).await.unwrap();
+    assert_eq!(verdict.status, StatusCode::OK);
+
+    let started = tokio::time::Instant::now();
+    let refused = decided_by(Duration::from_secs(3600)).await;
+    assert!(matches!(refused, Err(DecisionError::Unavailable(_))));
+    let waited = started.elapsed();
+    assert!(
+        waited < sid_infra::deadline::ISSUER_CALL_TIMEOUT + Duration::from_secs(1),
+        "{waited:?}"
+    );
+}
+
 /// A revocation view that cannot answer stops nothing: the issuer's
 /// current state decides.
 #[tokio::test]

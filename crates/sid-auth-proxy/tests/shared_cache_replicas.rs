@@ -260,7 +260,7 @@ async fn one_replica_refreshes_a_session() {
     }
     let mut winners = 0;
     for task in tasks {
-        winners += usize::from(matches!(task.await.unwrap(), RefreshClaim::Claimed(_)));
+        winners += usize::from(matches!(task.await.unwrap(), RefreshClaim::Claimed(..)));
     }
     assert_eq!(winners, 1);
 

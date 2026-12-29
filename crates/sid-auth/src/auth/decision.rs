@@ -112,8 +112,22 @@ pub enum DecisionError {
 }
 
 impl Pdp {
-    /// Decide whether `request` may reach `application`.
+    /// Decide whether `request` may reach `application`, within the time of
+    /// one issuer call however many calls the decision takes.
     pub async fn decide(
+        &self,
+        application: &str,
+        request: OriginalRequest<'_>,
+    ) -> Result<Verdict, DecisionError> {
+        tokio::time::timeout(
+            sid_infra::deadline::ISSUER_CALL_TIMEOUT,
+            self.verdict(application, request),
+        )
+        .await
+        .unwrap_or(Err(DecisionError::Unavailable("issuer")))
+    }
+
+    async fn verdict(
         &self,
         application: &str,
         request: OriginalRequest<'_>,

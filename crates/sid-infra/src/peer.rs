@@ -26,7 +26,7 @@ use crate::grpc_error::extract_error_info;
 /// The longest wait for a connection.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a call to a peer may take, its whole answer included.
-pub const CALL_TIMEOUT: Duration = Duration::from_secs(15);
+pub const CALL_TIMEOUT: Duration = crate::deadline::ISSUER_CALL_TIMEOUT;
 /// The longest answer read from a peer: a few generations of hybrid
 /// certificates and their Roots, with ample room.
 pub const MAX_ANSWER: usize = 1 << 20;
