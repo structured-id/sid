@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.136](https://github.com/structured-id/sid/compare/v0.2.135...v0.2.136) - 2026-12-29
+
+### Added
+
+- *(oauth)* read own applications without consent ([#1318](https://github.com/structured-id/sid/pull/1318))
+
 ## [0.2.135](https://github.com/structured-id/sid/compare/v0.2.134...v0.2.135) - 2026-12-29
 
 ### Other
