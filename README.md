@@ -181,6 +181,28 @@ SID_GRPC_TRUSTED_PROXIES=192.0.2.20
 The gRPC address reads the client from `X-Forwarded-For`: a proxy in front
 of it appends the address it received the call from.
 
+### Calls from other installations behind a proxy
+
+Another SID installation reaches this one at its issuer's address, which is
+the HTTP address (`SID_BIND`), over native gRPC. A proxy in front of it keeps
+HTTP/2 up to the installation (without TLS on that hop: h2c) and leaves the
+request path as it is. With HTTP/1.1 on that hop browsers still sign in, and
+only the other installations' calls fail. In a Caddyfile:
+
+```
+sid.example.com {
+	reverse_proxy h2c://127.0.0.1:8080
+}
+```
+
+To check it from outside, with [buf](https://buf.build/docs/cli/) and the
+proto files of this repository; the answer names your `SID_ISSUER`:
+
+```sh
+buf curl --protocol grpc --schema proto -d '{}' \
+  https://sid.example.com/sid.v1.authn.OidcProviderService/GetProviderMetadata
+```
+
 ## Security
 
 Report a vulnerability privately, as [SECURITY.md](SECURITY.md) describes,
