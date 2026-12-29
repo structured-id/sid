@@ -492,7 +492,10 @@ impl SignIn {
             .admitted_factors(profile.id, &requirements, &pending)
             .await?;
         if factors.is_empty() {
-            return Err(owed);
+            return Err(match owed {
+                SignInError::Rules(refusal) => self.no_factor_completes(refusal, &requirements),
+                other => other,
+            });
         }
         // Kept for as long as the context lives, with that step-up; a
         // completion that finds none completes nothing.
@@ -639,12 +642,15 @@ impl SignIn {
         let now = Timestamp::now();
         let credentials: &dyn CredentialStore<Owner = ProfileId> = self.shared.storage.as_ref();
         let mut factors = Vec::new();
-        for passkey in credentials
-            .get_credentials_by_profile(owner, Some(CredentialType::WebAuthn))
-            .await?
-            .into_iter()
-            .filter(|c| c.status.is_active())
-        {
+        // A passkey completes nothing where no ceremony of it can run.
+        let passkeys = if self.shared.passkeys {
+            credentials
+                .get_credentials_by_profile(owner, Some(CredentialType::WebAuthn))
+                .await?
+        } else {
+            Vec::new()
+        };
+        for passkey in passkeys.into_iter().filter(|c| c.status.is_active()) {
             let info = sid_authn::webauthn::passkey_info(passkey.data.expose())?;
             // As its completion records it: the step-up's assertion is
             // user-verified.

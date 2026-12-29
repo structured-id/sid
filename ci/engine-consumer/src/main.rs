@@ -244,6 +244,7 @@ fn sign_in_parts(installation: &Installation, jwt: Option<Arc<JwtService>>) -> S
         )),
         opaque: installation.opaque_router.clone(),
         keys: installation.key_manager.clone(),
+        passkeys: true,
     }
 }
 
@@ -506,12 +507,12 @@ impl Served {
             installation_url: ISSUER.to_owned(),
         }));
         // One relying party serves second factors and passkey sign-in.
-        let webauthn = Arc::new(sid_authn::webauthn::WebAuthnServer::new(
+        let webauthn = Some(Arc::new(sid_authn::webauthn::WebAuthnServer::new(
             RP_ID,
             &url::Url::parse(ISSUER)?,
             storage.clone(),
             installation.key_manager.clone(),
-        )?);
+        )?));
         Ok(Self {
             passkeys: Passkeys::new(
                 webauthn.clone(),
@@ -2693,6 +2694,51 @@ async fn run<S: HostStore>() -> Result<(), Failure> {
         "an assertion whose signature does not verify signs in nobody",
     )?;
     key.behavior.corrupt_signature = false;
+
+    // The same engine in a host without a relying party, as one reached only
+    // at an IP address: no passkey is named or started, and the guest's
+    // password goes on to the authenticator, never past the enrolled factors.
+    {
+        let domainless = SignIn::new(SignInParts {
+            passkeys: false,
+            ..sign_in_parts(&served.installation, Some(served.jwt.clone()))
+        });
+        check(
+            domainless.sign_in_methods(GUEST, false)?.available_methods == ["opaque"],
+            "a host without a relying party offers the password alone",
+        )?;
+        let passkeys = Passkeys::new(
+            None,
+            storage.clone(),
+            served.installation.key_manager.clone(),
+        );
+        refused(
+            passkeys
+                .registration_start(&domainless, &policy, &second_factor)
+                .await,
+            |e| {
+                matches!(
+                    e,
+                    PasskeyError::SignIn(sid::sign_in::SignInError::PasskeysNotConfigured)
+                )
+            },
+            "a host without a relying party starts no passkey registration",
+        )?;
+        let owed = password_first_factor(
+            &domainless,
+            &policy,
+            GUEST,
+            PASSWORD,
+            sid_authn::sign_in_delivery::CeremonyClient::Native,
+        )
+        .await?
+        .second_factors;
+        check(
+            owed.contains(&(sid_proto::sid::v1::StepUpMethod::Totp as i32))
+                && !owed.contains(&(sid_proto::sid::v1::StepUpMethod::Webauthn as i32)),
+            "a host without a relying party asks for the authenticator, not the passkey",
+        )?;
+    }
 
     // The CE work the installation committed so far (event relays of the
     // registrations, the guest's session revocation) is settled by the CE

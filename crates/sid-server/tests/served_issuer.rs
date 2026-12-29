@@ -112,7 +112,7 @@ pub(crate) async fn serve(
             opaque_router: common::stored_opaque_router(storage.as_ref()).await,
             jwt: jwt.clone(),
             oauth2: Arc::new(sid_authn::oauth2::OAuth2Server::new(*jwt.issuance())),
-            webauthn: common::test_webauthn(storage.clone()),
+            webauthn: Some(common::test_webauthn(storage.clone())),
             revocation_cache: revocation.clone(),
             feature_flags: FeatureFlagService::disabled(),
             magic_link: None,

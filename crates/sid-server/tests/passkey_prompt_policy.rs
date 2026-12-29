@@ -9,7 +9,7 @@ use std::sync::Arc;
 use common::mock_storage::MockStorage;
 use common::{TestServices, issue_token, test_profile};
 use sid_core::models::security_policy::PasskeyPromptMode;
-use sid_core::models::{AuditEntry, SecurityPolicy};
+use sid_core::models::{AuditEntry, Profile, ProfileType, SecurityPolicy};
 use sid_proto::sid::v1::identity_service_server::IdentityService;
 use sid_proto::sid::v1::{GetPasskeyPromptStateRequest, PasskeyPromptMode as WireMode};
 use tonic::Request;
@@ -23,7 +23,11 @@ fn prompting(mode: PasskeyPromptMode) -> SecurityPolicy {
 
 /// The prompt mode `svc` reports to a signed-in profile.
 async fn reported_mode(svc: &TestServices) -> WireMode {
-    let owner = test_profile();
+    reported_mode_to(svc, test_profile()).await
+}
+
+/// The prompt mode `svc` reports to the signed-in `owner`.
+async fn reported_mode_to(svc: &TestServices, owner: Profile) -> WireMode {
     svc.storage
         .create_profile(&owner, AuditEntry::system("test", "setup").into())
         .await
@@ -75,4 +79,18 @@ async fn a_host_requiring_no_passkey_makes_none_mandatory() {
     )));
     let svc = TestServices::with_login_policy(MockStorage::new(), host);
     assert_ne!(reported_mode(&svc).await, WireMode::Required);
+}
+
+/// An identity another issuer vouches for signs in with that issuer's
+/// credentials: it is prompted for no passkey here, whatever the policy.
+/// Bug prevented: the record of an incoming identity asked to register, at
+/// the recipient, a key its own issuer keeps.
+#[tokio::test]
+async fn a_received_identity_is_prompted_for_no_passkey() {
+    for mode in [PasskeyPromptMode::Encouraged, PasskeyPromptMode::Required] {
+        let svc = TestServices::with_security_policy(MockStorage::new(), prompting(mode));
+        let mut received = test_profile();
+        received.profile_type = ProfileType::Federated;
+        assert_eq!(reported_mode_to(&svc, received).await, WireMode::None);
+    }
 }

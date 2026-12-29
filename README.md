@@ -93,7 +93,11 @@ another account and a request with no session are refused.
 - **Passkeys.** `SID_RP_ORIGIN` is the exact origin of the sign-in pages and
   `SID_RP_ID` the domain passkeys are registered for: that origin's host or a
   parent domain of it. Passkeys stay bound to the RP ID, so choose it before
-  users enroll; the server does not start without both.
+  users enroll. An installation without a domain, reached at an IP address
+  for example, leaves both unset: users sign in with a password and an
+  authenticator app, and passkeys are not offered. A sign-in policy that
+  requires a passkey then refuses the sign-in. The server does not start with
+  only one of the two set.
 - **Data with SQLite.** The volume at `/var/lib/sid` holds the
   installation's database and its keys. Back them up together.
 - **Data with PostgreSQL.** The `latest` image uses PostgreSQL unless told
@@ -118,8 +122,8 @@ another account and a request with no session are refused.
 | Variable | Default in the images | Meaning |
 |---|---|---|
 | `SID_ISSUER` | none, required | The installation's issuer |
-| `SID_RP_ORIGIN` | none, required | Origin of the sign-in pages, where passkeys are used |
-| `SID_RP_ID` | none, required | Domain passkeys are registered for: the origin's host or a parent of it |
+| `SID_RP_ORIGIN` | unset | Origin of the sign-in pages, where passkeys are used; without it and `SID_RP_ID` there are no passkeys |
+| `SID_RP_ID` | unset | Domain passkeys are registered for: the origin's host or a parent of it; set together with `SID_RP_ORIGIN` |
 | `SID_STORAGE_BACKEND` | `postgresql` in the `latest` image | `postgresql` or `coordinode` |
 | `SID_DATABASE_URL` | none, required with PostgreSQL | PostgreSQL connection string |
 | `SID_STORAGE_COORDINODE_ENDPOINT` | none, required with CoordiNode | The CoordiNode server's gRPC address |

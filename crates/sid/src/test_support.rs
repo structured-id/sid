@@ -189,6 +189,7 @@ fn sign_in_with(
         captcha_provider: Arc::new(sid_authn::captcha::SidPowProvider::new([0u8; 32], 4, 300)),
         opaque: Arc::new(sid_authn::opaque::OpaqueRouter::new(primary, setup)),
         keys: keys(),
+        passkeys: true,
     })
 }
 

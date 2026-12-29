@@ -124,6 +124,50 @@ async fn installation(issuer: &str, data: &std::path::Path) -> (CeComponents, Da
     (components, role)
 }
 
+/// A standalone installation reached only at an IP address names no relying
+/// party, since an IP address is no RP ID (WebAuthn Level 3 §4). It starts,
+/// tells its pages of no passkeys, issues under that address, and opened
+/// again is the same installation, with no domain made up for it.
+/// Bug prevented: an autonomous installation refused to start until its
+/// operator invented a domain for passkeys.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_installation_at_an_ip_address_runs_without_passkeys() {
+    const ISSUER: &str = "https://192.0.2.10";
+    sid_crypto::tls::aws_lc::provider()
+        .install_default()
+        .expect("no TLS provider is installed yet");
+    sid_crypto::jwt::install_jwt_provider().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let (schema, role) = prepared_schema().await;
+    let mut organizations = Vec::new();
+    for _ in 0..2 {
+        let backend = sid_storage::PostgresBackend::connect(&role.url, Some(schema.clone()), None)
+            .await
+            .unwrap();
+        let c = sid_server::init::init_ce_with(CeHost {
+            settings: Settings::of(HashMap::from([
+                ("SID_ISSUER".to_owned(), ISSUER.to_owned()),
+                (
+                    "SID_DATA_DIR".to_owned(),
+                    data.path().to_str().unwrap().to_owned(),
+                ),
+                ("SID_NATS_URL".to_owned(), "in-process".to_owned()),
+            ])),
+            store: Some(HostStore::Postgres(backend)),
+            cache: Some(Arc::new(sid_plugin::cache::InMemoryCacheBackend::new())),
+            ..Default::default()
+        })
+        .await
+        .expect("the installation starts with no relying party");
+        assert_eq!(c.issuer, ISSUER);
+        assert_eq!(base_issuer(&c).await.canonical_url, ISSUER);
+        assert_eq!(c.public_settings.current().sign_in_methods, ["opaque"]);
+        organizations.push(c.organization.id);
+    }
+    assert_eq!(organizations[0], organizations[1]);
+    drop_role(&role).await;
+}
+
 /// A stored active account of `c` with a stored session.
 async fn account(c: &CeComponents) -> (Profile, Session) {
     let mut account = Profile::new(Some("browser-only"));

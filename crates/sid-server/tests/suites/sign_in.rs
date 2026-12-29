@@ -76,3 +76,5 @@ mod totp_replay;
 mod upstream_sign_in;
 #[path = "../validate_session_authz.rs"]
 mod validate_session_authz;
+#[path = "../without_passkeys.rs"]
+mod without_passkeys;

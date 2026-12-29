@@ -10,7 +10,7 @@ fn passkeys(storage: Arc<dyn StorageBackend>) -> Passkeys {
     let origin = url::Url::parse("https://sid.example.com").unwrap();
     let webauthn = WebAuthnServer::new("sid.example.com", &origin, storage.clone(), keys())
         .expect("WebAuthn relying party");
-    Passkeys::new(Arc::new(webauthn), storage, keys())
+    Passkeys::new(Some(Arc::new(webauthn)), storage, keys())
 }
 
 /// Only passkeys that may still sign in count: a revoked one, and a

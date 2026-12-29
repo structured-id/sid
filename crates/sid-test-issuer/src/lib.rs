@@ -1145,7 +1145,7 @@ fn auth_service(
     Arc::new(sid_server::grpc::auth_service::AuthServiceImpl::new(
         storage.clone(),
         Arc::new(sid_authn::oauth2::OAuth2Server::new(*jwt.issuance())),
-        webauthn,
+        Some(webauthn),
         Some(jwt.clone()),
         jwt.shared_verifier(),
         opaque_router,

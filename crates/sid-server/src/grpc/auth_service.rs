@@ -557,7 +557,7 @@ impl AuthServiceImpl {
     pub fn new(
         storage: Arc<dyn StorageBackend>,
         oauth2: Arc<OAuth2Server>,
-        webauthn: Arc<WebAuthnServer>,
+        webauthn: Option<Arc<WebAuthnServer>>,
         jwt: Option<Arc<JwtService>>,
         tokens: Arc<TokenVerifier>,
         opaque_router: Arc<OpaqueRouter>,
@@ -610,6 +610,7 @@ impl AuthServiceImpl {
             key_manager.clone(),
             issuer.clone(),
         );
+        let serves_passkeys = webauthn.is_some();
         let passkeys =
             sid::passkey::Passkeys::new(webauthn.clone(), ceremonies.clone(), key_manager.clone());
         let email_registrations = sid::email_registration::EmailRegistrations::new(
@@ -635,6 +636,7 @@ impl AuthServiceImpl {
             captcha_provider,
             opaque: opaque_router,
             keys: key_manager.clone(),
+            passkeys: serves_passkeys,
         });
         Self {
             storage,
@@ -1694,6 +1696,7 @@ impl AuthServiceImpl {
                 .email_registrations
                 .start_claim(
                     &self.registration,
+                    &self.passkeys,
                     &self.otp,
                     &start.principal,
                     start.claim_token.as_deref().unwrap_or_default(),
@@ -2984,6 +2987,7 @@ impl AuthService for AuthServiceImpl {
         self.email_registrations
             .start(
                 &self.registration,
+                &self.passkeys,
                 &self.otp,
                 &req.principal,
                 req.claim_token.as_deref(),

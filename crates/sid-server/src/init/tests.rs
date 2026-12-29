@@ -1207,18 +1207,39 @@ async fn site_setup_reads_the_settings_of_the_chosen_way_only() {
 
 /// Regression: a missing relying party was taken from the issuer, so an
 /// installation started with no RP settings ran passkeys for whatever host
-/// its issuer named. The RP ID and origin are required deployment inputs:
-/// either one missing stops the start, named, with no derived value.
+/// its issuer named. With neither setting there is no relying party; one
+/// without the other stops the start, the missing one named, with no derived
+/// value. A Compose file passes an unset variable as an empty value.
 #[test]
-fn the_relying_party_is_required() {
-    for (id, origin, missing) in [
-        (None, None, "SID_RP_ID"),
-        (None, Some("https://sid.example.com"), "SID_RP_ID"),
-        (Some("sid.example.com"), None, "SID_RP_ORIGIN"),
+fn the_relying_party_is_named_as_a_pair_or_not_at_all() {
+    for unset in [None, Some("")] {
+        let none = webauthn_relying_party(unset.map(Into::into), unset.map(Into::into)).unwrap();
+        assert_eq!(none, None);
+        for (id, origin, missing) in [
+            (unset, Some("https://sid.example.com"), "SID_RP_ID is"),
+            (Some("sid.example.com"), unset, "SID_RP_ORIGIN is"),
+        ] {
+            let err = webauthn_relying_party(id.map(Into::into), origin.map(Into::into))
+                .expect_err("half a relying party stops the start");
+            assert!(err.to_string().contains(missing), "{err}");
+        }
+    }
+}
+
+/// An IP address is no RP ID (WebAuthn Level 3 §4, RP ID: a valid domain
+/// string), so naming one is a wrong configuration and never reads as
+/// passkeys turned off.
+#[test]
+fn an_ip_address_is_no_relying_party() {
+    for (id, origin) in [
+        ("192.0.2.10", "https://192.0.2.10"),
+        ("[2001:db8::1]", "https://[2001:db8::1]"),
+        ("sid.example.com", "https://192.0.2.10"),
     ] {
-        let err = webauthn_relying_party(id.map(Into::into), origin.map(Into::into))
-            .expect_err("a missing relying party setting stops the start");
-        assert!(err.to_string().contains(missing), "{err}");
+        assert!(
+            webauthn_relying_party(Some(id.into()), Some(origin.into())).is_err(),
+            "{id} at {origin}"
+        );
     }
 }
 
@@ -1231,7 +1252,8 @@ fn the_relying_party_follows_its_settings() {
         Some("example.com".into()),
         Some("https://login.example.com:8443".into()),
     )
-    .unwrap();
+    .unwrap()
+    .expect("both settings name a relying party");
     assert_eq!(id, "example.com");
     assert_eq!(origin.as_str(), "https://login.example.com:8443/");
     // A local installation reached at http://localhost is a secure context

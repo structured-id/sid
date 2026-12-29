@@ -33,7 +33,7 @@ use sid_core::models::{
     AuditEntry, ClosureMode as CoreClosureMode, ContestCheck, CredentialId,
     CredentialType as CoreCredType, DeviceId, MutationContext, NewRegistration, OperationContext,
     PrincipalId, PrincipalType, Profile, ProfileEmail, ProfileId, ProfileMetadata, ProfilePhone,
-    RegistrationSource, RevocationReason, SessionId, SignupIdentifier,
+    ProfileType, RegistrationSource, RevocationReason, SessionId, SignupIdentifier,
 };
 use sid_plugin::storage::StorageBackend;
 use sid_proto::keyed::identity::identity_service as keyed;
@@ -398,6 +398,8 @@ pub struct Identity {
     login_policy: Arc<dyn LoginPolicySource>,
     /// Whether the host states the login requirements itself.
     host_login_policy: bool,
+    /// Whether a passkey can be registered here at all.
+    serves_passkeys: bool,
 }
 
 impl Identity {
@@ -416,7 +418,14 @@ impl Identity {
             login_policy: Arc::new(sid_authn::login_policy::FixedLoginPolicy::of(&policy)),
             policy,
             host_login_policy: false,
+            serves_passkeys: true,
         }
+    }
+
+    /// State whether the installation has a WebAuthn relying party: without
+    /// one it prompts nobody for a passkey.
+    pub fn set_serves_passkeys(&mut self, serves_passkeys: bool) {
+        self.serves_passkeys = serves_passkeys;
     }
 
     /// Follow `policy`, as the installation's sign-ins do; its login
@@ -596,17 +605,31 @@ impl Identity {
     /// The passkey prompt the installation's sign-ins are admitted under: its
     /// own prompt settings, Required exactly when the login requirements owe
     /// a passkey before a full session. A prompt the requirements do not
-    /// enforce is never shown as mandatory; it stays an encouragement.
+    /// enforce is never shown as mandatory; it stays an encouragement. An
+    /// installation that serves no passkeys prompts for none, and nobody is
+    /// prompted on the record of a received identity: its own issuer keeps
+    /// its credentials.
     async fn prompt_config(
         &self,
+        profile_id: ProfileId,
     ) -> Result<sid_core::models::security_policy::PasskeyPromptConfig, IdentityError> {
         use sid_core::models::security_policy::PasskeyPromptMode as Mode;
+        let mut config = self.policy.passkey_prompt.clone();
+        if !self.serves_passkeys
+            || self
+                .storage
+                .get_profile(profile_id)
+                .await?
+                .is_some_and(|profile| profile.profile_type == ProfileType::Federated)
+        {
+            config.mode = Mode::None;
+            return Ok(config);
+        }
         let required = self
             .login_policy
             .requirements(None)
             .await?
             .passkey_enrollment;
-        let mut config = self.policy.passkey_prompt.clone();
         config.mode = match (required, config.mode) {
             (true, _) => Mode::Required,
             (false, Mode::Required) => Mode::Encouraged,
@@ -624,7 +647,7 @@ impl Identity {
         signed_in_with: &[String],
     ) -> Result<sid_proto::sid::v1::PasskeyPromptState, IdentityError> {
         use sid_core::models::security_policy::PasskeyPromptMode as Mode;
-        let config = &self.prompt_config().await?;
+        let config = &self.prompt_config(profile_id).await?;
 
         // A failed read fails the call: answering "no passkey" would prompt,
         // or under Required demand, a passkey the profile already has.
@@ -1502,7 +1525,7 @@ impl Identity {
         req: RecordPasskeyPromptDismissalRequest,
     ) -> Result<RecordPasskeyPromptDismissalResponse, IdentityError> {
         let profile_id = caller.profile_id;
-        let config = self.prompt_config().await?;
+        let config = self.prompt_config(profile_id).await?;
         let signed_in_with = self.signed_in_with(caller).await?;
         // One dismissal per operation key: a retry answers with the prompt as
         // the first commit left it and counts no second skip.

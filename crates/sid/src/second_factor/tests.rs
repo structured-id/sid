@@ -14,7 +14,7 @@ fn second_factors(storage: Arc<dyn StorageBackend>) -> SecondFactors {
     let webauthn = WebAuthnServer::new("sid.example.com", &origin, storage.clone(), keys())
         .expect("WebAuthn relying party");
     SecondFactors::new(
-        Arc::new(webauthn),
+        Some(Arc::new(webauthn)),
         "https://sid.example.com".to_string(),
         storage,
         keys(),

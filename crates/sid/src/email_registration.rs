@@ -204,16 +204,21 @@ impl EmailRegistrations {
     /// Start a registration of the address `principal`: admitted under the
     /// enrollment policy (`enabled` is the registration switch) before
     /// anything about the address is told; when admitted, a held address
-    /// is refused before any code exists. A free address gets a code.
+    /// is refused before any code exists. A free address gets a code. The
+    /// registration ends in a passkey, so an installation whose `passkeys`
+    /// have no relying party refuses it here, before a code is sent.
+    #[allow(clippy::too_many_arguments)]
     pub async fn start(
         &self,
         registration: &Registration,
+        passkeys: &Passkeys,
         codes: &OtpService,
         principal: &str,
         claim_token: Option<&str>,
         invite_code: Option<&str>,
         enabled: bool,
     ) -> Result<StartEmailRegistrationResponse, EmailRegistrationError> {
+        passkeys.relying_party().map_err(PasskeyError::from)?;
         Self::email_address(principal)?;
         let pending = registration
             .begin(principal, claim_token, invite_code, enabled)
@@ -229,11 +234,13 @@ impl EmailRegistrations {
     pub async fn start_claim(
         &self,
         registration: &Registration,
+        passkeys: &Passkeys,
         codes: &OtpService,
         principal: &str,
         claim_token: &str,
         presenter: sid_core::models::ProfileId,
     ) -> Result<StartEmailRegistrationResponse, EmailRegistrationError> {
+        passkeys.relying_party().map_err(PasskeyError::from)?;
         Self::email_address(principal)?;
         let pending = registration
             .begin_claim(principal, claim_token, presenter)
@@ -625,7 +632,11 @@ impl EmailRegistrations {
                 stored,
                 FirstPasskey {
                     user_handle: NewUserHandle {
-                        rp_id: passkeys.rp_id().to_owned(),
+                        rp_id: passkeys
+                            .relying_party()
+                            .map_err(PasskeyError::from)?
+                            .rp_id()
+                            .to_owned(),
                         handle: user_handle,
                     },
                     confirmed_at: read.value.confirmed_at,

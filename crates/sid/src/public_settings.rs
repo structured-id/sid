@@ -37,6 +37,9 @@ pub struct Served {
     /// Whether self-service password reset is composed in: without a way to
     /// deliver the reset message the engine refuses the request.
     pub password_reset: bool,
+    /// Whether the installation has a WebAuthn relying party: without one
+    /// the engine refuses every passkey ceremony.
+    pub passkeys: bool,
 }
 
 /// The principal types the engine signs in with, and starts an account from
@@ -93,10 +96,7 @@ pub fn projection(policy: &EnrollmentPolicy, revision: u64, served: Served) -> P
         registration_principal_types: registration,
         sign_in_principal_types: principal_types(),
         registration_open: served.registration && open_to_visitors(policy.mode),
-        sign_in_methods: crate::sign_in::LOCAL_SIGN_IN_METHODS
-            .iter()
-            .map(|method| (*method).to_owned())
-            .collect(),
+        sign_in_methods: crate::sign_in::local_sign_in_methods(served.passkeys),
         password_reset_open: served.password_reset,
     }
 }
