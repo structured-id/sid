@@ -592,6 +592,14 @@ pub async fn test_claim_records_the_administrative_work(backend: &dyn StorageBac
     assert!(ra.is_ok() ^ rb.is_ok(), "claims: {ra:?} {rb:?}");
     assert_eq!(backend.administrative_work().await.unwrap(), claimed);
     assert!(administers(backend, work).await);
+    // The claim names no end for the right it gives: only a revocation
+    // takes it.
+    let given = backend
+        .list_role_assignments_for_profile(work)
+        .await
+        .unwrap();
+    assert!(!given.is_empty());
+    assert!(given.iter().all(|a| a.expires_at.is_none()), "{given:?}");
     // A preparation after the claim answers the same account.
     assert_eq!(prepared_work(backend).await, work);
 

@@ -2004,7 +2004,7 @@ impl CoordinodeBackend {
         self.transaction(move |tx| {
             let expired = assignments_where(
                 tx,
-                "a.expires_at IS NOT NULL AND a.expires_at < $value",
+                "a.expires_at IS NOT NULL AND a.expires_at <= $value",
                 time(Timestamp::now()),
             )?;
             for a in &expired {

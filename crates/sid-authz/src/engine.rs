@@ -117,10 +117,10 @@ impl<S: StorageBackend + ?Sized> CeAuthzEngine<S> {
     ) -> Result<Vec<String>, AuthzError> {
         let storage = |e: sid_core::Error| AuthzError::Storage(e.to_string());
         let picked = match reads.assignments.get(principal) {
-            Some(assignments) => rbac::picks(assignments, target),
+            Some(assignments) => rbac::picks(assignments, target, reads.at),
             None => {
                 let assignments = self.rbac.assignments_of(principal).await.map_err(storage)?;
-                let picked = rbac::picks(&assignments, target);
+                let picked = rbac::picks(&assignments, target, reads.at);
                 reads.assignments.insert(principal.clone(), assignments);
                 picked
             }
@@ -384,7 +384,8 @@ impl<S: StorageBackend + ?Sized> CeAuthzEngine<S> {
         &self,
         request: &AuthzCheckRequest,
     ) -> Result<AuthzCheckResponse, AuthzError> {
-        self.decide(request, None, &mut Reads::default()).await
+        self.decide(request, None, &mut Reads::at(jiff::Timestamp::now()))
+            .await
     }
 
     /// The decision [`Self::check`] would make if the project's enabled
@@ -395,8 +396,8 @@ impl<S: StorageBackend + ?Sized> CeAuthzEngine<S> {
         request: &AuthzCheckRequest,
         policies: &[(String, String)],
     ) -> Result<AuthzCheckResponse, AuthzError> {
-        self.decide(request, Some(policies), &mut Reads::default())
-            .await
+        let mut reads = Reads::at(jiff::Timestamp::now());
+        self.decide(request, Some(policies), &mut reads).await
     }
 
     /// The decision on `request`, under `policies` instead of the stored
@@ -486,7 +487,7 @@ impl<S: StorageBackend + ?Sized> CeAuthzEngine<S> {
         &self,
         requests: &[AuthzCheckRequest],
     ) -> Result<Vec<AuthzCheckResponse>, AuthzError> {
-        let mut reads = Reads::default();
+        let mut reads = Reads::at(jiff::Timestamp::now());
         let mut results = Vec::with_capacity(requests.len());
         for request in requests {
             results.push(self.decide(request, None, &mut reads).await?);
@@ -497,14 +498,28 @@ impl<S: StorageBackend + ?Sized> CeAuthzEngine<S> {
 
 /// What the decisions of one call have read: each subject's assignments, the
 /// roles they name and each target's enabled policies.
-#[derive(Default)]
 struct Reads {
+    /// The instant the call decides at: every assignment is held to it.
+    at: jiff::Timestamp,
     assignments: HashMap<AuthzPrincipal, Vec<RoleAssignment>>,
     roles: HashMap<RoleId, sid_core::models::Role>,
     /// The roles read, found or not: a role deleted since its assignment is
     /// not asked for again.
     roles_read: HashSet<RoleId>,
     policies: HashMap<GrantTarget, Vec<(String, String)>>,
+}
+
+impl Reads {
+    /// Nothing read yet, for decisions made at `at`.
+    fn at(at: jiff::Timestamp) -> Self {
+        Self {
+            at,
+            assignments: HashMap::new(),
+            roles: HashMap::new(),
+            roles_read: HashSet::new(),
+            policies: HashMap::new(),
+        }
+    }
 }
 
 #[cfg(test)]

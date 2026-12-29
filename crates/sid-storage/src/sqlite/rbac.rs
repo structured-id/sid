@@ -1303,7 +1303,7 @@ impl SqliteBackend {
         let now = fmt_dt(&jiff::Timestamp::now());
         let mut tx = self.begin_write().await?;
         let expired = sqlx::query(
-            "DELETE FROM role_assignments WHERE expires_at IS NOT NULL AND expires_at < ? \
+            "DELETE FROM role_assignments WHERE expires_at IS NOT NULL AND expires_at <= ? \
              RETURNING *",
         )
         .bind(&now)
