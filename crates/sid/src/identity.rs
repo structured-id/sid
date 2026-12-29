@@ -1163,6 +1163,8 @@ impl Identity {
 
     // ── Credentials ─────────────────────────────────────────────────
 
+    /// The credentials the account signs in with; a revoked one is gone,
+    /// though its record is kept.
     pub async fn list_credentials(
         &self,
         caller: &Caller,
@@ -1173,6 +1175,7 @@ impl Identity {
         Ok(ListCredentialsResponse {
             credentials: creds
                 .into_iter()
+                .filter(|credential| credential.status.is_active())
                 .map(credential_to_proto)
                 .collect::<Result<_, _>>()?,
         })

@@ -311,6 +311,94 @@ async fn test_last_passkey_is_not_removed() {
         .unwrap();
 }
 
+/// What is tested: the owner removes its only passkey. The next listing of
+/// its own sign-in methods, which names no Profile, and an administrator's
+/// name the password alone; the owner is offered a passkey again as the
+/// policy says and may register one from a password session. The record of
+/// the removed passkey is kept.
+/// Bug prevented: the removed passkey stayed listed with nothing telling it
+/// apart, so the owner's security page showed it, counted it into the
+/// account's protection and offered to remove it again.
+#[tokio::test]
+async fn a_removed_passkey_is_gone_for_its_owner() {
+    use sid_core::models::AuthLevel;
+    use sid_proto::sid::v1::identity_service_server::IdentityService;
+
+    let (svc, profile, mut key) = account_with_passkey().await;
+    let mut password = Credential::new(profile.id, CredentialType::Opaque, vec![7], None);
+    password.opaque_curve = Some(sid_plugin::crypto::CurveId::P256 as u8);
+    svc.storage
+        .create_credential(&password, AuditEntry::system("test", "password").into())
+        .await
+        .unwrap();
+    let removed = passkey(&svc, &profile).await;
+    let session = common::authenticated_session(&profile, AuthLevel::Standard, 0);
+    let owner = common::stored_session_token(&svc, &profile, session).await;
+    let listed = async |profile_id, bearer: &str| {
+        svc.identity
+            .list_credentials(authed(ListCredentialsRequest { profile_id }, bearer))
+            .await
+            .unwrap()
+            .into_inner()
+            .credentials
+            .into_iter()
+            .map(|c| c.id.unwrap())
+            .collect::<Vec<_>>()
+    };
+    let prompt = async |bearer: &str| {
+        svc.identity
+            .get_passkey_prompt_state(authed(GetPasskeyPromptStateRequest {}, bearer))
+            .await
+            .unwrap()
+            .into_inner()
+            .state
+            .unwrap()
+    };
+    assert_eq!(listed(None, &owner).await.len(), 2);
+    assert!(prompt(&owner).await.has_passkey);
+
+    svc.identity
+        .revoke_credential(authed(
+            RevokeCredentialRequest {
+                credential_id: Some(common::wire_credential_id(removed.id)),
+            },
+            &owner,
+        ))
+        .await
+        .unwrap();
+
+    let mut session = common::authenticated_session(&profile, AuthLevel::Basic, 0);
+    session.amr = amr(&["pwd"]);
+    let owner = common::stored_session_token(&svc, &profile, session).await;
+    let left = [common::wire_credential_id(password.id)];
+    assert_eq!(listed(None, &owner).await, left);
+    let admin = common::administrator_token(&svc.jwt, svc.storage.as_ref()).await;
+    assert_eq!(listed(Some(profile.id.into()), &admin).await, left);
+    let offered = prompt(&owner).await;
+    assert!(!offered.has_passkey);
+    assert_eq!(offered.decision, "banner");
+    let start = svc
+        .auth
+        .web_authn_registration_start(authed(Default::default(), &owner))
+        .await
+        .unwrap()
+        .into_inner();
+    svc.auth
+        .web_authn_registration_finish(authed(
+            WebAuthnRegistrationFinishRequest {
+                credential: key.register(&start.options),
+                ..Default::default()
+            },
+            &owner,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(listed(None, &owner).await.len(), 2);
+
+    let kept = svc.storage.get_credential(removed.id).await.unwrap();
+    assert!(!kept.expect("the record is kept").status.is_active());
+}
+
 /// A revoked passkey no longer signs in, by identifier or discoverable.
 #[tokio::test]
 async fn test_revoked_passkey_cannot_sign_in() {
