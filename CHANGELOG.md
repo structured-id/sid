@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.137](https://github.com/structured-id/sid/compare/v0.2.136...v0.2.137) - 2026-12-29
+
+### Fixed
+
+- *(ui)* ship the console's own-application setting ([#1321](https://github.com/structured-id/sid/pull/1321))
+
 ## [0.2.136](https://github.com/structured-id/sid/compare/v0.2.135...v0.2.136) - 2026-12-29
 
 ### Added
