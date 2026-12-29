@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.133](https://github.com/structured-id/sid/compare/v0.2.132...v0.2.133) - 2026-12-29
+
+### Fixed
+
+- *(authn)* wait for a loaded issuer to answer ([#1307](https://github.com/structured-id/sid/pull/1307))
+
 ## [0.2.132](https://github.com/structured-id/sid/compare/v0.2.131...v0.2.132) - 2026-12-29
 
 ### Fixed
