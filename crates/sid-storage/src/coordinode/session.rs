@@ -15,6 +15,7 @@
 
 use coordinode_core::graph::types::Value;
 use jiff::Timestamp;
+use sid_core::models::own_use::OwnUse;
 use sid_core::models::session::{Elevation, SECOND_FACTOR_SCOPE};
 use sid_core::models::{
     ApplicationSessionReport, AuthCodeRedemption, AuthLevel, AuthorizationCode, BrowserCsrfToken,
@@ -46,7 +47,7 @@ const SESSION: &str = "s.id AS id, s.profile_id AS profile_id, s.client_id AS cl
     s.last_activity_at AS last_activity_at, s.browser_secret_hash AS browser_secret_hash,
     s.browser_csrf AS browser_csrf, s.authenticated_by AS authenticated_by,
     s.issuer_id AS issuer_id, s.issued_sub AS issued_sub,
-    s.external_sign_in AS external_sign_in";
+    s.external_sign_in AS external_sign_in, s.own_use AS own_use";
 
 const TOKEN: &str = "t.id AS id, t.token_hash AS token_hash, t.session_id AS session_id,
     t.profile_id AS profile_id, t.client_id AS client_id, t.scopes AS scopes,
@@ -62,7 +63,8 @@ const CODE: &str = "a.code_hash AS code_hash, a.profile_id AS profile_id,
     a.elevation_until AS elevation_until, a.expires_at AS expires_at,
     a.created_at AS created_at, a.used AS used, a.session_id AS session_id,
     a.presentation AS presentation, a.issuer_site_certificate AS issuer_site_certificate,
-    a.issuer_site_chain AS issuer_site_chain, a.external_sign_in AS external_sign_in";
+    a.issuer_site_chain AS issuer_site_chain, a.external_sign_in AS external_sign_in,
+    a.own_use AS own_use";
 
 const GENERATION: &str = "g.id AS id, g.session_id AS session_id, g.key_jkt AS key_jkt,
     g.expires_at AS expires_at, g.created_at AS created_at, g.exchange AS exchange,
@@ -184,6 +186,20 @@ fn external_sign_in(row: &Row) -> SidResult<Option<sid_core::models::ExternalSig
         .transpose()
 }
 
+/// The stored own-use record; one this version cannot read is an error,
+/// never absent.
+pub(super) fn own_use(row: &Row) -> SidResult<Option<OwnUse>> {
+    super::get_opt_int(row, "own_use")?
+        .map(OwnUse::from_stored)
+        .transpose()
+        .map_err(|e| SidError::Storage(format!("own_use: {e}")))
+}
+
+/// An own-use record as a property value.
+pub(super) fn own_use_value(value: Option<OwnUse>) -> Value {
+    value.map_or(Value::Null, |own| Value::Int(own.stored().into()))
+}
+
 /// The external sign-in as a property value.
 fn external_sign_in_value(value: Option<sid_core::models::ExternalSignIn>) -> Value {
     value.map_or(Value::Null, |e| Value::String(e.as_str().into()))
@@ -260,6 +276,7 @@ pub(super) fn session(row: &Row) -> SidResult<Session> {
         authenticated_by: get_opt_id(row, "authenticated_by")?,
         issued: issued(row)?,
         external_sign_in: external_sign_in(row)?,
+        own_use: own_use(row)?,
     })
 }
 
@@ -288,6 +305,11 @@ pub(super) fn insert(tx: &Statements<'_>, session: &Session) -> SidResult<()> {
     if session.issued.is_some() && session.client_id.is_none() {
         return Err(SidError::Validation(
             "a session with an issued subject belongs to a client".into(),
+        ));
+    }
+    if session.own_use.is_some() && session.client_id.is_none() {
+        return Err(SidError::Validation(
+            "a session of own use belongs to a client".into(),
         ));
     }
     // A session binds only to its owner's device as it stands in this
@@ -360,7 +382,8 @@ pub(super) fn insert(tx: &Statements<'_>, session: &Session) -> SidResult<()> {
         .with(
             "external_sign_in",
             external_sign_in_value(session.external_sign_in),
-        );
+        )
+        .with("own_use", own_use_value(session.own_use));
     tx.run(
         "CREATE (s:SidSession {id: $id, profile_id: $profile_id, client_id: $client_id,
             user_agent_fingerprint: $user_agent_fingerprint, device_id: $device_id, ip: $ip, user_agent: $user_agent, scopes: $scopes,
@@ -372,7 +395,7 @@ pub(super) fn insert(tx: &Statements<'_>, session: &Session) -> SidResult<()> {
             last_activity_at: $last_activity_at, browser_secret_hash: $browser_secret_hash,
             browser_csrf: $browser_csrf, authenticated_by: $authenticated_by,
             issuer_id: $issuer_id, issued_sub: $issued_sub,
-            external_sign_in: $external_sign_in})",
+            external_sign_in: $external_sign_in, own_use: $own_use})",
         elevation_params(params, session.elevation),
     )?;
     Ok(())
@@ -895,6 +918,7 @@ fn code(row: &Row) -> SidResult<AuthorizationCode> {
         used: get_bool(row, "used")?,
         session_id: get_opt_id(row, "session_id")?,
         presentation: get_opt_bytes(row, "presentation")?,
+        own_use: own_use(row)?,
         issuer_site: get_opt_bytes(row, "issuer_site_certificate")?
             .map(|certificate| {
                 let chain = get_opt_bytes(row, "issuer_site_chain")?.unwrap_or_default();
@@ -2002,9 +2026,11 @@ fn insert_code(tx: &Statements<'_>, code: &AuthorizationCode) -> SidResult<()> {
             assurance_level: $assurance_level, elevation_level: $elevation_level,
             elevation_until: $elevation_until, presentation: $presentation,
             issuer_site_certificate: $issuer_site_certificate,
-            issuer_site_chain: $issuer_site_chain, external_sign_in: $external_sign_in})",
+            issuer_site_chain: $issuer_site_chain, external_sign_in: $external_sign_in,
+            own_use: $own_use})",
         grant_authentication_params(
             Params::default()
+                .with("own_use", own_use_value(code.own_use))
                 .with(
                     "presentation",
                     code.presentation.clone().map_or(Value::Null, Value::Binary),

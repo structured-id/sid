@@ -279,6 +279,7 @@ async fn test_the_administrative_account_approves_no_foreign_device() {
                 DeviceAuthDecision::Authorize {
                     profile: work.profile,
                     authentication,
+                    own_use: None,
                 },
                 AuditEntry::system("test", "device_authorization.submit").into(),
             )

@@ -378,6 +378,8 @@ fn new_integration(
         project_id: ProjectId::SYSTEM,
         name: "Account".to_owned(),
         system: Some(SystemIntegration::Account),
+        // The installation's own account pages and API.
+        operated_by_organization: true,
         revision: 0,
         created_at: now,
         updated_at: now,

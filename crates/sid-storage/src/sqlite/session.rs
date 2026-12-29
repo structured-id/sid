@@ -73,7 +73,19 @@ pub(super) fn row_to_session(row: &sqlx::sqlite::SqliteRow) -> SidResult<Session
         authenticated_by: col(row, "authenticated_by")?,
         issued: issued_col(row)?,
         external_sign_in: external_sign_in_col(row)?,
+        own_use: own_use_col(row)?,
     })
+}
+
+/// The stored own-use record of a row; one this version cannot read is an
+/// error, never absent.
+pub(super) fn own_use_col(
+    row: &sqlx::sqlite::SqliteRow,
+) -> SidResult<Option<sid_core::models::own_use::OwnUse>> {
+    col::<Option<i64>>(row, "own_use")?
+        .map(sid_core::models::own_use::OwnUse::from_stored)
+        .transpose()
+        .map_err(|e| SidError::Storage(format!("column own_use: {e}")))
 }
 
 /// The stored external sign-in of a row; an unknown one is an error, never
@@ -113,8 +125,8 @@ where
             user_agent, scopes, assurance_level, elevation_level, elevation_until, is_provisional,
             passkey_prompt, authenticated_at, amr, policy_grace, grace_deadline, created_at,
             expires_at, last_activity_at, browser_secret_hash, browser_csrf, authenticated_by,
-            issuer_id, issued_sub, external_sign_in, device_id)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            issuer_id, issued_sub, external_sign_in, device_id, own_use)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(session.id)
     .bind(session.profile_id)
@@ -143,6 +155,7 @@ where
     .bind(session.external_sign_in.map(|e| e.as_str()))
     // A removed device fails its foreign key: the session is refused.
     .bind(session.device)
+    .bind(session.own_use.map(|own| own.stored()))
     .execute(executor)
     .await
     .map_err(|e| insert_error("session", e))?;

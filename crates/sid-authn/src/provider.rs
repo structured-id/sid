@@ -8,8 +8,8 @@
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use sid_core::Result as SidResult;
 use sid_core::models::{
-    ClaimGrant, ClaimType, IssuerPublicKey, IssuerSigningKey, OidcIssuer, Session, SessionId,
-    SigningAlgorithm,
+    ClaimType, IssuerPublicKey, IssuerSigningKey, OidcIssuer, Session, SessionId, SigningAlgorithm,
+    consent::ReleasedClaim,
 };
 use sid_proto::sid::v1::{JsonWebKey, JsonWebKeySet, ProviderMetadata, UserInfo};
 
@@ -241,15 +241,15 @@ pub trait UserInfoSource: Send + Sync {
     /// issuer revokes access tokens; the cause when that cannot be told now.
     async fn revoked(&self, claims: &AccessTokenClaims) -> Result<bool, String>;
 
-    /// The effective disclosure of the subject `owner` was issued as
+    /// What is released now of the subject `session`'s owner was issued as
     /// `claims.sub` for `claims`' client: `None` when that subject no longer
     /// stands for this grant, empty when it stands and shares nothing. It is
     /// the subject already issued: nothing is selected or allocated here.
     async fn disclosure(
         &self,
-        owner: &Self::Owner,
+        session: &Session<Self::Owner>,
         claims: &AccessTokenClaims,
-    ) -> SidResult<Option<Vec<ClaimGrant>>>;
+    ) -> SidResult<Option<Vec<ReleasedClaim>>>;
 }
 
 /// UserInfo at the issuer `verifier` verifies for (OIDC Core 1.0 §5.3): the
@@ -328,7 +328,7 @@ pub async fn user_info<S: UserInfoSource + ?Sized>(
         .filter(|session| !session.is_expired())
         .ok_or_else(invalid)?;
     let disclosed = source
-        .disclosure(&session.profile_id, &claims)
+        .disclosure(&session, &claims)
         .await?
         .ok_or_else(invalid)?;
     // `sub` as the token carries it: the ID token of this client under the
@@ -336,29 +336,26 @@ pub async fn user_info<S: UserInfoSource + ?Sized>(
     Ok(released(claims.sub, &claims.scope, &disclosed))
 }
 
-/// The UserInfo of `sub`: the active `disclosed` grants the token's `scopes`
-/// ask for (OIDC Core 1.0 §5.4), each as approved, with its verification
-/// where the approval recorded one. A claim not shared, or not asked for by
-/// these scopes, is left out: a registered SID requirement affects review
-/// and the SID result, not this endpoint (auth/consent-flow.md, OIDC scope
-/// requests). An attestation releases only its verification.
-pub fn released(sub: String, scopes: &str, disclosed: &[ClaimGrant]) -> UserInfo {
+/// The UserInfo of `sub`: the `disclosed` claims the token's `scopes` ask
+/// for (OIDC Core 1.0 §5.4), each with its verification where one is
+/// stated. A claim not shared, or not asked for by these scopes, is left
+/// out: a registered SID requirement affects review and the SID result, not
+/// this endpoint (auth/consent-flow.md, OIDC scope requests). An
+/// attestation releases only its verification.
+pub fn released(sub: String, scopes: &str, disclosed: &[ReleasedClaim]) -> UserInfo {
     let scopes: Vec<String> = scopes.split_whitespace().map(str::to_owned).collect();
     let asked = sid_core::models::consent::scope_claims(&scopes);
     let mut info = UserInfo {
         sub,
         ..UserInfo::default()
     };
-    for grant in disclosed.iter().filter(|g| g.is_active()) {
-        let Some(approved) = grant
-            .disclosed
-            .as_ref()
-            .filter(|_| asked.contains(&grant.claim_name.as_str()))
-        else {
-            continue;
-        };
-        let value = (grant.claim_type == ClaimType::Data).then(|| approved.value.clone());
-        match grant.claim_name.as_str() {
+    for claim in disclosed
+        .iter()
+        .filter(|claim| asked.contains(&claim.claim_name.as_str()))
+    {
+        let approved = &claim.disclosed;
+        let value = (claim.claim_type == ClaimType::Data).then(|| approved.value.clone());
+        match claim.claim_name.as_str() {
             "name" => info.name = value,
             "given_name" => info.given_name = value,
             "family_name" => info.family_name = value,

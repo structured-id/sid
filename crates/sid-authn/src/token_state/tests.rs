@@ -67,6 +67,7 @@ async fn fixture() -> Fixture {
         project_id: ProjectId::SYSTEM,
         name: "Orders web".into(),
         system: None,
+        operated_by_organization: false,
         revision: 0,
         created_at: now,
         updated_at: now,

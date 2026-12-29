@@ -139,35 +139,42 @@ pub trait GrantHost: Send + Sync {
     /// The account `owner` names; `None` when it no longer exists.
     async fn account(&self, owner: &Self::Owner) -> Result<Option<Self::Account>, Self::Error>;
 
-    /// The claims the tokens issued to `client` by `issuer` carry for
-    /// `account`. `scopes` are those the access token carries for its
-    /// resource, the ones its conditional attributes go by; whether an ID
-    /// Token is issued is the grant's own decision, not read from them.
+    /// The claims the tokens issued to `client` by `issuer` for `target`
+    /// carry for `account` under `session`. `scopes` are those the access
+    /// token carries for its resource, the ones its conditional attributes
+    /// go by; whether an ID Token is issued is the grant's own decision, not
+    /// read from them.
     ///
-    /// Without `continuing` this is a first issuance: the host resolves the
-    /// subject, allocating what the hop needs. With it the tokens continue a
-    /// session that was issued that subject: the host answers with exactly
-    /// that subject while it still stands for the account at this client, and
-    /// refuses otherwise. It allocates nothing then: an old grant never
-    /// acquires a new subject.
+    /// While `session` records no issued subject this is a first issuance:
+    /// the host resolves the subject, allocating what the hop needs.
+    /// Otherwise the tokens continue a session that was issued that subject:
+    /// the host answers with exactly that subject while it still stands for
+    /// the account at this client, and refuses otherwise. It allocates
+    /// nothing then: an old grant never acquires a new subject.
     async fn claims(
         &self,
         account: &Self::Account,
         issuer: &OidcIssuer,
         client: &OAuth2Client,
+        target: &Target,
         scopes: &[String],
-        continuing: Option<&IssuedSubject>,
+        session: &Session<Self::Owner>,
     ) -> Result<AccountClaims, Self::Error>;
 
     /// Refuse unless the login requirements in force for `client`, with the
     /// protection the credential owner's account has now, still admit the
     /// authentication `session` reports: a grant continues only while they
     /// do, so a second factor enabled after a password-only authentication
-    /// ends that grant's issuance. Returns the requirements' fence, which
-    /// the grant's commit holds to.
+    /// ends that grant's issuance. A session authorized as the
+    /// organization's own use of its application (`session.own_use`) also
+    /// needs `issuer`'s organization to operate `client` and `target` still,
+    /// or a decision of the holder covering the same grant. Returns the
+    /// requirements' fence, which the grant's commit holds to.
     async fn admit(
         &self,
+        issuer: &OidcIssuer,
         client: &OAuth2Client,
+        target: &Target,
         session: &Session<Self::Owner>,
     ) -> Result<Option<ActorFence>, Self::Error>;
 
@@ -435,8 +442,9 @@ pub async fn redeem_code<H: GrantHost>(
     .with_grant_authentication(exchanged.authentication());
     session.client_id = Some(client.client_id.clone());
     session.scopes = exchanged.scopes().to_vec();
+    session.own_use = exchanged.own_use();
     let fence = host
-        .admit(&client, &session)
+        .admit(&issuer, &client, &target, &session)
         .await
         .map_err(GrantFailure::Host)?;
 
@@ -445,7 +453,7 @@ pub async fn redeem_code<H: GrantHost>(
     // the attributes conditional on a scope go by the same set.
     let token_scopes = target.granted_scopes(exchanged.scopes());
     let mut claims = host
-        .claims(&account, &issuer, &client, &token_scopes, None)
+        .claims(&account, &issuer, &client, &target, &token_scopes, &session)
         .await
         .map_err(GrantFailure::Host)?;
     // The proof made when the code was authorized goes into the ID Token of
@@ -609,7 +617,7 @@ pub async fn refresh<H: GrantHost>(
         .filter(|session| !session.is_expired())
         .ok_or_else(|| GrantFailure::invalid_grant("session ended"))?;
     let fence = host
-        .admit(&client, &session)
+        .admit(&issuer, &client, &target, &session)
         .await
         .map_err(GrantFailure::Host)?;
 
@@ -626,7 +634,7 @@ pub async fn refresh<H: GrantHost>(
     // resource no longer grants takes its conditional attributes with it.
     let token_scopes = target.granted_scopes(validated.scopes());
     let claims = host
-        .claims(&account, &issuer, &client, &token_scopes, Some(&issued))
+        .claims(&account, &issuer, &client, &target, &token_scopes, &session)
         .await
         .map_err(GrantFailure::Host)?;
     // Whatever the host answered, one session carries one subject.

@@ -79,6 +79,9 @@ pub enum DeviceAuthDecision {
     Authorize {
         profile: super::ProfileId,
         authentication: super::GrantAuthentication,
+        /// What the approval covers as own use of the organization's
+        /// application; none where the user's consent decides.
+        own_use: Option<super::own_use::OwnUse>,
     },
     /// The user refuses the device.
     Deny,
@@ -152,6 +155,10 @@ pub struct DeviceAuthorizationCode {
     /// while the login requirements still admit it.
     pub authorized_with: Option<super::GrantAuthentication>,
 
+    /// What the approval covered as own use (set with `authorized_by`), for
+    /// the session the code redeems into.
+    pub own_use: Option<super::own_use::OwnUse>,
+
     /// Project this client belongs to.
     pub project_id: ProjectId,
 
@@ -195,6 +202,7 @@ impl DeviceAuthorizationCode {
             status: DeviceAuthStatus::Pending,
             authorized_by: None,
             authorized_with: None,
+            own_use: None,
             project_id,
             interval: DEVICE_CODE_POLL_INTERVAL_SECS,
             created_at: now,
@@ -246,10 +254,12 @@ impl<'a> PendingDeviceAuth<'a> {
         self,
         profile_id: super::ProfileId,
         authentication: super::GrantAuthentication,
+        own_use: Option<super::own_use::OwnUse>,
     ) {
         self.0.status = DeviceAuthStatus::Authorized;
         self.0.authorized_by = Some(profile_id);
         self.0.authorized_with = Some(authentication);
+        self.0.own_use = own_use;
         self.0.authorized_at = Some(Timestamp::now());
     }
 

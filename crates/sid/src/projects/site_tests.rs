@@ -172,6 +172,7 @@ impl InstallationA {
                 &self.admin,
                 operation(self.storage.as_ref(), key).await,
                 CreateApplicationRequest {
+                    operated_by_organization: false,
                     project_id: self.project.clone(),
                     name: "Site B".into(),
                     client: Some(client),
@@ -342,6 +343,7 @@ async fn what_the_statement_does_not_settle_is_refused() {
             &a.admin,
             operation(a.storage.as_ref(), "with-resource").await,
             CreateApplicationRequest {
+                operated_by_organization: false,
                 project_id: a.project.clone(),
                 name: "Site B".into(),
                 client: Some(site_settings(&b.statement)),
@@ -367,6 +369,77 @@ async fn what_the_statement_does_not_settle_is_refused() {
         .await
         .unwrap();
     assert!(clients.is_empty());
+}
+
+// Another organization's site is never stated to be operated by this one, at
+// registration, by an edit, or by giving an operated application a site's
+// client. Bug prevented: a partner's site reading profiles with no consent.
+#[tokio::test]
+async fn a_site_is_operated_by_its_own_organization() {
+    let b = site_b(site_id(5)).await;
+    let a = installation_a().await;
+    let field = |refused: Result<(), ProjectError>| match refused {
+        Err(ProjectError::InvalidField { field, .. }) => field,
+        other => panic!("not refused: {other:?}"),
+    };
+    let create = |key: &'static str, client: Option<ClientRoleSettings>| {
+        let request = CreateApplicationRequest {
+            operated_by_organization: true,
+            project_id: a.project.clone(),
+            name: "Site B".into(),
+            resource: client.is_none().then(|| ResourceRoleSettings {
+                indicator: "https://api.a.sid.example.com/".into(),
+                scopes: vec!["read".into()],
+            }),
+            client,
+            org_id: None,
+        };
+        let a = &a;
+        async move {
+            let operation = operation(a.storage.as_ref(), key).await;
+            a.projects
+                .create_application(&a.admin, operation, request)
+                .await
+                .map(|issued| issued.response.application.unwrap())
+        }
+    };
+    let created = create("operated-site", Some(site_settings(&b.statement))).await;
+    assert_eq!(field(created.map(drop)), "operated_by_organization");
+
+    let site = a
+        .register("site-5", site_settings(&b.statement), None)
+        .await
+        .unwrap()
+        .response
+        .application
+        .unwrap();
+    let edited = a
+        .projects
+        .update_application(
+            &a.admin,
+            operation(a.storage.as_ref(), "operate-site").await,
+            UpdateApplicationRequest {
+                id: site.id,
+                name: None,
+                operated_by_organization: Some(true),
+            },
+        )
+        .await;
+    assert_eq!(field(edited.map(drop)), "operated_by_organization");
+
+    let own = create("own", None).await.unwrap();
+    let added = a
+        .projects
+        .add_client_role(
+            &a.admin,
+            operation(a.storage.as_ref(), "add-site").await,
+            AddClientRoleRequest {
+                application_id: own.id,
+                settings: Some(site_settings(&b.statement)),
+            },
+        )
+        .await;
+    assert_eq!(field(added.map(drop)), "settings.participant_admission");
 }
 
 // The site's callback is never retyped after registration. Bug prevented:
@@ -969,6 +1042,7 @@ async fn an_installation_without_a_registrar_refuses_sites() {
             &a.admin,
             operation(a.storage.as_ref(), "plain").await,
             CreateApplicationRequest {
+                operated_by_organization: false,
                 project_id: a.project.clone(),
                 name: "Site B".into(),
                 client: Some(site_settings(&b.statement)),

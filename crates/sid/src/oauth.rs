@@ -43,6 +43,7 @@ pub mod consent;
 pub mod device_approval;
 pub mod end_session;
 mod grants;
+mod own_application;
 pub mod provider;
 pub use grants::{ACCESS_TOKEN_TYPE, DEVICE_CODE_GRANT};
 

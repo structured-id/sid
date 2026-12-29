@@ -635,11 +635,13 @@ fn values_asked(names: &[&str]) -> Vec<KeptClaim> {
 }
 
 /// The kept decision of the use `scope`: last whole for `whole_for`, when
-/// given, and refusing `declined`, all asked as values.
+/// given, answered with the address alone and refusing `declined`, all asked
+/// as values.
 fn decision(scope: u8, whole_for: Option<&[&str]>, declined: &[&str]) -> UseDecision {
     UseDecision {
         scope: [scope; 32],
         whole_for: whole_for.map(values_asked),
+        answered: values_asked(&["email"]),
         declined: values_asked(declined),
     }
 }
@@ -732,6 +734,89 @@ fn a_decision_stays_with_its_use_and_revision() {
         .unwrap(),
     );
     assert_eq!(newer.decisions, vec![decision(2, None, &["given_name"])]);
+}
+
+// A use is answered only by what its own deliveries proved, in the form it
+// asked: a claim it asked and got nothing for, or a value it asked verified
+// and got bare, is no answer, and stays none when another use's delivery
+// brings it; an answer accumulates over the parts of one revision and ends
+// when the holder refuses it. Bug prevented: a field another application was
+// shown counted as shown to this one.
+#[test]
+fn a_use_is_answered_only_by_its_own_deliveries() {
+    let local_reference = ProfileId::generate();
+    let asked = |name: &str, attestation: bool, requires_verification: bool| KeptClaim {
+        name: name.into(),
+        attestation,
+        requires_verification,
+    };
+    let verified = AdmittedValue {
+        verification: Some(verification(100, None)),
+        ..value("email", "alice@sid.example.com")
+    };
+    let deliver = |scope: u8, claims: Vec<KeptClaim>, declined, values| Presented {
+        decision: Some(PresentedUse {
+            scope: [scope; 32],
+            asked: claims,
+            declined,
+        }),
+        ..presented(1, false, 7, values)
+    };
+    let answered = |snapshot: &AdmittedDisclosure| -> Vec<Vec<KeptClaim>> {
+        let decisions = snapshot.decisions.iter();
+        decisions.map(|d| d.answered.clone()).collect()
+    };
+    let join = |held: Option<&AdmittedDisclosure>, next| {
+        kept(AdmittedDisclosure::merge(local_reference, held, next).unwrap())
+    };
+
+    // Asked for the value verified and for the phone, shown the bare value.
+    let strict = vec![
+        asked("email", false, true),
+        asked("phone_number", false, false),
+    ];
+    let bare = vec![value("email", "alice@sid.example.com")];
+    let first = join(None, deliver(1, strict.clone(), Vec::new(), bare));
+    assert_eq!(answered(&first), [Vec::new()]);
+
+    // Another use is shown both: its own answer, not the first one's.
+    let both = vec![verified.clone(), value("phone_number", "+380501234567")];
+    let second = join(Some(&first), deliver(2, strict.clone(), Vec::new(), both));
+    assert_eq!(answered(&second), [Vec::new(), strict.clone()]);
+
+    // The first use's own deliveries add up, each form apart.
+    let confirmation = asked("email", true, false);
+    let third = join(
+        Some(&second),
+        deliver(
+            1,
+            vec![confirmation.clone()],
+            Vec::new(),
+            vec![confirmed(100)],
+        ),
+    );
+    let fourth = join(
+        Some(&third),
+        deliver(1, strict.clone(), Vec::new(), vec![verified]),
+    );
+    assert_eq!(
+        answered(&fourth)[0],
+        [asked("email", false, true), confirmation.clone()]
+    );
+
+    // Refused since: no longer answered in that form, the other one stays.
+    let refused = vec![asked("email", false, true)];
+    let fifth = join(
+        Some(&fourth),
+        deliver(1, refused.clone(), refused, Vec::new()),
+    );
+    assert_eq!(answered(&fifth)[0], [confirmation]);
+
+    // Read back from its bytes, as a store does.
+    assert_eq!(
+        AdmittedDisclosure::decisions_from_bytes(&fourth.decisions_bytes()),
+        Some(fourth.decisions)
+    );
 }
 
 // The request a whole answer was delivered for is that one request, never

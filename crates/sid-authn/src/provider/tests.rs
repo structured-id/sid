@@ -196,7 +196,7 @@ async fn an_issuer_without_rs256_publishes_no_discovery() {
 /// The holder's grants: `given_name` and `email` shared with their reviewed
 /// values (the email unverified when approved), and a `family_name` grant
 /// recorded without a reviewed value.
-fn approved() -> Vec<ClaimGrant> {
+fn approved() -> Vec<ReleasedClaim> {
     use sid_core::models::{ConsentMode, DisclosedValue};
     let mut consent =
         sid_core::models::ConsentRecord::new(sid_core::models::ProfileId::generate(), "rp");
@@ -211,7 +211,11 @@ fn approved() -> Vec<ClaimGrant> {
         value: "alice@sid.example.com".into(),
         verified: Some(false),
     });
-    consent.grants
+    consent
+        .grants
+        .into_iter()
+        .filter_map(sid_core::models::ClaimGrant::released)
+        .collect()
 }
 
 /// An email the holder approved is released only to a token whose scopes

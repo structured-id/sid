@@ -9,7 +9,8 @@ use sid_core::models::{
 use sid_core::{Error as SidError, Result as SidResult};
 
 use super::project::{
-    OAUTH2_CLIENT_CREATE, client_conflict, insert_oauth2_client, row_to_oauth2_client,
+    OAUTH2_CLIENT_CREATE, OAUTH2_CLIENT_UPDATE, client_conflict, insert_oauth2_client,
+    row_to_oauth2_client,
 };
 use super::{SqliteBackend, col, dt_col, fmt_dt, insert_error};
 
@@ -47,6 +48,7 @@ fn row_to_application(row: &sqlx::sqlite::SqliteRow) -> SidResult<Application> {
                 })
             })
             .transpose()?,
+        operated_by_organization: col(row, "operated_by_organization")?,
         revision: stored_revision(row)?,
         created_at: dt_col(row, "created_at")?,
         updated_at: dt_col(row, "updated_at")?,
@@ -89,8 +91,9 @@ pub(super) async fn insert_application<'e, E: sqlx::SqliteExecutor<'e>>(
 ) -> SidResult<()> {
     sqlx::query(
         "INSERT INTO applications
-             (id, project_id, name, revision, created_at, updated_at, system_integration)
-         VALUES (?, ?, ?, ?, ?, ?, ?)",
+             (id, project_id, name, revision, created_at, updated_at, system_integration,
+              operated_by_organization)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(app.id)
     .bind(app.project_id)
@@ -99,6 +102,7 @@ pub(super) async fn insert_application<'e, E: sqlx::SqliteExecutor<'e>>(
     .bind(fmt_dt(&app.created_at))
     .bind(fmt_dt(&app.updated_at))
     .bind(app.system.map(SystemIntegration::as_str))
+    .bind(app.operated_by_organization)
     .execute(exec)
     .await
     .map_err(|e| insert_error("application", e))?;
@@ -228,11 +232,13 @@ impl SqliteBackend {
     ) -> SidResult<bool> {
         let mut tx = self.begin_write().await?;
         let written = sqlx::query(
-            "UPDATE applications SET name = ?, updated_at = ?, revision = revision + 1
+            "UPDATE applications SET name = ?, updated_at = ?, operated_by_organization = ?,
+                 revision = revision + 1
              WHERE id = ? AND revision = ? AND project_id = ? AND created_at = ?",
         )
         .bind(&app.name)
         .bind(fmt_dt(&app.updated_at))
+        .bind(app.operated_by_organization)
         .bind(app.id)
         .bind(revision(app.revision, "application")?)
         .bind(app.project_id)
@@ -245,6 +251,29 @@ impl SqliteBackend {
             return Ok(false);
         }
         Self::commit_mutation(tx, &format!("application:{}", app.id), ctx).await?;
+        Ok(true)
+    }
+
+    pub(crate) async fn update_client_ending_own_operation_impl(
+        &self,
+        client: &OAuth2Client,
+        ctx: MutationContext,
+    ) -> SidResult<bool> {
+        let mut tx = self.begin_write().await?;
+        if insert_oauth2_client(&mut *tx, client, OAUTH2_CLIENT_UPDATE).await? == 0 {
+            return Ok(false);
+        }
+        sqlx::query(
+            "UPDATE applications SET operated_by_organization = 0, updated_at = ?,
+                 revision = revision + 1
+             WHERE id = ? AND operated_by_organization = 1",
+        )
+        .bind(fmt_dt(&jiff::Timestamp::now()))
+        .bind(client.application_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(storage)?;
+        Self::commit_mutation(tx, &format!("oauth2_client:{}", client.client_id), ctx).await?;
         Ok(true)
     }
 

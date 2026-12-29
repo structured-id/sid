@@ -271,6 +271,9 @@ fn device_approval_refusal(e: sid::oauth::device_approval::DeviceApprovalError) 
         E::NotCurrent => invalid_field("user_code", "not a current device code"),
         E::SessionEnded => session_ended(),
         E::StepUp(unmet) => step_up_required(&unmet).into(),
+        E::ClaimMissing(missing) => {
+            ApiError::new(ErrorReason::InsufficientPermissions, missing.to_string()).into()
+        }
         E::AlreadyDecided => ApiError::new(
             ErrorReason::InvalidState,
             "the device authorization is already decided",

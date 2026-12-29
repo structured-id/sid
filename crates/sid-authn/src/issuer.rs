@@ -412,6 +412,8 @@ pub async fn ensure_issuer_resource(
         project_id: ProjectId::SYSTEM,
         name: name.to_owned(),
         system: None,
+        // The installation serves it itself.
+        operated_by_organization: true,
         revision: 0,
         created_at: now,
         updated_at: now,

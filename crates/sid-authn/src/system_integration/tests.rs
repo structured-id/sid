@@ -186,6 +186,7 @@ async fn a_ui_client_is_kept_to_its_own_settings_only() {
         project_id: ProjectId::SYSTEM,
         name: "Operator".to_owned(),
         system: None,
+        operated_by_organization: false,
         revision: 0,
         created_at: now,
         updated_at: now,

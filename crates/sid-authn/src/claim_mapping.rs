@@ -10,7 +10,7 @@ use sid_core::models::claim_mapping::{
     ClaimContractError, ClaimMapping, ClaimSource, ClaimTransform, condition_scope,
     enrichment_attribute, validate,
 };
-use sid_core::models::consent::{ClaimGrant, ClaimType};
+use sid_core::models::consent::{ClaimType, ReleasedClaim};
 use sid_core::models::profile_metadata::ProfileMetadata;
 use std::collections::HashMap;
 
@@ -62,10 +62,11 @@ impl AddedClaims {
 /// issuance that asked fails too and no partly enriched token is signed.
 ///
 /// A holder's field (names, username, email, phone) comes only from
-/// `disclosed`, the active grants of the holder's consent to this client
-/// with their approved values: a mapping, whatever its target name or
-/// transform, cannot take it from the current Profile after a refusal or an
-/// edit, and under its standard name it is that value unchanged.
+/// `disclosed`, what is released to this client now (the holder's approved
+/// grants, or what an application of the organization's own is covered
+/// for): a mapping, whatever its target name or transform, cannot take it
+/// from the current Profile past that, and under its standard name it is
+/// that value unchanged.
 /// Organization attributes and literals map as configured. A source
 /// that holds no value for this account (an attribute not set, a field not
 /// shared) and a condition that does not apply add nothing: an absent
@@ -74,7 +75,7 @@ pub fn resolve_claims(
     mappings: &[ClaimMapping],
     metadata: &[ProfileMetadata],
     scopes: &[String],
-    disclosed: &[ClaimGrant],
+    disclosed: &[ReleasedClaim],
 ) -> Result<AddedClaims, ClaimContractError> {
     validate(mappings)?;
     let mut claims = HashMap::with_capacity(mappings.len());
@@ -116,7 +117,7 @@ pub fn reads_holder_fields(mappings: &[ClaimMapping]) -> bool {
 fn resolve_source(
     source: ClaimSource<'_>,
     metadata: &[ProfileMetadata],
-    disclosed: &[ClaimGrant],
+    disclosed: &[ReleasedClaim],
 ) -> Option<serde_json::Value> {
     match source {
         ClaimSource::Literal(value) => Some(serde_json::Value::String(value.to_owned())),
@@ -128,18 +129,17 @@ fn resolve_source(
             claim,
             verification,
         } => {
-            // The approved disclosure of the claim: its value only for a
-            // data grant, its verification for any.
-            let (kind, approved) = disclosed
-                .iter()
-                .find(|grant| grant.is_active() && grant.claim_name == claim)
-                .and_then(|grant| grant.disclosed.as_ref().map(|d| (grant.claim_type, d)))?;
+            // The released claim: its value only for a data claim, its
+            // verification for any.
+            let released = disclosed.iter().find(|c| c.claim_name == claim)?;
             if verification {
-                approved
+                released
+                    .disclosed
                     .verified
                     .map(|verified| serde_json::json!(verified))
             } else {
-                (kind == ClaimType::Data).then(|| serde_json::json!(&approved.value))
+                (released.claim_type == ClaimType::Data)
+                    .then(|| serde_json::json!(&released.disclosed.value))
             }
         }
     }

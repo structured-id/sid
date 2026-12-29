@@ -276,6 +276,7 @@ impl Installed {
                     attestation: false,
                     requires_verification: false,
                 }]),
+                answered: vec![],
                 declined: vec![],
             }],
             source: source.map(source_authority),

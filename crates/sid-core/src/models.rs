@@ -63,6 +63,7 @@ pub mod oauth2_client;
 pub mod oidc_issuer;
 pub mod operation;
 pub mod organization;
+pub mod own_use;
 pub mod password_history;
 pub mod password_reset;
 pub mod pat;

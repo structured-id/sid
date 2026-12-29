@@ -37,6 +37,28 @@ fn trunc(at: jiff::Timestamp, unit: jiff::Unit) -> jiff::Timestamp {
     .expect("truncating an instant stays representable")
 }
 
+/// What an authorization of an own application covered: a claim in each of
+/// its forms, so a store that loses or shifts one is seen.
+fn own_use() -> sid_core::models::own_use::OwnUse {
+    use sid_core::models::consent::{ClaimRequest, ClaimType, ClaimValues};
+    let local = ClaimValues {
+        values: Vec::new(),
+        confirmed: Vec::new(),
+        whole: true,
+        uses: None,
+    };
+    sid_core::models::own_use::OwnUse::of(
+        &[
+            ClaimRequest::optional("email", ClaimType::Data).verified(),
+            ClaimRequest::optional("phone_number", ClaimType::Attestation),
+        ],
+        &["openid".into(), "profile".into()],
+        &local,
+        [0; 32],
+    )
+    .expect("nothing is required")
+}
+
 /// A history epoch's public key: `(n + 1)·G` on Pallas, so each `n` gives a
 /// distinct valid point and none is the identity.
 fn history_public_key(n: u8) -> [u8; 32] {

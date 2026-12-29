@@ -206,23 +206,25 @@ pub async fn test_admitted_disclosure_keeps_the_holders_decisions(backend: &dyn 
     let kept = admit(backend, reference, presented(1, true, whole.clone())).await;
     assert_eq!(kept, Some(snapshot(reference, 1, true, whole.clone())));
 
-    // The holder's decision for the use the entry continued is kept with
-    // the revision and read back exactly.
-    let family_name = KeptClaim {
-        name: "family_name".into(),
+    // The holder's decision for the use the entry continued, what it
+    // answered and what it refused, is kept with the revision and read back
+    // exactly.
+    let asked = |name: &str| KeptClaim {
+        name: name.into(),
         attestation: false,
         requires_verification: false,
     };
+    let (family_name, phone_number) = (asked("family_name"), asked(&phone.name));
     let kept = admit(
         backend,
         reference,
         Presented {
             decision: Some(PresentedUse {
                 scope: [9; 32],
-                asked: vec![family_name.clone()],
+                asked: vec![family_name.clone(), phone_number.clone()],
                 declined: vec![family_name.clone()],
             }),
-            ..presented(1, false, Vec::new())
+            ..presented(1, false, vec![phone.clone()])
         },
     )
     .await;
@@ -232,6 +234,7 @@ pub async fn test_admitted_disclosure_keeps_the_holders_decisions(backend: &dyn 
             decisions: vec![UseDecision {
                 scope: [9; 32],
                 whole_for: None,
+                answered: vec![phone_number],
                 declined: vec![family_name],
             }],
             ..snapshot(reference, 1, true, whole.clone())

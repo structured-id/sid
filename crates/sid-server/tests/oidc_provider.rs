@@ -21,6 +21,9 @@ use sid_proto::sid::v1::{IssuerHandleRequest, JsonWebKeySet, ProviderMetadata};
 use sid_server::grpc::oidc_provider_service::{OidcProviderServiceImpl, SignInChoice, SignInPage};
 use tonic::{Code, Request};
 
+#[path = "oidc_provider/own_application.rs"]
+mod own_application;
+
 fn provider_of(svc: &TestServices) -> OidcProviderServiceImpl {
     provider_signing_in_at(svc, None)
 }

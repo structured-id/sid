@@ -11,7 +11,8 @@ use sid_authn::provider::{
 };
 use sid_authn::subject::{SubjectRule, subject_stands};
 use sid_core::Error as SidError;
-use sid_core::models::{ClaimGrant, OidcIssuer, ProfileId, Session, SessionId};
+use sid_core::models::consent::ReleasedClaim;
+use sid_core::models::{OidcIssuer, ProfileId, ResourceId, ResourceIndicator, Session, SessionId};
 use sid_proto::sid::v1::{JsonWebKeySet, ProviderMetadata, UserInfo};
 
 use super::OAuth;
@@ -73,11 +74,28 @@ const SERVED: Served<'static> = Served {
 };
 
 /// The installation's side of UserInfo at `issuer`: a local Profile's
-/// session, access tokens revoked by `jti` or session, and the consent its
-/// holder gave the token's client while the subject issued stands.
+/// session, access tokens revoked by `jti` or session, and what is released
+/// to the token's client while the subject issued stands.
 struct LocalSubjects<'a> {
     oauth: &'a OAuth,
     issuer: &'a OidcIssuer,
+}
+
+impl LocalSubjects<'_> {
+    /// The issuer's own UserInfo resource, the audience of every token
+    /// accepted here.
+    async fn userinfo_resource(&self) -> Result<Option<ResourceId>, SidError> {
+        let endpoint = sid_authn::issuer::userinfo_endpoint(&self.issuer.canonical_url);
+        let Ok(indicator) = ResourceIndicator::parse(&endpoint) else {
+            return Ok(None);
+        };
+        Ok(self
+            .oauth
+            .storage
+            .protected_resource_by_indicator(self.issuer.id, &indicator)
+            .await?
+            .map(|resource| resource.id))
+    }
 }
 
 #[async_trait::async_trait]
@@ -96,18 +114,20 @@ impl UserInfoSource for LocalSubjects<'_> {
             .map_err(|e| e.to_string())
     }
 
-    /// The consent the session's Profile gave the token's client, its
-    /// approved values (a subscribed one as last delivered), never the
-    /// current Profile. A Profile that no longer exists, a client no longer
-    /// registered, or a `sub` this hop no longer gives the Profile (a released
-    /// assignment, a removed Binding) has no subject; nothing is allocated.
+    /// What the session's Profile releases to the token's client
+    /// ([`OAuth::released_claims`]): by the organization's own use while the
+    /// session was authorized on it and the organization still operates the
+    /// application, else by the holder's consent. A Profile that no longer
+    /// exists, a client no longer registered, or a `sub` this hop no longer
+    /// gives the Profile (a released assignment, a removed Binding) has no
+    /// subject; nothing is allocated.
     async fn disclosure(
         &self,
-        profile: &ProfileId,
+        session: &Session<ProfileId>,
         claims: &AccessTokenClaims,
-    ) -> Result<Option<Vec<ClaimGrant>>, SidError> {
+    ) -> Result<Option<Vec<ReleasedClaim>>, SidError> {
         let storage = self.oauth.storage.as_ref();
-        let Some(account) = storage.get_profile(*profile).await? else {
+        let Some(account) = storage.get_profile(session.profile_id).await? else {
             return Ok(None);
         };
         let client_id = claims.client_id.as_deref().unwrap_or_default();
@@ -121,11 +141,23 @@ impl UserInfoSource for LocalSubjects<'_> {
         if !subject_stands(storage, &account, &client, rule, recorded).await? {
             return Ok(None);
         }
-        let held = self.oauth.held_disclosure(*profile, client_id).await?;
+        let own = match session.own_use {
+            Some(own)
+                if self
+                    .oauth
+                    .organization_operates_client(self.issuer, &client)
+                    .await? =>
+            {
+                self.userinfo_resource()
+                    .await?
+                    .map(|resource| (own, resource))
+            }
+            _ => None,
+        };
         Ok(Some(
-            held.filter(|consent| consent.status.is_active())
-                .map(|consent| consent.grants)
-                .unwrap_or_default(),
+            self.oauth
+                .released_claims(account.id, client_id, own)
+                .await?,
         ))
     }
 }

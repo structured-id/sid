@@ -60,6 +60,7 @@ pub fn application(project_id: ProjectId, name: &str) -> Application {
         project_id,
         name: name.to_owned(),
         system: None,
+        operated_by_organization: false,
         revision: 0,
         created_at: now,
         updated_at: now,
@@ -74,6 +75,7 @@ pub fn application_of(client: &OAuth2Client) -> Application {
         project_id: client.project_id,
         name: client.client_name.clone(),
         system: None,
+        operated_by_organization: false,
         revision: 0,
         created_at: now,
         updated_at: now,
@@ -530,6 +532,99 @@ pub async fn test_application_update_and_list(backend: &dyn StorageBackend) {
             .await
             .unwrap()
     );
+}
+
+/// Whether the organization operates an application is kept as declared,
+/// changed by an edit of the application, and withdrawn in the same write as
+/// a client's change that hands its delivery elsewhere. That write over a
+/// stale client applies nothing, and an application nobody operated here
+/// keeps its revision, so an administrator's edit is not lost to it.
+pub async fn test_own_operation_is_kept_until_withdrawn(backend: &dyn StorageBackend) {
+    let project = system_project(backend).await;
+    let mut app = application(project, "Own");
+    app.operated_by_organization = true;
+    let client = client_of(&app);
+    backend
+        .create_application(&app, Some(&client), None, test_audit())
+        .await
+        .unwrap();
+    let read = |id| async move { backend.get_application(id).await.unwrap().unwrap() };
+    assert!(read(app.id).await.operated_by_organization);
+
+    // An ordinary client edit leaves the declaration.
+    let mut edited = client.clone();
+    edited.client_name = "Renamed client".into();
+    assert!(
+        backend
+            .update_oauth2_client(&edited, test_audit())
+            .await
+            .unwrap()
+    );
+    let kept = read(app.id).await;
+    assert!(kept.operated_by_organization);
+    assert_eq!(kept.revision, 0);
+
+    // The client as it was before that edit applies to neither record.
+    let mut moved = client.clone();
+    moved.redirect_uris = vec!["https://elsewhere.example/callback".into()];
+    assert!(
+        !backend
+            .update_client_ending_own_operation(&moved, test_audit())
+            .await
+            .unwrap()
+    );
+    assert!(read(app.id).await.operated_by_organization);
+
+    moved.revision = 1;
+    assert!(
+        backend
+            .update_client_ending_own_operation(&moved, test_audit())
+            .await
+            .unwrap()
+    );
+    let withdrawn = read(app.id).await;
+    assert!(!withdrawn.operated_by_organization);
+    assert_eq!(withdrawn.revision, 1);
+    let stored = backend
+        .get_oauth2_client(&client.client_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.redirect_uris, moved.redirect_uris);
+    assert_eq!(stored.revision, 2);
+
+    // An edit read before the withdrawal does not bring the declaration back.
+    let mut late = kept;
+    late.name = "Late edit".into();
+    assert!(
+        !backend
+            .update_application(&late, test_audit())
+            .await
+            .unwrap()
+    );
+    assert!(!read(app.id).await.operated_by_organization);
+
+    // Nothing to withdraw: the application's record is not written.
+    moved.revision = 2;
+    moved.redirect_uris = vec!["https://another.example/callback".into()];
+    assert!(
+        backend
+            .update_client_ending_own_operation(&moved, test_audit())
+            .await
+            .unwrap()
+    );
+    assert_eq!(read(app.id).await, withdrawn);
+
+    // An administrator declares it again.
+    let mut declared = withdrawn;
+    declared.operated_by_organization = true;
+    assert!(
+        backend
+            .update_application(&declared, test_audit())
+            .await
+            .unwrap()
+    );
+    assert!(read(app.id).await.operated_by_organization);
 }
 
 /// A record created with a caller's full-resolution clock is updated from

@@ -393,6 +393,15 @@ pub struct DisclosedValue {
     pub verified: Option<bool>,
 }
 
+/// A profile field released to an application: the value, or for an
+/// attestation only its verification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReleasedClaim {
+    pub claim_name: String,
+    pub claim_type: ClaimType,
+    pub disclosed: DisclosedValue,
+}
+
 /// The claims an OIDC request asks for through its scopes, OIDC Core 1.0
 /// §5.4: those of the `profile`, `email` and `phone` scopes. `openid` alone
 /// asks for none.
@@ -505,14 +514,7 @@ impl ClaimValues {
             && uses.iter().any(|decision| {
                 scopes.contains(&decision.scope)
                     && decision.whole_for.as_ref().is_some_and(|whole| {
-                        asked.iter().all(|claim| {
-                            whole.iter().any(|kept| {
-                                kept.name == claim.claim_name
-                                    && kept.attestation
-                                        == (claim.claim_type == ClaimType::Attestation)
-                                    && kept.requires_verification == claim.requires_verification
-                            })
-                        })
+                        asked.iter().all(|claim| whole.contains(&claim.into()))
                     })
             })
     }
@@ -742,6 +744,19 @@ impl ClaimGrant {
 
     pub fn is_active(&self) -> bool {
         self.revoked_at.is_none()
+    }
+
+    /// What this grant releases: the approved value, none once revoked or
+    /// when it was recorded without a reviewed one.
+    pub fn released(self) -> Option<ReleasedClaim> {
+        if !self.is_active() {
+            return None;
+        }
+        Some(ReleasedClaim {
+            disclosed: self.disclosed?,
+            claim_name: self.claim_name,
+            claim_type: self.claim_type,
+        })
     }
 
     pub fn revoke(&mut self) {

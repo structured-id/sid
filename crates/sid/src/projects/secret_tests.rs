@@ -32,6 +32,7 @@ impl Installation {
                 &self.admin,
                 operation(self.storage.as_ref(), name).await,
                 CreateApplicationRequest {
+                    operated_by_organization: false,
                     project_id: self.project.clone(),
                     name: name.into(),
                     client: Some(settings),

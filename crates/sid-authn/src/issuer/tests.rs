@@ -476,6 +476,7 @@ async fn a_resource_another_release_created_first_takes_these_actions() {
                 project_id: sid_core::models::ProjectId::SYSTEM,
                 name: "Corporate Profile API".into(),
                 system: None,
+                operated_by_organization: false,
                 revision: 0,
                 created_at: now,
                 updated_at: now,

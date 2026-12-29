@@ -46,7 +46,7 @@ fn test_as_pending_returns_none_for_authorized() {
     let mut da = make_device_auth();
     da.as_pending()
         .unwrap()
-        .authorize(super::super::ProfileId::generate(), approval());
+        .authorize(super::super::ProfileId::generate(), approval(), None);
     assert!(da.as_pending().is_none());
 }
 
@@ -69,9 +69,11 @@ fn test_authorize_via_gateway() {
     let mut da = make_device_auth();
     let profile_id = super::super::ProfileId::generate();
     let authentication = approval();
+    let own_use = super::super::own_use::OwnUse::try_from(1).unwrap();
     da.as_pending()
         .unwrap()
-        .authorize(profile_id, authentication.clone());
+        .authorize(profile_id, authentication.clone(), Some(own_use));
+    assert_eq!(da.own_use, Some(own_use));
     assert_eq!(da.status(), DeviceAuthStatus::Authorized);
     assert_eq!(da.authorized_by, Some(profile_id));
     assert_eq!(da.authorized_with, Some(authentication));

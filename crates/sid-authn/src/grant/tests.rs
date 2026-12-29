@@ -597,11 +597,12 @@ impl GrantHost for Host {
         account: &Account,
         _issuer: &OidcIssuer,
         _client: &OAuth2Client,
+        _target: &Target,
         _scopes: &[String],
-        continuing: Option<&sid_core::models::IssuedSubject>,
+        session: &Session<Account>,
     ) -> Result<AccountClaims, &'static str> {
         let sub = self.current_subject(account);
-        match continuing {
+        match session.issued {
             // A first issuance allocates the subject.
             None => self.allocated.lock().unwrap().push(sub),
             // A continued session's subject must still stand; nothing is
@@ -619,7 +620,9 @@ impl GrantHost for Host {
 
     async fn admit(
         &self,
+        _issuer: &OidcIssuer,
         _client: &OAuth2Client,
+        _target: &Target,
         _session: &Session<Account>,
     ) -> Result<Option<ActorFence>, &'static str> {
         if self.admitted.load(std::sync::atomic::Ordering::SeqCst) {

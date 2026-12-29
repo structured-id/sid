@@ -56,6 +56,7 @@ fn approval(profile: &Profile) -> DeviceAuthDecision {
             // the user in for the session it is redeemed into.
             external_sign_in: Some(sid_core::models::ExternalSignIn::Upstream),
         },
+        own_use: Some(crate::conformance::own_use()),
     }
 }
 
@@ -119,9 +120,15 @@ pub async fn test_device_auth_decided_once(backend: &dyn StorageBackend) {
     if authorized {
         assert_eq!(stored.status, DeviceAuthStatus::Authorized);
         assert_eq!(stored.authorized_by, Some(profile.id));
-        let DeviceAuthDecision::Authorize { authentication, .. } = approved else {
+        let DeviceAuthDecision::Authorize {
+            authentication,
+            own_use,
+            ..
+        } = approved
+        else {
             unreachable!("an approval")
         };
+        assert_eq!(stored.own_use, own_use, "what it covered reads back whole");
         assert_eq!(
             stored.authorized_with,
             Some(authentication),
@@ -132,6 +139,7 @@ pub async fn test_device_auth_decided_once(backend: &dyn StorageBackend) {
         assert_eq!(stored.status, DeviceAuthStatus::Denied);
         assert!(stored.authorized_by.is_none());
         assert!(stored.authorized_with.is_none());
+        assert!(stored.own_use.is_none());
     }
 
     let (mut expired, profile) = stored_request(backend).await;

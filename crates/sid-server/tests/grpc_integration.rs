@@ -2861,6 +2861,7 @@ async fn test_admin_delete_project_in_use_is_refused() {
         project_id,
         name: "Busy".into(),
         system: None,
+        operated_by_organization: false,
         revision: 0,
         created_at: now,
         updated_at: now,
@@ -3018,6 +3019,7 @@ fn create_app(
     admin_request(
         svc,
         CreateApplicationRequest {
+            operated_by_organization: false,
             project_id: Some(sid_core::models::ProjectId::SYSTEM.into()),
             name: name.to_string(),
             client,
@@ -3700,6 +3702,7 @@ async fn test_resource_management_requires_an_administrator() {
     let svc = TestServices::new(storage);
     let token = issue_token(&svc.jwt, &profile, &["openid".to_string()]);
     let mut request = tonic::Request::new(CreateApplicationRequest {
+        operated_by_organization: false,
         project_id: Some(sid_core::models::ProjectId::SYSTEM.into()),
         name: "API".to_string(),
         client: None,
@@ -3866,6 +3869,7 @@ async fn test_application_in_a_foreign_organization_is_refused() {
     let req = admin_request(
         &svc,
         CreateApplicationRequest {
+            operated_by_organization: false,
             project_id: Some(sid_core::models::ProjectId::SYSTEM.into()),
             name: "Foreign".to_string(),
             client: Some(client_settings(ApplicationType::Web)),
@@ -3884,6 +3888,7 @@ async fn test_admin_create_application_nonexistent_project() {
     let req = admin_request(
         &svc,
         CreateApplicationRequest {
+            operated_by_organization: false,
             project_id: Some(sid_core::models::ProjectId::generate().into()),
             name: "Orphan App".to_string(),
             client: Some(client_settings(ApplicationType::Spa)),
@@ -3980,6 +3985,7 @@ async fn test_admin_update_application() {
     let req = new_command(admin_request(
         &svc,
         UpdateApplicationRequest {
+            operated_by_organization: None,
             id: Some(client.application_id.into()),
             name: Some("Updated App Name".to_string()),
         },
@@ -3998,6 +4004,7 @@ async fn test_admin_update_application() {
     let empty = new_command(admin_request(
         &svc,
         UpdateApplicationRequest {
+            operated_by_organization: None,
             id: Some(client.application_id.into()),
             name: Some(String::new()),
         },
@@ -5615,6 +5622,7 @@ async fn test_e2e_admin_project_and_application_flow() {
         .create_application(admin_request(
             &svc,
             CreateApplicationRequest {
+                operated_by_organization: false,
                 project_id: project_id.clone(),
                 name: "E2E App".to_string(),
                 client: Some(ClientRoleSettings {
@@ -5676,6 +5684,7 @@ async fn test_e2e_admin_project_and_application_flow() {
         .update_application(new_command(admin_request(
             &svc,
             UpdateApplicationRequest {
+                operated_by_organization: None,
                 id: app_id.clone(),
                 name: Some("E2E App v2".to_string()),
             },
@@ -12583,6 +12592,7 @@ async fn test_confidential_application_uses_client_secret_basic() {
         .create_application(admin_request(
             &svc,
             CreateApplicationRequest {
+                operated_by_organization: false,
                 project_id: Some(sid_core::models::ProjectId::SYSTEM.into()),
                 name: "Web".to_string(),
                 client: Some(client_settings(ApplicationType::Web)),
