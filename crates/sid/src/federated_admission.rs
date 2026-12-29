@@ -529,19 +529,14 @@ impl Admitted {
             )
             .collect();
         values.sort_by(|a, b| a.name.cmp(&b.name));
-        let kept_claim = |claim: &ClaimRequest| KeptClaim {
-            name: claim.claim_name.clone(),
-            attestation: claim.claim_type == sid_core::models::consent::ClaimType::Attestation,
-            requires_verification: claim.requires_verification,
-        };
         let decided = self.use_scope.map(|scope| PresentedUse {
             scope,
-            asked: self.asked.iter().map(kept_claim).collect(),
+            asked: self.asked.iter().map(KeptClaim::from).collect(),
             declined: self
                 .declined
                 .iter()
                 .filter_map(|name| self.asked.iter().find(|c| c.claim_name == *name))
-                .map(kept_claim)
+                .map(KeptClaim::from)
                 .collect(),
         });
         Some(Presented {

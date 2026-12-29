@@ -59,9 +59,9 @@ impl PostgresBackend {
                 scope, project_id, expires_at, interval_secs, status,
                 authorized_by, authorized_at, last_polled_at, created_at, redeemed_session_id,
                 resource_id, authorizing_session_id, authenticated_at, amr, assurance_level,
-                elevation_level, elevation_until, external_sign_in)
+                elevation_level, elevation_until, external_sign_in, own_use)
             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17,
-                $18, $19, $20, $21, $22)",
+                $18, $19, $20, $21, $22, $23)",
         )
         .bind(code.id.0)
         .bind(&code.client_id)
@@ -79,6 +79,7 @@ impl PostgresBackend {
         .bind(code.redeemed_session_id)
         .bind(code.resource);
         bind_approval(insert, code.authorized_with.as_ref())
+            .bind(code.own_use.map(|own| own.stored()))
             .execute(&mut *tx)
             .await
             .map_err(|e| super::insert_error("device authorization", e))?;
@@ -93,12 +94,13 @@ impl PostgresBackend {
         decision: DeviceAuthDecision,
         ctx: MutationContext,
     ) -> SidResult<bool> {
-        let (status, authorized_by, authentication) = match &decision {
+        let (status, authorized_by, authentication, own_use) = match &decision {
             DeviceAuthDecision::Authorize {
                 profile,
                 authentication,
-            } => ("authorized", Some(*profile), Some(authentication)),
-            DeviceAuthDecision::Deny => ("denied", None, None),
+                own_use,
+            } => ("authorized", Some(*profile), Some(authentication), *own_use),
+            DeviceAuthDecision::Deny => ("denied", None, None, None),
         };
         let mut tx = self.pool.begin().await.map_err(storage("begin"))?;
         let update = sqlx::query(
@@ -106,13 +108,14 @@ impl PostgresBackend {
                 authorized_at = CASE WHEN $3::UUID IS NULL THEN NULL ELSE NOW() END,
                 authorizing_session_id = $4, authenticated_at = $5, amr = $6,
                 assurance_level = $7, elevation_level = $8, elevation_until = $9,
-                external_sign_in = $10
+                external_sign_in = $10, own_use = $11
              WHERE id = $1 AND status = 'pending' AND expires_at > NOW()",
         )
         .bind(id.0)
         .bind(status)
         .bind(authorized_by);
         let decided = bind_approval(update, authentication)
+            .bind(own_use.map(|own| own.stored()))
             .execute(&mut *tx)
             .await
             .map_err(storage("decide device authorization"))?

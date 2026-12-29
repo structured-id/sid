@@ -351,6 +351,7 @@ async fn a_revoked_site_starts_no_authorization() {
         project_id: ProjectId::SYSTEM,
         name: "Site B".into(),
         system: None,
+        operated_by_organization: false,
         revision: 0,
         created_at: now,
         updated_at: now,

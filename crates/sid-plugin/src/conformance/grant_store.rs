@@ -181,6 +181,7 @@ async fn code<H: GrantHarness>(
             certificate: vec![0x30, 0x01, 0x07],
             chain: vec![vec![0x30, 0x00], vec![0x30, 0x01, 0x09]],
         }),
+        own_use: Some(crate::conformance::own_use()),
     }
 }
 
@@ -1144,6 +1145,7 @@ pub async fn auth_code_roundtrip<H: GrantHarness>(h: &H) {
     // The proof and the issuing site received with it, byte for byte.
     assert_eq!(stored.presentation, code.presentation);
     assert_eq!(stored.issuer_site, code.issuer_site);
+    assert_eq!(stored.own_use, code.own_use);
     assert!(
         h.store()
             .get_auth_code_by_hash(Uuid::now_v7().as_bytes())
@@ -1151,6 +1153,29 @@ pub async fn auth_code_roundtrip<H: GrantHarness>(h: &H) {
             .unwrap()
             .is_none()
     );
+
+    // The session it is redeemed for keeps what it covered; one without a
+    // record reads back without one.
+    let mut own = session(code.profile_id.clone());
+    own.client_id = Some(code.client_id.clone());
+    own.own_use = code.own_use;
+    let token = refresh(&own, Uuid::now_v7(), code.resource);
+    assert_eq!(
+        h.store()
+            .redeem_auth_code(&code.code_hash, &own, &token, ctx())
+            .await
+            .unwrap(),
+        AuthCodeRedemption::Redeemed
+    );
+    let plain = session(code.profile_id.clone());
+    h.store()
+        .create_session_atomic(&plain, 0, None, ctx())
+        .await
+        .unwrap();
+    for expected in [&own, &plain] {
+        let read = h.store().get_session(expected.id).await.unwrap().unwrap();
+        assert_eq!(read.own_use, expected.own_use);
+    }
 }
 
 /// A code is stored only while its authorizing session exists: one issued

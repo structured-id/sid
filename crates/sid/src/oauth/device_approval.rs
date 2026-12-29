@@ -6,7 +6,11 @@
 use sid_authn::caller::{CallerError, Verified};
 use sid_authn::login_policy::{LoginDecision, Unmet};
 use sid_core::Error as SidError;
-use sid_core::models::{AuditEntry, DeviceAuthDecision, MutationContext, SessionId};
+use sid_core::models::own_use::{OwnUse, RequiredClaimMissing};
+use sid_core::models::{
+    AuditEntry, DeviceAuthDecision, DeviceAuthorizationCode, IssuerAuthority, MutationContext,
+    OAuth2Client, ProfileId, SessionId,
+};
 use sid_proto::sid::v1::{SubmitDeviceUserCodeRequest, SubmitDeviceUserCodeResponse};
 use tracing::info;
 
@@ -26,6 +30,10 @@ pub enum DeviceApprovalError {
     /// The application's login requirements ask for more first.
     #[error("a step-up is required")]
     StepUp(Unmet),
+    /// The organization's own application requires a claim the account has
+    /// no answer for.
+    #[error(transparent)]
+    ClaimMissing(RequiredClaimMissing),
     /// The device authorization was already decided.
     #[error("the device authorization is already decided")]
     AlreadyDecided,
@@ -45,6 +53,48 @@ pub enum DeviceApprovalError {
 }
 
 impl OAuth {
+    /// What an approval of `auth` by `profile` covers as the organization's
+    /// own use of `client`'s application, for the resource the device's
+    /// tokens will be for; none when the application is not one it operates.
+    /// A required claim the Profile has no answer for refuses the approval.
+    async fn device_own_use(
+        &self,
+        client: &OAuth2Client,
+        auth: &DeviceAuthorizationCode,
+        profile: ProfileId,
+    ) -> Result<Option<OwnUse>, DeviceApprovalError> {
+        let Some(issuer) = self
+            .storage
+            .oidc_issuer_for(IssuerAuthority::Local, self.installation_org)
+            .await?
+            .filter(|issuer| issuer.serves(client.org_id))
+        else {
+            return Ok(None);
+        };
+        // Any other client's target is judged when its device redeems.
+        if !self.organization_operates_client(&issuer, client).await? {
+            return Ok(None);
+        }
+        let target = self
+            .resume_target(&issuer, client, auth.resource, &[])
+            .await?;
+        if !self.organization_operates(&issuer, client, &target).await? {
+            return Ok(None);
+        }
+        let scopes: Vec<String> = auth
+            .scope
+            .as_deref()
+            .unwrap_or_default()
+            .split_whitespace()
+            .map(String::from)
+            .collect();
+        let values = self.current_values(profile).await?;
+        let scope = super::own_application::use_of(&client.client_id, auth.resource);
+        OwnUse::of(&client.claim_requests, &scopes, &values, scope)
+            .map(Some)
+            .map_err(DeviceApprovalError::ClaimMissing)
+    }
+
     /// Decide the device authorization `request`'s user code names, as the
     /// installation session `verified` stands for. An approval grants
     /// another client access as an authorization does: the approving session
@@ -117,10 +167,13 @@ impl OAuth {
             }
             fence = requirements.fence;
             // The device's tokens report the authentication approved under,
-            // and are issued only while it is still admitted.
+            // and are issued only while it is still admitted. On a device of
+            // the organization's own application the approval covers the
+            // fields it asks for as its browser sign-in does.
             decision = DeviceAuthDecision::Authorize {
                 profile: profile_id,
                 authentication: session.grant_authentication(),
+                own_use: self.device_own_use(&client, &auth, profile_id).await?,
             };
         }
         let mut ctx = MutationContext::from(AuditEntry::user(

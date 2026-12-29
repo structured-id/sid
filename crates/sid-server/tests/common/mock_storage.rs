@@ -646,6 +646,7 @@ impl MockStorage {
                 project_id: client.project_id,
                 name: client.client_name.clone(),
                 system: None,
+                operated_by_organization: false,
                 revision: 0,
                 created_at: client.created_at,
                 updated_at: client.created_at,
@@ -669,6 +670,7 @@ impl MockStorage {
                 project_id: client.project_id,
                 name: "Account".into(),
                 system: Some(sid_core::models::SystemIntegration::Account),
+                operated_by_organization: false,
                 revision: 0,
                 created_at: client.created_at,
                 updated_at: client.created_at,
@@ -4559,6 +4561,25 @@ impl StorageBackend for MockStorage {
         Ok(true)
     }
 
+    async fn update_client_ending_own_operation(
+        &self,
+        client: &OAuth2Client,
+        ctx: MutationContext,
+    ) -> SidResult<bool> {
+        if !self.update_oauth2_client(client, ctx).await? {
+            return Ok(false);
+        }
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(app) = inner.applications.get_mut(&client.application_id)
+            && app.operated_by_organization
+        {
+            app.operated_by_organization = false;
+            app.updated_at = jiff::Timestamp::now();
+            app.revision += 1;
+        }
+        Ok(true)
+    }
+
     async fn create_oauth2_client(
         &self,
         client: &OAuth2Client,
@@ -4705,6 +4726,7 @@ impl StorageBackend for MockStorage {
         inner.owe(&ctx)?;
         let stored = inner.applications.get_mut(&app.id).expect("checked above");
         stored.name = app.name.clone();
+        stored.operated_by_organization = app.operated_by_organization;
         stored.updated_at = app.updated_at;
         stored.revision += 1;
         Ok(true)
@@ -6353,7 +6375,8 @@ impl StorageBackend for MockStorage {
             DeviceAuthDecision::Authorize {
                 profile,
                 authentication,
-            } => pending.authorize(profile, authentication),
+                own_use,
+            } => pending.authorize(profile, authentication, own_use),
             DeviceAuthDecision::Deny => pending.deny(),
         }
         Ok(true)

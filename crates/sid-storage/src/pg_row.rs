@@ -422,6 +422,16 @@ pub struct SessionRow {
     pub issuer_id: Option<sid_core::models::IssuerId>,
     pub issued_sub: Option<Uuid>,
     pub external_sign_in: Option<String>,
+    pub own_use: Option<i32>,
+}
+
+/// A stored own-use record; one this version cannot read is an error, never
+/// absent.
+fn own_use(value: Option<i32>) -> SidResult<Option<sid_core::models::own_use::OwnUse>> {
+    value
+        .map(|v| sid_core::models::own_use::OwnUse::from_stored(v.into()))
+        .transpose()
+        .map_err(|e| SidError::Storage(format!("column own_use: {e}")))
 }
 
 /// A stored external sign-in; an unknown one is an error, never absent.
@@ -512,6 +522,7 @@ impl SessionRow {
             authenticated_by: self.authenticated_by,
             issued: issued_subject(self.issuer_id, self.issued_sub)?,
             external_sign_in: external_sign_in(self.external_sign_in.as_deref())?,
+            own_use: own_use(self.own_use)?,
         })
     }
 }
@@ -741,6 +752,7 @@ pub struct ApplicationRow {
     pub project_id: ProjectId,
     pub name: String,
     pub system_integration: Option<String>,
+    pub operated_by_organization: bool,
     pub revision: i64,
     pub created_at: PgTime,
     pub updated_at: PgTime,
@@ -760,6 +772,7 @@ impl ApplicationRow {
                 .map_err(|e: String| {
                     SidError::Storage(format!("column system_integration: {e}"))
                 })?,
+            operated_by_organization: self.operated_by_organization,
             revision: u64::try_from(self.revision)
                 .map_err(|e| SidError::Storage(format!("column revision: {e}")))?,
             created_at: self.created_at.jiff(),
@@ -891,6 +904,7 @@ pub struct AuthCodeRow {
     pub issuer_site_certificate: Option<Vec<u8>>,
     pub issuer_site_chain: Option<Vec<u8>>,
     pub external_sign_in: Option<String>,
+    pub own_use: Option<i32>,
 }
 
 impl AuthCodeRow {
@@ -917,6 +931,7 @@ impl AuthCodeRow {
             used: self.used,
             session_id: self.session_id,
             presentation: self.presentation,
+            own_use: own_use(self.own_use)?,
             issuer_site: self
                 .issuer_site_certificate
                 .map(|certificate| {
@@ -1293,6 +1308,7 @@ pub struct DeviceAuthRow {
     pub elevation_level: Option<String>,
     pub elevation_until: Option<PgTime>,
     pub external_sign_in: Option<String>,
+    pub own_use: Option<i32>,
 }
 
 impl DeviceAuthRow {
@@ -1321,6 +1337,7 @@ impl DeviceAuthRow {
         let authorized_with = self.approval()?;
         Ok(CoreDeviceAuth {
             authorized_with,
+            own_use: own_use(self.own_use)?,
             id: DeviceAuthCodeId(self.id),
             client_id: self.client_id,
             device_code_hash: self.device_code_hash,

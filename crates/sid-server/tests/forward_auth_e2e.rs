@@ -86,6 +86,7 @@ async fn register(
         project_id: ProjectId::SYSTEM,
         name: indicator.into(),
         system: None,
+        operated_by_organization: false,
         revision: 0,
         created_at: now,
         updated_at: now,

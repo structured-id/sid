@@ -1869,6 +1869,15 @@ impl StorageBackend for SqliteBackend {
         self.update_oauth2_client_impl(client, audit).await
     }
 
+    async fn update_client_ending_own_operation(
+        &self,
+        client: &sid_core::models::OAuth2Client,
+        ctx: MutationContext,
+    ) -> SidResult<bool> {
+        self.update_client_ending_own_operation_impl(client, ctx)
+            .await
+    }
+
     async fn create_oauth2_client(
         &self,
         client: &sid_core::models::OAuth2Client,

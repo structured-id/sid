@@ -36,12 +36,16 @@ mod oidc_issuer;
 mod oidc_provider;
 #[path = "../openid_scope_disclosure.rs"]
 mod openid_scope_disclosure;
+#[path = "../own_application_stores.rs"]
+mod own_application_stores;
 #[path = "../pat_admin_pg.rs"]
 mod pat_admin_pg;
 #[path = "../redirect_uri_flow.rs"]
 mod redirect_uri_flow;
 #[path = "../refresh_revocation_http.rs"]
 mod refresh_revocation_http;
+#[path = "../served_issuer.rs"]
+mod served_issuer;
 #[path = "../service_signing_keys.rs"]
 mod service_signing_keys;
 #[path = "../subject_claims.rs"]

@@ -1154,6 +1154,14 @@ impl StorageBackend for CoordinodeBackend {
         CoordinodeBackend::update_oauth2_client(self, client, ctx).await
     }
 
+    async fn update_client_ending_own_operation(
+        &self,
+        client: &OAuth2Client,
+        ctx: MutationContext,
+    ) -> Result<bool> {
+        CoordinodeBackend::update_client_ending_own_operation(self, client, ctx).await
+    }
+
     async fn create_oauth2_client(
         &self,
         client: &OAuth2Client,

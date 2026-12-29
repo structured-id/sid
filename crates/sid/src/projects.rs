@@ -236,6 +236,34 @@ fn metadata_refusal(field: &'static str, message: impl Into<String>) -> ProjectE
     }
 }
 
+/// Who operates `app` after the audited change: its sign-ins rest on it with
+/// no consent of the user's, so its record names the administrator who said so.
+fn operating_authority(app: &model::Application) -> serde_json::Value {
+    serde_json::json!({ "operated_by_organization": app.operated_by_organization })
+}
+
+/// Whether `updated` can be delivered codes or tokens where `current` could
+/// not: at a redirect URI it did not register, or on a device, which has
+/// none (RFC 8628 §3.4).
+fn delivers_elsewhere(current: &OAuth2Client, updated: &OAuth2Client) -> bool {
+    let device =
+        |client: &OAuth2Client| client.is_grant_type_allowed(crate::oauth::DEVICE_CODE_GRANT);
+    (device(updated) && !device(current))
+        || updated
+            .redirect_uris
+            .iter()
+            .any(|uri| !current.redirect_uris.contains(uri))
+}
+
+/// Another organization's federation site named, in `field`, together with
+/// an application the installation's organization operates itself.
+fn site_operated_elsewhere(field: &'static str) -> ProjectError {
+    invalid_field(
+        field,
+        "a federation site is operated by its own organization",
+    )
+}
+
 /// An internal failure of `operation`: logged with its cause.
 fn internal(operation: &'static str, cause: impl std::fmt::Display) -> ProjectError {
     tracing::error!(operation, error = %cause, "internal failure");
@@ -1218,17 +1246,41 @@ impl Projects {
                     }
                     app.name = name;
                 }
+                if let Some(operated) = req.operated_by_organization
+                    && operated != app.operated_by_organization
+                {
+                    if app.system.is_some() {
+                        return Err(ProjectError::SystemManaged {
+                            application: app.id,
+                            what: "who operates it follows the deployment",
+                        }
+                        .into());
+                    }
+                    if operated
+                        && self
+                            .storage
+                            .oauth2_client_of_application(app.id)
+                            .await?
+                            .is_some_and(|client| client.participant_admission.is_some())
+                    {
+                        return Err(site_operated_elsewhere("operated_by_organization").into());
+                    }
+                    app.operated_by_organization = operated;
+                }
                 app.updated_at = jiff::Timestamp::now();
                 // The application as this edit leaves it: the store applies
                 // the edit only to the revision it was read at.
                 let mut left = app.clone();
                 left.revision += 1;
                 let view = self.application_view(&left).await?;
-                let ctx = MutationContext::from(AuditEntry::admin(
-                    caller.profile_id.to_string(),
-                    "application.update",
-                    app.id.to_string(),
-                ))
+                let ctx = MutationContext::from(
+                    AuditEntry::admin(
+                        caller.profile_id.to_string(),
+                        "application.update",
+                        app.id.to_string(),
+                    )
+                    .with_metadata(operating_authority(&app)),
+                )
                 .with_operation(command.completion(view.encode_to_vec()));
                 if !self.storage.update_application(&app, ctx).await? {
                     // Deleted meanwhile, or changed since it was read.
@@ -1389,6 +1441,9 @@ impl Projects {
                     .settings
                     .clone()
                     .ok_or(ProjectError::MissingField("settings"))?;
+                if app.operated_by_organization && settings.participant_admission.is_some() {
+                    return Err(site_operated_elsewhere("settings.participant_admission").into());
+                }
                 let site = self.site_client(&settings, None).await?;
                 // A federation site's application is its client alone: its
                 // resources live at its own installation, not here.
@@ -1778,6 +1833,7 @@ impl Projects {
             project_id: iat.project_id,
             name: req.client_name.clone(),
             system: None,
+            operated_by_organization: false,
             revision: 0,
             created_at: now,
             updated_at: now,
@@ -1978,19 +2034,23 @@ impl Projects {
 
         self.check_client_update(&current, &client).await?;
 
-        let updated = self
-            .storage
-            .update_oauth2_client(
-                &client,
-                // The client manages itself with its registration access token.
-                AuditEntry::machine(
-                    client.client_id.clone(),
-                    "dcr.update",
-                    client.client_id.clone(),
-                )
-                .into(),
-            )
-            .await?;
+        // The client manages itself with its registration access token.
+        let ctx = AuditEntry::machine(
+            client.client_id.clone(),
+            "dcr.update",
+            client.client_id.clone(),
+        )
+        .into();
+        // What an administrator stated of the application was about where it
+        // was delivered then. A client sending its users or tokens anywhere
+        // new ends that statement; an administrator makes it again.
+        let updated = if delivers_elsewhere(&current, &client) {
+            self.storage
+                .update_client_ending_own_operation(&client, ctx)
+                .await?
+        } else {
+            self.storage.update_oauth2_client(&client, ctx).await?
+        };
         if !updated {
             return Err(self.client_update_refused(&client.client_id).await);
         }
@@ -2207,6 +2267,9 @@ impl Projects {
             )
             .into());
         }
+        if site.is_some() && req.operated_by_organization {
+            return Err(site_operated_elsewhere("operated_by_organization").into());
+        }
 
         let now = jiff::Timestamp::now();
         let app = model::Application {
@@ -2214,6 +2277,7 @@ impl Projects {
             project_id,
             name: req.name,
             system: None,
+            operated_by_organization: req.operated_by_organization,
             revision: 0,
             created_at: now,
             updated_at: now,
@@ -2238,8 +2302,15 @@ impl Projects {
             ),
             client_secret: String::new(),
         };
-        let ctx = admin_ctx(caller, "application.create", app.id.to_string())
-            .with_operation(command.completion(recorded.encode_to_vec()));
+        let ctx = MutationContext::from(
+            AuditEntry::admin(
+                caller.profile_id.to_string(),
+                "application.create",
+                app.id.to_string(),
+            )
+            .with_metadata(operating_authority(&app)),
+        )
+        .with_operation(command.completion(recorded.encode_to_vec()));
         self.storage
             .create_application(&app, client.as_ref(), resource.as_ref(), ctx)
             .await

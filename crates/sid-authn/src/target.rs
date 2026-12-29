@@ -64,6 +64,7 @@ pub struct Target {
     resource: ProtectedResource,
     access: ResourceAccess,
     grant: UserGrant,
+    operated_by_organization: bool,
 }
 
 impl Target {
@@ -78,7 +79,15 @@ impl Target {
             resource,
             access,
             grant,
+            operated_by_organization: false,
         }
+    }
+
+    /// Whether the application registering this resource is one the
+    /// installation's organization operates itself; a resource of no
+    /// application is not.
+    pub fn operated_by_organization(&self) -> bool {
+        self.operated_by_organization
     }
 
     /// What a user's token for this target states its grant is: the account
@@ -259,34 +268,25 @@ async fn permitted(
     let Some(access) = storage.resource_access(client_id, resource.id).await? else {
         return Ok(Err(TargetRefusal::NotPermitted));
     };
-    let grant = grant_for(storage, &resource).await?;
+    let application = match resource.application_id {
+        Some(id) => storage.get_application(id).await?,
+        None => None,
+    };
+    // User tokens for the account API are obtained under the account
+    // integration's grant, whichever client the account API admitted (it
+    // serves such a token as an account API token); any other under an
+    // ordinary application grant.
+    let integration = application.as_ref().and_then(|app| app.system);
     Ok(Ok(Target {
         resource,
         access,
-        grant,
+        grant: if integration == Some(SystemIntegration::Account) {
+            UserGrant::AccountApi
+        } else {
+            UserGrant::Delegated
+        },
+        operated_by_organization: application.is_some_and(|app| app.operated_by_organization),
     }))
-}
-
-/// The grant user tokens for `resource` are obtained under: the account
-/// integration's for the account API it registers, whichever client the
-/// account API admitted (the account API serves such a token as an account
-/// API token), else an ordinary application grant.
-async fn grant_for(
-    storage: &dyn ClientResourceRegistry,
-    resource: &ProtectedResource,
-) -> SidResult<UserGrant> {
-    let Some(application) = resource.application_id else {
-        return Ok(UserGrant::Delegated);
-    };
-    let integration = storage
-        .get_application(application)
-        .await?
-        .and_then(|app| app.system);
-    Ok(if integration == Some(SystemIntegration::Account) {
-        UserGrant::AccountApi
-    } else {
-        UserGrant::Delegated
-    })
 }
 
 #[cfg(test)]

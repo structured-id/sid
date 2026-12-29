@@ -33,7 +33,8 @@ const ISSUER: &str = "i.id AS id, i.handle AS handle, i.canonical_url AS canonic
     i.authority AS authority, i.recipient_org AS recipient_org, i.created_at AS created_at";
 
 const APPLICATION: &str = "a.id AS id, a.project_id AS project_id, a.name AS name,
-    a.system_integration AS system_integration, a.revision AS revision,
+    a.system_integration AS system_integration,
+    a.operated_by_organization AS operated_by_organization, a.revision AS revision,
     a.created_at AS created_at, a.updated_at AS updated_at";
 
 const RESOURCE: &str = "r.id AS id, r.application_id AS application_id,
@@ -261,6 +262,7 @@ fn application(row: &Row) -> SidResult<Application> {
             .map_err(stored("application project"))?,
         name: get_text(row, "name")?,
         system: get_opt_parsed(row, "system_integration")?,
+        operated_by_organization: get_bool(row, "operated_by_organization")?,
         revision: revision_of(row)?,
         created_at: get_time(row, "created_at")?,
         updated_at: get_time(row, "updated_at")?,
@@ -318,8 +320,8 @@ pub(super) fn insert_application(tx: &Statements<'_>, app: &Application) -> SidR
     }
     tx.run(
         "CREATE (a:SidApplication {id: $id, project_id: $project_id, name: $name,
-            system_integration: $system, revision: $revision, created_at: $created_at,
-            updated_at: $updated_at})",
+            system_integration: $system, operated_by_organization: $operated,
+            revision: $revision, created_at: $created_at, updated_at: $updated_at})",
         Params::default()
             .with("id", uuid(app.id.as_uuid()))
             .with("project_id", uuid(app.project_id.as_uuid()))
@@ -328,6 +330,7 @@ pub(super) fn insert_application(tx: &Statements<'_>, app: &Application) -> SidR
                 "system",
                 opt_text(app.system.map(SystemIntegration::as_str)),
             )
+            .with("operated", Value::Bool(app.operated_by_organization))
             .with("revision", revision(app.revision)?)
             .with("created_at", time(app.created_at))
             .with("updated_at", time(app.updated_at)),
@@ -1397,8 +1400,10 @@ impl CoordinodeBackend {
             }
             tx.run(
                 "MATCH (a:SidApplication) WHERE a.id = $id
-                 SET a.name = $name, a.updated_at = $updated_at, a.revision = $next",
+                 SET a.name = $name, a.operated_by_organization = $operated,
+                     a.updated_at = $updated_at, a.revision = $next",
                 Params::default()
+                    .with("operated", Value::Bool(app.operated_by_organization))
                     .with("id", uuid(app.id.as_uuid()))
                     .with("name", text(&app.name))
                     .with("updated_at", time(app.updated_at))
@@ -1519,6 +1524,26 @@ impl CoordinodeBackend {
         update: &OAuth2Client,
         ctx: MutationContext,
     ) -> SidResult<bool> {
+        self.write_client(update, false, ctx).await
+    }
+
+    pub(super) async fn update_client_ending_own_operation(
+        &self,
+        update: &OAuth2Client,
+        ctx: MutationContext,
+    ) -> SidResult<bool> {
+        self.write_client(update, true, ctx).await
+    }
+
+    /// Store `update` over its stored client; with `end_own_operation` its
+    /// application stops being operated by the organization in the same
+    /// transaction.
+    async fn write_client(
+        &self,
+        update: &OAuth2Client,
+        end_own_operation: bool,
+        ctx: MutationContext,
+    ) -> SidResult<bool> {
         let update = update.clone();
         self.transaction(move |tx| {
             let Some(stored) = get_client(tx, &update.client_id)? else {
@@ -1543,6 +1568,20 @@ impl CoordinodeBackend {
                 ),
                 client_params(&update)?.with("next", next_revision(update.revision)?),
             )?;
+            if end_own_operation
+                && let Some(app) = get_application(tx, update.application_id)?
+                && app.operated_by_organization
+            {
+                tx.run(
+                    "MATCH (a:SidApplication) WHERE a.id = $id
+                     SET a.operated_by_organization = false, a.updated_at = $updated_at,
+                         a.revision = $next",
+                    Params::default()
+                        .with("id", uuid(app.id.as_uuid()))
+                        .with("updated_at", time(jiff::Timestamp::now()))
+                        .with("next", next_revision(app.revision)?),
+                )?;
+            }
             finalize(
                 tx,
                 &format!("oauth2_client:{}", update.client_id),

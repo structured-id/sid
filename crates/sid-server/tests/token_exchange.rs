@@ -109,6 +109,7 @@ async fn orders_api(svc: &TestServices, scopes: Option<&[&str]>) {
         project_id: ProjectId::SYSTEM,
         name: "Orders API".into(),
         system: None,
+        operated_by_organization: false,
         revision: 0,
         created_at: now,
         updated_at: now,

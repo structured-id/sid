@@ -34,7 +34,7 @@ pub(super) const OAUTH2_CLIENT_CREATE: &str =
 /// [`OAUTH2_CLIENT_CREATE`]. The client's origin (`?19` creation time, `?26`
 /// issue time, `?28` registration token, `?36` application) never changes:
 /// an update carrying another origin writes nothing.
-const OAUTH2_CLIENT_UPDATE: &str = "UPDATE oauth2_clients SET
+pub(super) const OAUTH2_CLIENT_UPDATE: &str = "UPDATE oauth2_clients SET
         client_secret_hash = ?2, redirect_uris = ?3, allowed_scopes = ?4, grant_types = ?5,
         client_name = ?6, active = ?7, project_id = ?8, application_type = ?9,
         required_acr = ?10, required_amr = ?11, enforcement_mode = ?12,

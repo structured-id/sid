@@ -16,12 +16,14 @@ use sid_authn::issuer::AddressedIssuer;
 use sid_authn::login_policy::{LoginDecision, Unmet};
 use sid_authn::oauth2::AuthorizeError;
 use sid_authn::oauth2::prompt::Prompt;
+use sid_authn::target::Target;
 use sid_core::Error as SidError;
+use sid_core::models::own_use::{OwnUse, RequiredClaimMissing};
 use sid_core::models::session::AuthLevel;
 use sid_core::models::{
     AuditEntry, AuthorizationOperation, AuthorizationOperationId, AuthorizationStatus, ClaimLevel,
-    ClaimRequest, CompletionOutcome, MutationContext, OAuth2Client, OidcIssuer, ProfileId,
-    ResourceId, Session, SessionId,
+    ClaimRequest, CompletionOutcome, MutationContext, OAuth2Client, OidcIssuer, ProfileId, Session,
+    SessionId,
 };
 use sid_proto::sid::v1::{
     OAuth2AuthorizeRequest, OAuth2AuthorizeResponse, SignInContext, SignInEntry,
@@ -59,6 +61,10 @@ pub enum AuthorizationError {
     /// authenticated too long ago for the request: sign in again.
     #[error("the session has ended")]
     SessionEnded,
+    /// The organization's own application requires a claim this outside
+    /// identity's entry did not bring for it: a fresh entry can.
+    #[error(transparent)]
+    EntryLacksClaim(RequiredClaimMissing),
     /// The continued request is not one this issuer is waiting to complete,
     /// the same for every cause.
     #[error("not an authorization request this issuer is waiting to complete")]
@@ -417,7 +423,7 @@ pub struct SignInRequirements {
 struct Admitted {
     fence: Option<sid_core::models::ActorFence>,
     validated: sid_authn::oauth2::ValidatedAuthorizeRequest,
-    resource: ResourceId,
+    target: Target,
     /// What the client's federation site signed for exactly this request,
     /// verified; none for any other client. It, not the client's
     /// registration or the request's scopes, is what the site asks of the
@@ -517,6 +523,9 @@ struct StandingDecisions {
     /// The client itself is not admitted to its resource and scopes, asked
     /// apart from the claims an approved disclosure answers.
     client_owed: bool,
+    /// What the code covers as the organization's own use of its
+    /// application; none where the holder's decisions cover the request.
+    own_use: Option<OwnUse>,
 }
 
 /// How the holder's consent stands on one claim request.
@@ -676,23 +685,21 @@ impl OAuth {
     ) -> Result<Authorized, AuthorizationError> {
         let acr_values = request.acr_values.clone();
         let admitted = self.admit(client, issuer, session, request, None).await?;
-        // The holder's consent, read once: it decides both whether a review
-        // is owed and what the code is issued on. An outside identity's
-        // consent covers only what its kept snapshot still holds: a field a
-        // replacement removed owes a new review.
-        let committed = self
-            .storage
-            .get_consent_by_client(session.profile_id, &client.client_id)
-            .await?;
-        let held = self.as_kept(session.profile_id, committed).await?;
-        let standing = self
-            .standing_decisions(
-                held.as_ref(),
-                (client, issuer),
-                session.profile_id,
-                &admitted,
-            )
-            .await?;
+        // `prompt=consent` asks for the holder's decision, which the
+        // organization's own use does not replace.
+        let own = if consent_asked {
+            None
+        } else {
+            self.own_use_decisions((client, issuer), session.profile_id, &admitted)
+                .await?
+        };
+        let (held, standing) = match own {
+            Some(standing) => (None, standing),
+            None => {
+                self.holder_decisions((client, issuer), session.profile_id, &admitted)
+                    .await?
+            }
+        };
         if consent_asked || standing.claims_owed || standing.client_owed {
             // Where the recipient's approved disclosure answers the request,
             // only the client's admission is asked: no claim is reviewed and
@@ -732,7 +739,7 @@ impl OAuth {
             (client, issuer),
             session,
             admitted,
-            standing.disclosure.as_ref(),
+            &standing,
             None,
             (&[], &[]),
         )
@@ -795,7 +802,7 @@ impl OAuth {
             // Validation admits S256 only (RFC 7636 §4.2).
             code_challenge_method: Some("S256".into()),
             nonce: admitted.validated.nonce.clone(),
-            resource_id: admitted.resource,
+            resource_id: admitted.target.resource_id(),
             scopes: admitted.validated.scopes.clone(),
             acr_values,
             claim_requests,
@@ -822,6 +829,80 @@ impl OAuth {
         }
     }
 
+    /// What the `admitted` request leaves open as the organization's own use
+    /// of its application (authz/consent-flow.md, own application Profile
+    /// use); none when it is not one, and the holder's decisions cover it.
+    /// Sign-in and the profile fields asked for need no decision. A scope
+    /// beyond them does, held as the holder's consent to that scope. A
+    /// required claim without an answer ends the request: an outside
+    /// identity can bring it with a fresh entry, a Profile kept here cannot.
+    async fn own_use_decisions(
+        &self,
+        (client, issuer): (&OAuth2Client, &OidcIssuer),
+        profile: ProfileId,
+        admitted: &Admitted,
+    ) -> Result<Option<StandingDecisions>, AuthorizationError> {
+        if !self
+            .organization_operates(issuer, client, &admitted.target)
+            .await?
+        {
+            return Ok(None);
+        }
+        let resource = admitted.target.resource_id();
+        let scopes = &admitted.validated.scopes;
+        let values = self.current_values(profile).await?;
+        let own_use = OwnUse::of(
+            &client.claim_requests,
+            scopes,
+            &values,
+            super::own_application::use_of(&client.client_id, resource),
+        )
+        .map_err(|missing| {
+            info!(client = %client.client_id, reason = %missing, "a required claim is not available");
+            if values.uses.is_some() {
+                AuthorizationError::EntryLacksClaim(missing)
+            } else {
+                AuthorizeError::AccessDenied.into()
+            }
+        })?;
+        let beyond = OwnUse::beyond(scopes);
+        let client_owed = !beyond.is_empty()
+            && !self
+                .storage
+                .get_consent_by_client(profile, &client.client_id)
+                .await?
+                .is_some_and(|consent| consent.covers(resource, &beyond, &[]));
+        Ok(Some(StandingDecisions {
+            disclosure: None,
+            claims_owed: false,
+            client_owed,
+            own_use: Some(own_use),
+        }))
+    }
+
+    /// The holder's consent to the client, read once, and what it leaves
+    /// open of the `admitted` request: it decides both whether a review is
+    /// owed and what the code is issued on. An outside identity's consent
+    /// covers only what its kept snapshot still holds: a field a replacement
+    /// removed owes a new review.
+    async fn holder_decisions(
+        &self,
+        (client, issuer): (&OAuth2Client, &OidcIssuer),
+        profile: ProfileId,
+        admitted: &Admitted,
+    ) -> Result<(Option<sid_core::models::ConsentRecord>, StandingDecisions), AuthorizationError>
+    {
+        let committed = self
+            .storage
+            .get_consent_by_client(profile, &client.client_id)
+            .await?;
+        let held = self.as_kept(profile, committed).await?;
+        let standing = self
+            .standing_decisions(held.as_ref(), (client, issuer), profile, admitted)
+            .await?;
+        Ok((held, standing))
+    }
+
     /// What the holder's decisions leave open of the `admitted` request.
     ///
     /// At a foreign recipient's site whose claims are presented from an
@@ -845,10 +926,16 @@ impl OAuth {
                 disclosure: (!requested.is_empty()).then(|| Self::site_disclosure(held, requested)),
                 claims_owed,
                 client_owed: false,
+                own_use: None,
             });
         }
-        let client_owed =
-            !held.is_some_and(|c| c.covers(admitted.resource, &admitted.validated.scopes, &[]));
+        let client_owed = !held.is_some_and(|c| {
+            c.covers(
+                admitted.target.resource_id(),
+                &admitted.validated.scopes,
+                &[],
+            )
+        });
         let answer = self
             .approved_answer((client, issuer), profile, requested)
             .await
@@ -872,6 +959,7 @@ impl OAuth {
             disclosure: Some(disclosure),
             claims_owed,
             client_owed,
+            own_use: None,
         })
     }
 
@@ -900,7 +988,11 @@ impl OAuth {
         let Some(consent) = held else {
             return Ok(true);
         };
-        if !consent.covers(admitted.resource, &admitted.validated.scopes, &required) {
+        if !consent.covers(
+            admitted.target.resource_id(),
+            &admitted.validated.scopes,
+            &required,
+        ) {
             return Ok(true);
         }
         // Refused, or shared as the request admits it; a grant re-enabled
@@ -1068,7 +1160,7 @@ impl OAuth {
         Ok(Admitted {
             fence: requirements.fence,
             validated,
-            resource: target.resource_id(),
+            target,
             site_request,
             held_disclosure,
             site_not_after,
@@ -1081,15 +1173,16 @@ impl OAuth {
     /// completing that operation, which issues at most one code. It commits
     /// only while the policy it was judged under holds. `checked` are the
     /// presented values' openings and the confirmations' places without
-    /// value, as the holder's client checked them. `disclosure` is how the
-    /// holder's decisions answer the site's request, every required claim
-    /// of it included ([`Self::standing_decisions`]).
+    /// value, as the holder's client checked them. `standing` leaves nothing
+    /// of the request open: how the holder's decisions answer a site's, every
+    /// required claim of it included ([`Self::standing_decisions`]), or what
+    /// it covers as the organization's own use.
     async fn issue(
         &self,
         (client, issuer): (&OAuth2Client, &OidcIssuer),
         session: &Session,
         admitted: Admitted,
-        disclosure: Option<&super::SiteDisclosure>,
+        standing: &StandingDecisions,
         operation: Option<AuthorizationOperationId>,
         (openings, attested): (
             &[sid_core::models::binding_disclosure::FieldOpening],
@@ -1101,7 +1194,7 @@ impl OAuth {
         let Admitted {
             fence,
             validated,
-            resource,
+            target,
             ..
         } = admitted;
         let (raw_code, mut auth_code) = self
@@ -1109,13 +1202,14 @@ impl OAuth {
             .generate_auth_code(
                 profile_id,
                 &validated,
-                resource,
+                target.resource_id(),
                 session.grant_authentication(),
             )
             .map_err(|e| {
                 tracing::error!(error = %e, "generate authorization code");
                 AuthorizationError::Internal
             })?;
+        auth_code.own_use = standing.own_use;
         // Made now, while the session that authorizes the code stands, and
         // kept with the code: its redemption carries it and nothing else
         // does.
@@ -1125,7 +1219,7 @@ impl OAuth {
                 client,
                 profile_id,
                 &validated,
-                (disclosure, openings, attested),
+                (standing.disclosure.as_ref(), openings, attested),
                 offered.as_ref(),
             )
             .await?;
@@ -1384,26 +1478,29 @@ impl OAuth {
                             .map(|kept| (kept, operation.held_disclosure)),
                     )
                     .await?;
-                // The consent the decision committed, read once for both
-                // questions below, as the kept snapshot of an outside
-                // identity still supports it.
-                let committed = self
-                    .storage
-                    .get_consent_by_client(session.profile_id, &client.client_id)
-                    .await?;
-                let held = self.as_kept(session.profile_id, committed).await?;
-                let standing = self
-                    .standing_decisions(
-                        held.as_ref(),
-                        (&client, &issuer),
-                        session.profile_id,
-                        &admitted,
-                    )
-                    .await?;
+                // The fields the holder reviewed are released as decided. A
+                // page that showed none leaves them to the organization's own
+                // use where the application is one it operates.
+                let reviewed = !operation.claim_requests.is_empty();
+                let own = if reviewed {
+                    None
+                } else {
+                    self.own_use_decisions((&client, &issuer), session.profile_id, &admitted)
+                        .await?
+                };
+                // Otherwise the consent the decision committed, as the kept
+                // snapshot of an outside identity still supports it.
+                let standing = match own {
+                    Some(standing) => standing,
+                    None => {
+                        self.holder_decisions((&client, &issuer), session.profile_id, &admitted)
+                            .await?
+                            .1
+                    }
+                };
                 // The holder reviewed the site's request: one refusing what
                 // it requires is answered with access_denied, before any
                 // Binding exists.
-                let reviewed = !operation.claim_requests.is_empty();
                 if reviewed
                     && let (Some(requested), Some(answer)) =
                         (&admitted.site_request, &standing.disclosure)
@@ -1470,7 +1567,7 @@ impl OAuth {
                         (&client, &issuer),
                         &session,
                         admitted,
-                        standing.disclosure.as_ref(),
+                        &standing,
                         Some(id),
                         checked,
                     )
@@ -1588,8 +1685,12 @@ impl Authorizations {
                         operation: oauth.hold_for_consent(&operation).await?,
                     }),
                     // Below the level or methods the client requires: the
-                    // user authenticates further (OIDC Core 1.0 §3.1.2.3).
-                    Err(AuthorizationError::StepUp(_)) => self.sign_in_first(prompt, pending).await,
+                    // user authenticates further (OIDC Core 1.0 §3.1.2.3). So
+                    // does one whose entry did not bring what the application
+                    // requires: the next one asks for it.
+                    Err(AuthorizationError::StepUp(_) | AuthorizationError::EntryLacksClaim(_)) => {
+                        self.sign_in_first(prompt, pending).await
+                    }
                     Err(e) => Err(e),
                 }
             }
@@ -1717,10 +1818,7 @@ impl Authorizations {
         let target = oauth
             .select_target(&issuer, &client, &kept.resource)
             .await?;
-        let use_scope = crate::federated_admission::use_scope(
-            &client.client_id,
-            Some(&target.resource_id().to_string()),
-        );
+        let use_scope = super::own_application::use_of(&client.client_id, target.resource_id());
         // Exactly the client's registered requests: an ordinary scope asks
         // for its claims in the issuer's OIDC answer, never for a value in
         // the Binding presentation.

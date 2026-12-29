@@ -31,6 +31,7 @@ fn application(id: ApplicationId, name: &str) -> Application {
         project_id: ProjectId::SYSTEM,
         name: name.to_owned(),
         system: None,
+        operated_by_organization: false,
         revision: 0,
         created_at: now,
         updated_at: now,

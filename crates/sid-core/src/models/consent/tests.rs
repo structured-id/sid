@@ -675,6 +675,7 @@ fn whole_for(
                     })
                     .collect(),
             ),
+            answered: Vec::new(),
             declined: Vec::new(),
         })
         .collect();

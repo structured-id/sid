@@ -20,6 +20,10 @@ use super::ProfileId;
 /// The most values one snapshot keeps.
 pub const MAX_VALUES: usize = 64;
 
+/// The most answered claims one use keeps: every value in each of the four
+/// combinations of terms it can be asked under.
+const MAX_ANSWERED: usize = 4 * MAX_VALUES;
+
 /// The longest field name, schema version, method or assurance kept, in
 /// bytes.
 pub const MAX_NAME: usize = 64;
@@ -248,17 +252,36 @@ pub struct AdmittedDisclosure {
 
 /// A claim as it was asked: its name and the terms that decide which form
 /// answers it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct KeptClaim {
     pub name: String,
     pub attestation: bool,
     pub requires_verification: bool,
 }
 
+impl From<&super::consent::ClaimRequest> for KeptClaim {
+    fn from(request: &super::consent::ClaimRequest) -> Self {
+        Self {
+            name: request.claim_name.clone(),
+            attestation: request.claim_type == super::consent::ClaimType::Attestation,
+            requires_verification: request.requires_verification,
+        }
+    }
+}
+
+impl KeptClaim {
+    /// Whether `field` proves this claim in the form it was asked.
+    fn proven_by(&self, field: &AdmittedValue) -> bool {
+        field.name == self.name
+            && (self.attestation || field.value.is_some())
+            && (!(self.attestation || self.requires_verification) || field.verification.is_some())
+    }
+}
+
 /// What the holder decided for one use of this installation (the client
 /// and resource an entry continued), as verified presentations stated it:
-/// the claims of the request the whole snapshot was last delivered for, and
-/// the claims explicitly declined.
+/// the claims of the request the whole snapshot was last delivered for, the
+/// claims answered and the claims explicitly declined.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UseDecision {
     /// A digest of the use's local client and resource: kept here only.
@@ -267,6 +290,10 @@ pub struct UseDecision {
     /// revision answered for this use; none while only parts arrived. Never
     /// a union of requests: only that same request receives it whole again.
     pub whole_for: Option<Vec<KeptClaim>>,
+    /// Every claim this use asked in this revision and a delivery to it
+    /// proved in the form asked, each form once, in name order. What another
+    /// use's delivery brought is not among them.
+    pub answered: Vec<KeptClaim>,
     pub declined: Vec<KeptClaim>,
 }
 
@@ -300,36 +327,55 @@ pub struct PresentedUse {
 }
 
 impl PresentedUse {
-    /// The decision this delivery states for its use: the request it
-    /// answered whole when `complete`.
-    fn decision(&self, complete: bool) -> UseDecision {
+    /// The decision this delivery of `values` states for its use: the
+    /// request it answered whole when `complete`, and the claims it proved.
+    fn decision(&self, complete: bool, values: &[AdmittedValue]) -> UseDecision {
+        let mut answered: Vec<KeptClaim> = self
+            .asked
+            .iter()
+            .filter(|claim| !self.declined.contains(claim))
+            .filter(|claim| values.iter().any(|field| claim.proven_by(field)))
+            .cloned()
+            .collect();
+        answered.sort();
         UseDecision {
             scope: self.scope,
             whole_for: complete.then(|| self.asked.clone()),
+            answered,
             declined: self.declined.clone(),
         }
     }
 }
 
-/// `decisions` with `decision` joined into the same use's, in scope order.
-/// A narrower request of that use erases nothing it did not ask: a whole
-/// delivery names its own request, a part leaves the last whole one, and a
-/// refusal stays unless the claim was asked again under the same terms and
-/// not refused.
+/// `decisions` with the decision `delivered` states with its `values`
+/// joined into the same use's, in scope order. A narrower request of that
+/// use erases nothing it did not ask: a whole delivery names its own
+/// request, a part leaves the last whole one, an answer stays unless the
+/// claim was refused since under the same terms, and a refusal stays unless
+/// the claim was asked again under the same terms and not refused.
 fn with_decision(
     decisions: &[UseDecision],
     delivered: Option<&PresentedUse>,
     complete: bool,
+    values: &[AdmittedValue],
 ) -> Vec<UseDecision> {
     let mut next: Vec<UseDecision> = decisions.to_vec();
     if let Some(delivered) = delivered {
         let asked = &delivered.asked;
-        let decision = &delivered.decision(complete);
+        let decision = &delivered.decision(complete, values);
         match next.iter_mut().find(|held| held.scope == decision.scope) {
             Some(held) => {
                 if decision.whole_for.is_some() {
                     held.whole_for = decision.whole_for.clone();
                 }
+                held.answered
+                    .retain(|answer| !decision.declined.contains(answer));
+                for answer in &decision.answered {
+                    if !held.answered.contains(answer) {
+                        held.answered.push(answer.clone());
+                    }
+                }
+                held.answered.sort();
                 held.declined.retain(|refusal| {
                     decision.declined.contains(refusal) || !asked.contains(refusal)
                 });
@@ -507,7 +553,7 @@ impl AdmittedDisclosure {
 
     /// The decisions as one byte string. Per use: its 32-byte scope, a flag
     /// byte followed, when set, by the claims it was last whole for, then
-    /// its declined claims; each list behind its four-byte big-endian count,
+    /// its answered claims and its declined claims; each list behind its four-byte big-endian count,
     /// each claim its name behind its four-byte big-endian length and one
     /// terms byte (bit 0 an attestation, bit 1 a required verification).
     pub fn decisions_bytes(&self) -> Vec<u8> {
@@ -532,6 +578,7 @@ impl AdmittedDisclosure {
                 }
                 None => out.push(0),
             }
+            list(&mut out, &decision.answered);
             list(&mut out, &decision.declined);
         }
         out
@@ -546,7 +593,7 @@ impl AdmittedDisclosure {
             let (count, tail) = rest.split_first_chunk::<4>()?;
             *rest = tail;
             let count = usize::try_from(u32::from_be_bytes(*count)).ok()?;
-            if count > MAX_VALUES {
+            if count > MAX_ANSWERED {
                 return None;
             }
             let mut claims = Vec::with_capacity(count);
@@ -575,10 +622,12 @@ impl AdmittedDisclosure {
                 1 => Some(claims(&mut rest)?),
                 _ => return None,
             };
+            let answered = claims(&mut rest)?;
             let declined = claims(&mut rest)?;
             decisions.push(UseDecision {
                 scope: *scope,
                 whole_for,
+                answered,
                 declined,
             });
         }
@@ -614,7 +663,8 @@ impl AdmittedDisclosure {
         let delivered = presented.decision.clone();
         let delivered = delivered.as_ref();
         let complete = presented.complete;
-        check_decisions(&with_decision(&[], delivered, complete))?;
+        let initial = with_decision(&[], delivered, complete, &presented.values);
+        check_decisions(&initial)?;
         // A newer revision inherits no decision of an older one.
         let fresh = |presented: Presented| Self {
             local_reference,
@@ -623,7 +673,7 @@ impl AdmittedDisclosure {
             root: presented.root,
             assurance: presented.assurance,
             values: presented.values,
-            decisions: with_decision(&[], delivered, complete),
+            decisions: initial,
             source: presented.source,
         };
         // An answer by reference names exactly the kept revision it was
@@ -672,7 +722,7 @@ impl AdmittedDisclosure {
             // restored from this delivery of the same revision, and the
             // use it was delivered for keeps this delivery's decision.
             let values = restored(&kept.values, &presented.values);
-            let decisions = with_decision(&kept.decisions, delivered, complete);
+            let decisions = with_decision(&kept.decisions, delivered, complete, &presented.values);
             check_decisions(&decisions)?;
             return Ok(if values == kept.values && decisions == kept.decisions {
                 Merged::Kept
@@ -691,7 +741,7 @@ impl AdmittedDisclosure {
             // The whole set as stated, with the evidence kept parts held
             // for the same facts where this delivery lacks it, and every
             // use's decision of the same revision.
-            let decisions = with_decision(&kept.decisions, delivered, complete);
+            let decisions = with_decision(&kept.decisions, delivered, complete, &presented.values);
             check_decisions(&decisions)?;
             let values = with_older_evidence(&presented.values, &kept.values);
             return Ok(Merged::Replaced(Self {
@@ -700,7 +750,7 @@ impl AdmittedDisclosure {
                 ..fresh(presented)
             }));
         }
-        let decisions = with_decision(&kept.decisions, delivered, complete);
+        let decisions = with_decision(&kept.decisions, delivered, complete, &presented.values);
         check_decisions(&decisions)?;
         let mut values = kept.values.clone();
         for field in &presented.values {
@@ -768,16 +818,19 @@ fn check_decisions(decisions: &[UseDecision]) -> Result<(), MergeError> {
     {
         return Err(MergeError::Bounds("each use once in scope order"));
     }
-    let named = |claims: &[KeptClaim]| {
-        claims.len() <= MAX_VALUES
+    let named = |claims: &[KeptClaim], most: usize| {
+        claims.len() <= most
             && claims
                 .iter()
                 .all(|c| !c.name.is_empty() && c.name.len() <= MAX_NAME)
     };
-    if decisions
-        .iter()
-        .all(|d| d.whole_for.as_deref().is_none_or(named) && named(&d.declined))
-    {
+    if decisions.iter().all(|d| {
+        d.whole_for
+            .as_deref()
+            .is_none_or(|whole| named(whole, MAX_VALUES))
+            && named(&d.answered, MAX_ANSWERED)
+            && named(&d.declined, MAX_VALUES)
+    }) {
         Ok(())
     } else {
         Err(MergeError::Bounds("a decision outside its bounds"))

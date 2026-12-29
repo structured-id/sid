@@ -442,6 +442,7 @@ impl OAuth2Server {
             // relays another organization's presentation.
             presentation: None,
             issuer_site: None,
+            own_use: None,
         };
 
         Ok((raw_code, code))

@@ -10,6 +10,7 @@ use uuid::Uuid;
 
 use super::ProfileId;
 use super::oidc_issuer::IssuerId;
+use super::own_use::OwnUse;
 
 /// Authentication assurance level.
 ///
@@ -415,6 +416,12 @@ pub struct Session<O = ProfileId> {
     /// that created the session established it; kept through its second
     /// factor, step-up and renewal, and into the sessions granted from it.
     pub external_sign_in: Option<ExternalSignIn>,
+
+    /// For a session of the organization's own application: the claims its
+    /// authorization covered without a decision of the holder. It is relied
+    /// on only while the organization still operates the application and the
+    /// resource; none where the holder's consent decides, for good.
+    pub own_use: Option<OwnUse>,
 }
 
 /// The identity an application session's tokens carried: the issuer that
@@ -455,6 +462,7 @@ impl<O> Session<O> {
             authenticated_by: None,
             issued: None,
             external_sign_in: None,
+            own_use: None,
         }
     }
 }
@@ -494,6 +502,7 @@ impl<O> Session<O> {
             authenticated_by: None,
             issued: None,
             external_sign_in: None,
+            own_use: None,
         }
     }
 }

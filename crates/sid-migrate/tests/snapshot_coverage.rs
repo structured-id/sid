@@ -302,6 +302,7 @@ async fn installation(source: &SqliteBackend) -> Installation {
         project_id: ProjectId::SYSTEM,
         name: "Orders".into(),
         system: None,
+        operated_by_organization: false,
         revision: 0,
         created_at: now,
         updated_at: now,
@@ -447,6 +448,8 @@ async fn signed_in(source: &SqliteBackend, installation: &Installation) -> Profi
             certificate: vec![0x30, 0x00],
             chain: vec![vec![0x30, 0x01, 0x05]],
         }),
+        // And what it covers as the organization's own use.
+        own_use: Some(sid_core::models::own_use::OwnUse::try_from(1).unwrap()),
     };
     source.create_auth_code(&code, ctx()).await.unwrap();
     let session = Session::new(profile.id, None, expires);
@@ -1391,6 +1394,11 @@ async fn activity(source: &SqliteBackend, installation: &Installation, profile: 
                     decisions: vec![sid_core::models::admitted_disclosure::UseDecision {
                         scope: [0x5e; 32],
                         whole_for: None,
+                        answered: vec![sid_core::models::admitted_disclosure::KeptClaim {
+                            name: "given_name".into(),
+                            attestation: false,
+                            requires_verification: true,
+                        }],
                         declined: Vec::new(),
                     }],
                     source: Some(sid_core::models::admitted_disclosure::SourceAuthority {

@@ -62,6 +62,7 @@ pub(super) fn application_to_proto(
             Some(sid_core::models::SystemIntegration::Account) => proto::SystemIntegration::Account,
         }
         .into(),
+        operated_by_organization: app.operated_by_organization,
     }
 }
 

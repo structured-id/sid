@@ -239,6 +239,7 @@ fn client(
         project_id: sid_core::models::ProjectId::SYSTEM,
         name: "Orders web".into(),
         system: None,
+        operated_by_organization: false,
         revision: 0,
         created_at: now,
         updated_at: now,

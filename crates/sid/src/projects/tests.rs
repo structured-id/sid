@@ -175,6 +175,103 @@ pub(super) fn web_client(algorithm: v1::IdTokenSigningAlgorithm) -> ClientRoleSe
     }
 }
 
+/// An administrator states that the organization operates an application, when
+/// creating it or later; an edit that does not mention it leaves it, and
+/// repeating an older edit answers that edit's result without restoring what a
+/// later one withdrew. The installation's own integration follows its
+/// deployment. Bug prevented: a retried request bringing back consentless
+/// access an administrator had ended.
+#[tokio::test]
+async fn an_administrator_states_who_operates_an_application() {
+    use crate::test_support::operation;
+    let (projects, admin, project, storage) = installation_over(crate::test_support::keys()).await;
+    let created = projects
+        .create_application(
+            &admin,
+            operation(storage.as_ref(), "create").await,
+            CreateApplicationRequest {
+                project_id: project.clone(),
+                name: "Payroll".into(),
+                client: Some(web_client(v1::IdTokenSigningAlgorithm::Unspecified)),
+                resource: None,
+                org_id: None,
+                operated_by_organization: true,
+            },
+        )
+        .await
+        .unwrap()
+        .response
+        .application
+        .unwrap();
+    assert!(created.operated_by_organization);
+    let id: ApplicationId = wire_id(created.id.as_ref(), "id").unwrap();
+
+    let edit = |key: &'static str, name: Option<&str>, operated: Option<bool>| {
+        let request = UpdateApplicationRequest {
+            id: created.id.clone(),
+            name: name.map(Into::into),
+            operated_by_organization: operated,
+        };
+        let (projects, admin, storage) = (&projects, &admin, &storage);
+        async move {
+            let operation = operation(storage.as_ref(), key).await;
+            projects
+                .update_application(admin, operation, request)
+                .await
+                .unwrap()
+                .operated_by_organization
+        }
+    };
+    let stored = || async {
+        storage
+            .get_application(id)
+            .await
+            .unwrap()
+            .unwrap()
+            .operated_by_organization
+    };
+    assert!(edit("rename", Some("Salaries"), None).await);
+    assert!(!edit("withdraw", None, Some(false)).await);
+    assert!(edit("state", None, Some(true)).await);
+    assert!(!edit("withdraw-again", None, Some(false)).await);
+    assert!(
+        edit("state", None, Some(true)).await,
+        "the retry answers the edit it repeats"
+    );
+    assert!(!stored().await, "and changes nothing");
+
+    let system = model::Application {
+        id: ApplicationId::generate(),
+        system: Some(model::SystemIntegration::Account),
+        operated_by_organization: true,
+        ..storage.get_application(id).await.unwrap().unwrap()
+    };
+    storage
+        .create_application(
+            &system,
+            None,
+            None,
+            AuditEntry::system("test", "integration").into(),
+        )
+        .await
+        .unwrap();
+    let refused = projects
+        .update_application(
+            &admin,
+            operation(storage.as_ref(), "integration").await,
+            UpdateApplicationRequest {
+                id: Some(system.id.into()),
+                name: None,
+                operated_by_organization: Some(false),
+            },
+        )
+        .await;
+    assert!(
+        matches!(&refused, Err(ProjectError::SystemManaged { application, .. }) if *application == system.id),
+        "{refused:?}"
+    );
+}
+
 /// On a host whose provider makes no RSA key, a client role that names no
 /// algorithm agrees RS256 all the same and is refused, nothing created; one
 /// that agrees EdDSA is created with it, and an OAuth client allowed no
@@ -199,6 +296,7 @@ async fn a_client_agrees_only_an_algorithm_its_issuer_signs() {
                     admin,
                     operation(storage.as_ref(), name).await,
                     CreateApplicationRequest {
+                        operated_by_organization: false,
                         project_id: project,
                         name: name.into(),
                         client: Some(web_client(algorithm)),
@@ -247,6 +345,7 @@ async fn a_client_agrees_only_an_algorithm_its_issuer_signs() {
                 }),
                 resource: None,
                 org_id: None,
+                operated_by_organization: false,
             },
         )
         .await;
@@ -289,6 +388,7 @@ async fn a_client_agrees_only_an_algorithm_its_issuer_signs() {
             &admin,
             operation(storage.as_ref(), "default").await,
             CreateApplicationRequest {
+                operated_by_organization: false,
                 project_id: project,
                 name: "default".into(),
                 client: Some(web_client(Alg::Unspecified)),

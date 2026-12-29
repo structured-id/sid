@@ -503,6 +503,7 @@ pub async fn store_client(
         project_id: client.project_id,
         name: client.client_name.clone(),
         system: None,
+        operated_by_organization: false,
         revision: 0,
         created_at: client.created_at,
         updated_at: client.created_at,

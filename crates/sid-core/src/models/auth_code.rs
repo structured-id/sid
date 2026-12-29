@@ -8,6 +8,7 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
+use super::own_use::OwnUse;
 use super::site_enrollment::SiteEnrollment;
 use super::{GrantAuthentication, ProfileId, ResourceId, SessionId};
 
@@ -91,6 +92,10 @@ pub struct AuthorizationCode<O = ProfileId> {
     /// grants nothing.
     #[serde(default)]
     pub issuer_site: Option<SiteEnrollment>,
+
+    /// What the session this code redeems into may read as own use of the
+    /// organization's application; none where the holder's consent decides.
+    pub own_use: Option<OwnUse>,
 }
 
 /// Outcome of redeeming an authorization code in storage.
@@ -151,6 +156,11 @@ impl<O> ExchangedCode<O> {
     /// How the user authenticated in the session that authorized the code.
     pub fn authentication(&self) -> &GrantAuthentication {
         &self.inner.authentication
+    }
+
+    /// What the authorization covered as own use, if it did.
+    pub fn own_use(&self) -> Option<OwnUse> {
+        self.inner.own_use
     }
 
     /// The holder's proof made for this code's sign-in, if one was.

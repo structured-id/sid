@@ -48,6 +48,7 @@ impl MockStorage {
                 project_id,
                 name: "app".into(),
                 system: None,
+                operated_by_organization: false,
                 revision: 0,
                 created_at: now,
                 updated_at: now,
@@ -1300,6 +1301,13 @@ impl sid_plugin::StorageBackend for MockStorage {
         &self,
         _: &OAuth2Client,
         _audit: MutationContext,
+    ) -> Result<bool> {
+        unimplemented!()
+    }
+    async fn update_client_ending_own_operation(
+        &self,
+        _: &OAuth2Client,
+        _: MutationContext,
     ) -> Result<bool> {
         unimplemented!()
     }

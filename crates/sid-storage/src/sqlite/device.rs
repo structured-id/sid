@@ -49,6 +49,7 @@ fn row_to_device_auth(row: &sqlx::sqlite::SqliteRow) -> SidResult<DeviceAuthoriz
         last_polled_at: dt_col_opt(row, "last_polled_at")?,
         redeemed_session_id: col(row, "redeemed_session_id")?,
         authorized_with: approval_col(row)?,
+        own_use: super::session::own_use_col(row)?,
     })
 }
 
@@ -317,8 +318,8 @@ impl SqliteBackend {
                 scope, status, authorized_by, project_id, interval_secs, created_at, expires_at,
                 authorized_at, last_polled_at, redeemed_session_id, resource_id,
                 authorizing_session_id, authenticated_at, amr, assurance_level, elevation_level,
-                elevation_until, external_sign_in)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                elevation_until, external_sign_in, own_use)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(code.id.0)
         .bind(&code.client_id)
@@ -335,7 +336,8 @@ impl SqliteBackend {
         .bind(fmt_dt_opt(code.last_polled_at))
         .bind(code.redeemed_session_id)
         .bind(code.resource);
-        let insert = bind_approval(insert, code.authorized_with.as_ref());
+        let insert = bind_approval(insert, code.authorized_with.as_ref())
+            .bind(code.own_use.map(|own| own.stored()));
         insert
             .execute(&mut *tx)
             .await
@@ -387,29 +389,33 @@ impl SqliteBackend {
         audit: MutationContext,
     ) -> SidResult<bool> {
         let now = fmt_dt(&jiff::Timestamp::now());
-        let (status, authorized_by, authorized_at, authentication) = match &decision {
+        let (status, authorized_by, authorized_at, authentication, own_use) = match &decision {
             DeviceAuthDecision::Authorize {
                 profile,
                 authentication,
+                own_use,
             } => (
                 "authorized",
                 Some(*profile),
                 Some(now.clone()),
                 Some(authentication),
+                *own_use,
             ),
-            DeviceAuthDecision::Deny => ("denied", None, None, None),
+            DeviceAuthDecision::Deny => ("denied", None, None, None, None),
         };
         let mut tx = self.begin_write().await?;
         let update = sqlx::query(
             "UPDATE device_authorization_codes SET status = ?, authorized_by = ?, authorized_at = ?,
                 authorizing_session_id = ?, authenticated_at = ?, amr = ?, assurance_level = ?,
-                elevation_level = ?, elevation_until = ?, external_sign_in = ?
+                elevation_level = ?, elevation_until = ?, external_sign_in = ?,
+                own_use = ?
              WHERE id = ? AND status = 'pending' AND expires_at > ?",
         )
         .bind(status)
         .bind(authorized_by)
         .bind(authorized_at);
         let decided = bind_approval(update, authentication)
+            .bind(own_use.map(|own| own.stored()))
             .bind(id.0)
             .bind(&now)
             .execute(&mut *tx)

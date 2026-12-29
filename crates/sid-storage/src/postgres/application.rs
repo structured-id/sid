@@ -53,8 +53,9 @@ impl PostgresBackend {
     ) -> SidResult<()> {
         sqlx::query(
             "INSERT INTO applications
-                 (id, project_id, name, revision, created_at, updated_at, system_integration)
-             VALUES ($1, $2, $3, $4, $5, $6, $7)",
+                 (id, project_id, name, revision, created_at, updated_at, system_integration,
+                  operated_by_organization)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
         )
         .bind(app.id)
         .bind(app.project_id)
@@ -63,6 +64,7 @@ impl PostgresBackend {
         .bind(app.created_at.pg())
         .bind(app.updated_at.pg())
         .bind(app.system.map(SystemIntegration::as_str))
+        .bind(app.operated_by_organization)
         .execute(&mut **tx)
         .await
         .map_err(|e| insert_error("application", e))?;
@@ -182,7 +184,8 @@ impl PostgresBackend {
     ) -> SidResult<bool> {
         let mut tx = self.begin().await?;
         let written = sqlx::query(
-            "UPDATE applications SET name = $2, updated_at = $3, revision = revision + 1
+            "UPDATE applications SET name = $2, updated_at = $3,
+                 operated_by_organization = $7, revision = revision + 1
              WHERE id = $1 AND revision = $4 AND project_id = $5 AND created_at = $6",
         )
         .bind(app.id)
@@ -191,6 +194,7 @@ impl PostgresBackend {
         .bind(revision(app.revision, "application")?)
         .bind(app.project_id)
         .bind(app.created_at.pg())
+        .bind(app.operated_by_organization)
         .execute(&mut *tx)
         .await
         .map_err(failed("update application"))?
@@ -199,6 +203,32 @@ impl PostgresBackend {
             return Ok(false);
         }
         Self::audit_in_tx(&mut tx, &format!("application:{}", app.id), ctx).await?;
+        Self::commit(tx).await?;
+        Ok(true)
+    }
+
+    pub(super) async fn update_client_ending_own_operation_impl(
+        &self,
+        client: &OAuth2Client,
+        ctx: MutationContext,
+    ) -> SidResult<bool> {
+        let mut tx = self.begin().await?;
+        // The application first, in the order its deletion takes the rows.
+        sqlx::query(
+            "UPDATE applications SET operated_by_organization = false, updated_at = $2,
+                 revision = revision + 1
+             WHERE id = $1 AND operated_by_organization",
+        )
+        .bind(client.application_id)
+        .bind(jiff::Timestamp::now().pg())
+        .execute(&mut *tx)
+        .await
+        .map_err(failed("end own operation"))?;
+        if !Self::write_oauth2_client_in_tx(&mut tx, client, super::OAUTH2_CLIENT_UPDATE).await? {
+            return Ok(false);
+        }
+        let resource = format!("oauth2_client:{}", client.client_id);
+        Self::audit_in_tx(&mut tx, &resource, ctx).await?;
         Self::commit(tx).await?;
         Ok(true)
     }

@@ -28,6 +28,11 @@ pub struct Application {
     /// provisions and keeps; `None` for an administrator's application.
     #[serde(default)]
     pub system: Option<SystemIntegration>,
+    /// Whether the installation's organization itself operates this
+    /// application, as its administrator or trusted provisioning declared.
+    /// False for an outside application and wherever nothing was declared:
+    /// membership in a project or organization never implies it.
+    pub operated_by_organization: bool,
     /// Stored revision: 0 for a new application, moved on by every update.
     pub revision: u64,
     pub created_at: Timestamp,

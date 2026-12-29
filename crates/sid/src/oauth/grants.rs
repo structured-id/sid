@@ -180,12 +180,13 @@ impl GrantHost for ProfileGrant<'_> {
         profile: &Profile,
         issuer: &OidcIssuer,
         client: &OAuth2Client,
+        target: &Target,
         scopes: &[String],
-        continuing: Option<&sid_core::models::IssuedSubject>,
+        session: &sid_core::models::Session,
     ) -> Result<AccountClaims, OAuthError> {
         // Before anything else is read: a continued session whose subject no
         // longer stands gets nothing.
-        let sub = match continuing {
+        let sub = match &session.issued {
             None => self.oauth.subject_for(issuer, profile, client).await?,
             Some(issued) => {
                 self.oauth
@@ -202,18 +203,26 @@ impl GrantHost for ProfileGrant<'_> {
                 .list_profile_metadata(profile.id)
                 .await
                 .map_err(|e| internal("token claims", e))?;
-            // The holder's approved disclosure to this client: a mapping
-            // takes a holder field from here only, never the current Profile.
-            // Read only when a mapping consumes such a field.
+            // What is released to this client: a mapping takes a holder
+            // field from here only. Read only when a mapping consumes such
+            // a field.
             let disclosed = if sid_authn::claim_mapping::reads_holder_fields(&client.claim_mappings)
             {
+                let own = match session.own_use {
+                    Some(own)
+                        if self
+                            .oauth
+                            .organization_operates(issuer, client, target)
+                            .await? =>
+                    {
+                        Some((own, target.resource_id()))
+                    }
+                    _ => None,
+                };
                 self.oauth
-                    .held_disclosure(profile.id, &client.client_id)
+                    .released_claims(profile.id, &client.client_id, own)
                     .await
                     .map_err(|e| internal("token claims", e))?
-                    .filter(|c| c.status.is_active())
-                    .map(|c| c.grants)
-                    .unwrap_or_default()
             } else {
                 Vec::new()
             };
@@ -245,10 +254,14 @@ impl GrantHost for ProfileGrant<'_> {
 
     async fn admit(
         &self,
+        issuer: &OidcIssuer,
         client: &OAuth2Client,
+        target: &Target,
         session: &sid_core::models::Session,
     ) -> Result<Option<sid_core::models::ActorFence>, OAuthError> {
-        self.oauth.admitted_grant(client, session).await
+        self.oauth
+            .admitted_grant(issuer, client, target, session)
+            .await
     }
 
     async fn signer(&self, issuer: &OidcIssuer) -> Result<Arc<IssuerSigner>, OAuthError> {
@@ -268,12 +281,31 @@ impl OAuth {
     /// Whether the login requirements in force for `client`, with the
     /// account protection `session`'s owner has now, still admit the
     /// authentication `session` reports: their fence, which the issuance
-    /// commits under, or `invalid_grant` once they ask for more.
+    /// commits under, or `invalid_grant` once they ask for more. So it is for
+    /// a session authorized as the organization's own use once the
+    /// organization no longer operates the application or `target`'s, unless
+    /// the holder's own consent covers the same grant.
     async fn admitted_grant(
         &self,
+        issuer: &OidcIssuer,
         client: &OAuth2Client,
+        target: &Target,
         session: &sid_core::models::Session,
     ) -> Result<Option<sid_core::models::ActorFence>, OAuthError> {
+        if session.own_use.is_some()
+            && !self.organization_operates(issuer, client, target).await?
+            && !self
+                .storage
+                .get_consent_by_client(session.profile_id, &client.client_id)
+                .await?
+                .is_some_and(|c| c.covers(target.resource_id(), &session.scopes, &[]))
+        {
+            info!(client = %client.client_id, "Grant of an application the organization no longer operates");
+            return Err(OAuthError::token(
+                TokenError::InvalidGrant,
+                "the application needs the user's consent now",
+            ));
+        }
         let requirements = self
             .login_requirements(Some(&client.client_id))
             .await?
@@ -805,7 +837,10 @@ impl OAuth {
             .split_whitespace()
             .map(String::from)
             .collect();
-        let fence = self.admitted_grant(&client, &session).await?;
+        session.own_use = code.own_use;
+        let fence = self
+            .admitted_grant(&issuer, &client, &target, &session)
+            .await?;
         let sub = self.subject_for(&issuer, &profile, &client).await?;
         // The session keeps who its tokens name the user as, for the logout
         // it owes this client when it ends.

@@ -876,6 +876,17 @@ pub trait StorageBackend:
         ctx: MutationContext,
     ) -> Result<bool>;
 
+    /// `update_oauth2_client` for a change that hands the client's delivery
+    /// to an address the organization never confirmed: in the same
+    /// transaction the client's application stops being operated by the
+    /// organization, moving the application's revision on when it was. One
+    /// that was not operated is left as it is.
+    async fn update_client_ending_own_operation(
+        &self,
+        client: &OAuth2Client,
+        ctx: MutationContext,
+    ) -> Result<bool>;
+
     /// Add `client` as the client role of its stored application. An
     /// existing `client_id`, or an application that already has a client
     /// role, is `Error::Conflict` and nothing is written, so a new
@@ -934,10 +945,10 @@ pub trait StorageBackend:
         limit: u64,
     ) -> Result<Vec<sid_core::models::Application>>;
 
-    /// Store `app`'s name over the stored application while that is still at
-    /// `app.revision`, moving the revision on. Project and creation time
-    /// never change. False when it did not apply: deleted or changed since
-    /// it was read.
+    /// Store `app`'s name and whether the organization operates it over the
+    /// stored application while that is still at `app.revision`, moving the
+    /// revision on. Project and creation time never change. False when it did
+    /// not apply: deleted or changed since it was read.
     async fn update_application(
         &self,
         app: &sid_core::models::Application,

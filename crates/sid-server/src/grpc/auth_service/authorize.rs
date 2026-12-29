@@ -74,7 +74,8 @@ pub(super) fn authorization_refusal(e: AuthorizationError) -> Status {
             "the user's consent to this request is required",
         )),
         E::PolicyChanged => policy_changed(),
-        E::SessionEnded => session_ended(),
+        // A fresh entry brings what the application requires: sign in again.
+        E::SessionEnded | E::EntryLacksClaim(_) => session_ended(),
         E::NotWaiting => sid_infra::grpc_error::refuse::invalid_field(
             "authorization_request",
             "not an authorization request this issuer is waiting to complete",

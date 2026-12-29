@@ -5133,6 +5133,15 @@ impl StorageBackend for PostgresBackend {
             .await
     }
 
+    async fn update_client_ending_own_operation(
+        &self,
+        client: &OAuth2Client,
+        ctx: MutationContext,
+    ) -> SidResult<bool> {
+        self.update_client_ending_own_operation_impl(client, ctx)
+            .await
+    }
+
     async fn create_oauth2_client(
         &self,
         client: &OAuth2Client,

@@ -19,24 +19,21 @@ fn transformed(source: &str, target: &str, transform: ClaimTransform) -> ClaimMa
     }
 }
 
-/// A grant of `name` with its approved `value`.
-fn grant(name: &str, value: &str, verified: Option<bool>) -> ClaimGrant {
-    let mut grant = ClaimGrant::new(
-        sid_core::models::ConsentId::new(),
-        name,
-        ClaimType::Data,
-        sid_core::models::ConsentMode::Static,
-    );
-    grant.disclosed = Some(sid_core::models::DisclosedValue {
-        value: value.into(),
-        verified,
-    });
-    grant
+/// `name` released with `value`.
+fn grant(name: &str, value: &str, verified: Option<bool>) -> ReleasedClaim {
+    ReleasedClaim {
+        claim_name: name.into(),
+        claim_type: ClaimType::Data,
+        disclosed: sid_core::models::DisclosedValue {
+            value: value.into(),
+            verified,
+        },
+    }
 }
 
 /// The holder shared these values with the client: a verified email, the
 /// username and the names.
-fn approved() -> Vec<ClaimGrant> {
+fn approved() -> Vec<ReleasedClaim> {
     vec![
         grant("email", "alice@sid.example.com", Some(true)),
         grant("preferred_username", "alice@sid.example.com", None),

@@ -95,6 +95,7 @@ fn test_validate_poll_authorized() {
             elevation: None,
             external_sign_in: None,
         },
+        None,
     );
     assert!(validate_poll(&auth).is_ok());
 }

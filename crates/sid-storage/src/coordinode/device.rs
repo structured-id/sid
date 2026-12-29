@@ -44,7 +44,8 @@ const AUTH: &str = "c.id AS id, c.client_id AS client_id,
     c.authorizing_session_id AS authorizing_session_id,
     c.authenticated_at AS authenticated_at, c.amr AS amr,
     c.assurance_level AS assurance_level, c.elevation_level AS elevation_level,
-    c.elevation_until AS elevation_until, c.external_sign_in AS external_sign_in";
+    c.elevation_until AS elevation_until, c.external_sign_in AS external_sign_in,
+    c.own_use AS own_use";
 
 /// RFC 8628 §3.5: each slow_down adds 5 seconds to the polling interval.
 const SLOW_DOWN_STEP_SECS: i32 = 5;
@@ -275,6 +276,7 @@ fn auth(tx: &Statements<'_>, row: &Row) -> SidResult<DeviceAuthorizationCode> {
         last_polled_at: get_opt_time(row, "last_polled_at")?,
         redeemed_session_id,
         authorized_with: super::session::opt_grant_authentication(row)?,
+        own_use: super::session::own_use(row)?,
     })
 }
 
@@ -792,11 +794,12 @@ impl CoordinodeBackend {
                     authorizing_session_id: $authorizing, authenticated_at: $authenticated_at,
                     amr: $amr, assurance_level: $assurance_level,
                     elevation_level: $elevation_level, elevation_until: $elevation_until,
-                    external_sign_in: $external_sign_in})",
+                    external_sign_in: $external_sign_in, own_use: $own_use})",
                 super::session::grant_authentication_params(
                     Params::default(),
                     c.authorized_with.as_ref(),
                 )?
+                .with("own_use", super::session::own_use_value(c.own_use))
                 .with("id", uuid(&c.id.0))
                 .with("client_id", Value::String(c.client_id.clone()))
                 .with(
@@ -883,17 +886,19 @@ impl CoordinodeBackend {
             if !pending {
                 return Ok(Decision::Abandon(false));
             }
-            let (status, by, at, authentication) = match &decision {
+            let (status, by, at, authentication, own_use) = match &decision {
                 DeviceAuthDecision::Authorize {
                     profile,
                     authentication,
+                    own_use,
                 } => (
                     "authorized",
                     bin(profile.as_bytes()),
                     time(now),
                     Some(authentication),
+                    *own_use,
                 ),
-                DeviceAuthDecision::Deny => ("denied", Value::Null, Value::Null, None),
+                DeviceAuthDecision::Deny => ("denied", Value::Null, Value::Null, None, None),
             };
             tx.run(
                 "MATCH (c:SidDeviceAuth) WHERE c.id = $id AND c.status = 'pending'
@@ -903,9 +908,10 @@ impl CoordinodeBackend {
                      c.assurance_level = $assurance_level,
                      c.elevation_level = $elevation_level,
                      c.elevation_until = $elevation_until,
-                     c.external_sign_in = $external_sign_in",
+                     c.external_sign_in = $external_sign_in, c.own_use = $own_use",
                 super::session::grant_authentication_params(
                     Params::default()
+                        .with("own_use", super::session::own_use_value(own_use))
                         .with("id", uuid(&id.0))
                         .with("status", Value::String(status.into()))
                         .with("by", by)

@@ -362,6 +362,9 @@ CREATE TABLE IF NOT EXISTS sessions (
     issued_sub        BLOB CHECK (length(issued_sub) = 16),
     -- Another identity provider that signed the user in, if one did.
     external_sign_in  TEXT CHECK (external_sign_in IN ('upstream', 'federated')),
+    -- The claims a sign-in to the organization's own application covered, a
+    -- bit each; NULL where the user's consent decides.
+    own_use           INTEGER CHECK (own_use IS NULL OR (own_use >= 0 AND client_id IS NOT NULL)),
     CHECK ((elevation_level IS NULL AND elevation_until IS NULL)
         OR (elevation_level IN ('elevated', 'critical') AND elevation_until IS NOT NULL)),
     CHECK ((issuer_id IS NULL AND issued_sub IS NULL)
@@ -542,7 +545,9 @@ CREATE TABLE IF NOT EXISTS applications (
     name        TEXT NOT NULL,
     -- The installation's own integration this is; each exists at most once.
     system_integration TEXT UNIQUE,
-    revision    INTEGER NOT NULL DEFAULT 0 CHECK (revision >= 0),
+    -- Whether the installation's organization operates it, as declared.
+    operated_by_organization INTEGER NOT NULL CHECK (operated_by_organization IN (0, 1)),
+    revision   INTEGER NOT NULL DEFAULT 0 CHECK (revision >= 0),
     created_at  TEXT NOT NULL,
     updated_at  TEXT NOT NULL,
     -- Target of the composite key below: a role's project is its application's.
@@ -768,6 +773,8 @@ CREATE TABLE IF NOT EXISTS authorization_codes (
     issuer_site_certificate BLOB,
     issuer_site_chain BLOB,
     external_sign_in TEXT CHECK (external_sign_in IN ('upstream', 'federated')),
+    -- As sessions.own_use, for the session the code redeems into.
+    own_use         INTEGER CHECK (own_use >= 0),
     CHECK ((issuer_site_certificate IS NULL) = (issuer_site_chain IS NULL)),
     CHECK ((elevation_level IS NULL AND elevation_until IS NULL)
         OR (elevation_level IN ('elevated', 'critical') AND elevation_until IS NOT NULL))
@@ -1452,6 +1459,9 @@ CREATE TABLE IF NOT EXISTS device_authorization_codes (
     elevation_level   TEXT,
     elevation_until   TEXT,
     external_sign_in  TEXT CHECK (external_sign_in IN ('upstream', 'federated')),
+    -- As sessions.own_use, decided with the approval.
+    own_use           INTEGER
+                          CHECK (own_use IS NULL OR (own_use >= 0 AND authorizing_session_id IS NOT NULL)),
     CHECK ((authorizing_session_id IS NULL AND authenticated_at IS NULL AND amr IS NULL
             AND assurance_level IS NULL AND elevation_level IS NULL
             AND external_sign_in IS NULL)

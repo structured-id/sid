@@ -629,6 +629,141 @@ async fn a_sources_confirmation_is_kept_with_what_it_confirms() {
     }
 }
 
+// The organization's own application reads, of whoever another authority
+// holds, what the signed answer of the entry for it brought, in the form it
+// asked: a Personal Profile, and A's Corporate Profile through the platform
+// and through A itself. Another application of the installation reads none of
+// it. Bug prevented: an answer verified at the entry that the application
+// still asks consent for or never sees, a confirmation turning into the
+// address, or one application's answer released to the next.
+#[tokio::test]
+async fn an_own_application_reads_the_signed_answer_of_its_entry() {
+    use sid_core::models::consent::{ClaimType, claim_values};
+    use sid_core::models::own_use::OwnUse;
+    use sid_crypto::profile_tree::field_leaf;
+    use sid_fed::field_attestation::{FieldAttestation, FieldSource};
+    use sid_fed::test_support::{attested, corporate_at, disclosed, personal_at};
+
+    let a = org(0);
+    let subject = binding(0);
+    let (salt, name) = ([0x5a; 32], "Alice");
+    // The snapshot the fixtures' passports of this Binding certify.
+    let mut leaves: [[u8; 32]; 16] =
+        std::array::from_fn(|index| [u8::try_from(index).unwrap() * 0x11; 32]);
+    leaves[1] = field_leaf("v1", "email", &salt, b"alice@sid.example.com");
+    leaves[2] = field_leaf("v1", "given_name", &salt, name.as_bytes());
+    let tree = sid_fed::test_support::Tree::new(&leaves);
+
+    let application = use_scope("own-application", Some("resource"));
+    let requests = [
+        ClaimRequest::optional("given_name", ClaimType::Data),
+        ClaimRequest::optional("email", ClaimType::Attestation),
+    ];
+    let scopes = ["openid", "profile", "email"].map(str::to_owned);
+    for source in [FieldSource::Platform, FieldSource::Organization(a.into())] {
+        let i = installed(ConnectionOwner::Administration, None).await;
+        i.settings(true, true, &[a]).await;
+        i.status(a, 1, &[]).await;
+        let mut routes = vec![i.connection.clone()];
+        let issued = match source {
+            FieldSource::Platform => personal_at(subject, i.organization(), tree.root()),
+            FieldSource::Organization(org) => {
+                let handle = EntryHandle::generate();
+                let direct = EntryConnection {
+                    handle,
+                    issuer: "https://a.sid.example.com/i/0123456789abcdef0123456789abcdef".into(),
+                    source: Some(a),
+                    callback: format!(
+                        "{}/auth/federation/{handle}/callback",
+                        i.issuer.canonical_url
+                    ),
+                    ..i.connection.clone()
+                };
+                i.storage
+                    .create_entry_connection(&direct, audit())
+                    .await
+                    .unwrap();
+                routes.push(direct);
+                corporate_at(org, subject, i.organization(), tree.root())
+            }
+        };
+        let confirmed = FieldAttestation {
+            source,
+            name: "email".into(),
+            schema_version: "v1".into(),
+            commitment: leaves[1],
+            method: "email_code".into(),
+            assurance_level: "basic".into(),
+            verified_at: Timestamp::now().as_second() - 3600,
+            valid_until: None,
+        };
+        for connection in &routes {
+            let jws = issued.presentation_attesting(
+                CHALLENGE,
+                &connection.callback,
+                (
+                    serde_json::json!({
+                        "given_name": disclosed(&tree, "v1", name, &salt, 2, &leaves[2]),
+                    }),
+                    serde_json::json!({ "email": attested(&confirmed, Some((&tree, 1))) }),
+                ),
+                serde_json::json!({ "revision": 1, "complete": false }),
+            );
+            let admitted = admit(
+                i.storage.as_ref(),
+                &i.recipient,
+                i.issuer.recipient_org,
+                connection,
+                subject,
+                Pending {
+                    presentation: Some(&jws),
+                    issuer_site: None,
+                    challenge: CHALLENGE,
+                    verifier_context: &connection.callback,
+                    claims: &requests,
+                    condition: None,
+                    use_scope: Some(application),
+                },
+                SystemTime::now(),
+            )
+            .await
+            .unwrap();
+            let reference = admitted.record.profile.id;
+            keep_disclosure(
+                i.storage.as_ref(),
+                reference,
+                &admitted.presented().unwrap(),
+            )
+            .await
+            .unwrap();
+
+            let profile = i.storage.get_profile(reference).await.unwrap().unwrap();
+            let kept = i.storage.admitted_disclosure(reference).await.unwrap();
+            let values = claim_values(&profile, None, None, kept.as_ref(), Timestamp::now());
+            let released = |scope| {
+                let own = OwnUse::of(&requests, &scopes, &values, scope).unwrap();
+                own.released(&values, scope)
+                    .into_iter()
+                    .map(|claim| {
+                        let answer = claim.disclosed;
+                        (claim.claim_name, answer.value, answer.verified)
+                    })
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(
+                released(application),
+                [
+                    ("given_name".to_owned(), name.to_owned(), None),
+                    ("email".to_owned(), String::new(), Some(true)),
+                ],
+                "{source:?} through {}",
+                connection.issuer
+            );
+            assert_eq!(released(use_scope("another", Some("resource"))), []);
+        }
+    }
+}
+
 // What an admitted outside identity discloses is kept with its local
 // reference only once its sign-in committed, then follows the holder's
 // decisions: admitting alone keeps nothing; a whole set of revision 1 is
