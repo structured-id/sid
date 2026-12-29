@@ -1182,6 +1182,19 @@ impl SecondFactors {
         request: CompleteStepUpRequest,
         client_ip: Option<std::net::IpAddr>,
     ) -> Result<StepUpCompleted, SecondFactorError> {
+        // The registration a verified, kept proof leaves as the one next step
+        // is named, never skipped.
+        let register_next = || {
+            SecondFactorError::StepUpRequired(Unmet {
+                passkey_enrollment: true,
+                ..Unmet::default()
+            })
+        };
+        // A repeat after a lost answer gets that step again: no proof is
+        // judged, counted or spent a second time.
+        if sign_in.may_register_passkey(login_policy, &pending).await? {
+            return Err(register_next());
+        }
         let (amr_methods, level, spend) = Self::judged_within_budget(
             sign_in,
             pending.profile_id,
@@ -1201,14 +1214,7 @@ impl SecondFactors {
             .await?
         {
             PendingOutcome::SignedIn(signed_in) => signed_in,
-            // The proof is kept with the context; the registration it still
-            // owes is named, never skipped.
-            PendingOutcome::RegisterPasskey => {
-                return Err(SecondFactorError::StepUpRequired(Unmet {
-                    passkey_enrollment: true,
-                    ..Unmet::default()
-                }));
-            }
+            PendingOutcome::RegisterPasskey => return Err(register_next()),
         };
         self.step_up_completed(sign_in, signed_in).await
     }

@@ -1532,12 +1532,7 @@ impl MockStorageInner {
                 ));
             }
             (_, Some((fence, kept))) => {
-                let current = fence.profile == session.profile_id
-                    && self.claims(fence.principal).any(|p| {
-                        p.assigned_profile_id == Some(session.profile_id)
-                            && p.assignment_revision == fence.revision
-                    });
-                if !current {
+                if fence.profile != session.profile_id || !self.assignment_stands(&fence) {
                     return Err(sid_core::Error::Fenced(
                         "the assignment the sign-in resolved changed before its session".into(),
                     ));
@@ -8376,6 +8371,20 @@ impl MockStorageInner {
     /// mutation's own change: a keyed command already completed commits
     /// nothing.
     fn owe(&mut self, ctx: &MutationContext) -> SidResult<()> {
+        use sid_core::models::ActorFence;
+        if let Some(
+            ActorFence::Assignment(assignment)
+            | ActorFence::Session {
+                assignment: Some(assignment),
+                ..
+            },
+        ) = &ctx.fence
+            && !self.assignment_stands(assignment)
+        {
+            return Err(sid_core::Error::Fenced(
+                "the assignment the holder acted by changed".into(),
+            ));
+        }
         self.complete(ctx)?;
         if let Some(spend) = &ctx.spend {
             self.check_spend(spend)?;
@@ -8393,6 +8402,13 @@ impl MockStorageInner {
             self.enqueue(owed)?;
         }
         Ok(())
+    }
+
+    /// Whether `fence` is still its principal's assignment.
+    fn assignment_stands(&self, fence: &sid_core::models::PrincipalAssignmentFence) -> bool {
+        self.claims(fence.principal).any(|p| {
+            p.assigned_profile_id == Some(fence.profile) && p.assignment_revision == fence.revision
+        })
     }
 
     /// Refuse a spend whose credential is no longer active and as read.

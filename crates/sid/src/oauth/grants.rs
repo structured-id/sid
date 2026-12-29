@@ -310,7 +310,7 @@ impl OAuth {
             .login_requirements(Some(&client.client_id))
             .await?
             .with_client(client, None)
-            .for_account(self.storage.as_ref(), session.profile_id)
+            .for_profile(self.storage.as_ref(), session.profile_id)
             .await?;
         match requirements.decide(session, Timestamp::now()) {
             sid_authn::login_policy::LoginDecision::Allow { .. } => Ok(requirements.fence),

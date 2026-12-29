@@ -52,29 +52,38 @@ fn a_required_passkey_is_owed_until_the_account_holds_one() {
     assert!(unmet.only_enrollment());
 }
 
-/// What is tested: a sign-in another issuer's evidence admitted owes no
-/// passkey registration here: the recipient gets the result of the admitted
-/// sign-in, and the source account registers no key at it. Its methods and
-/// level are still required. Bug prevented: an own Profile's federated
-/// return refused under a policy requiring a passkey, with no step that
-/// could meet it.
-#[test]
-fn an_admitted_sign_in_owes_no_passkey_registration() {
+/// What is tested: of two sign-ins another issuer's evidence admitted, the
+/// one of a received identity owes no passkey registration here, and the one
+/// of an own Profile does; the methods are required of both. Bug prevented:
+/// the requirement dropped by the way in, so an own Profile got a full
+/// session without the passkey its policy asks.
+#[tokio::test]
+async fn the_account_decides_whether_an_admitted_sign_in_owes_a_passkey() {
+    use sid_core::models::{AuditEntry, MutationContext, Profile, ProfileType};
+    use sid_plugin::StorageBackend as _;
+    let storage = sid_storage::sqlite::SqliteBackend::new_in_memory()
+        .await
+        .unwrap();
+    let ctx = || -> MutationContext { AuditEntry::system("test", "login_policy").into() };
     let mut r = requirements(AuthLevel::Basic, EnforcementMode::Hard);
     r.passkey_enrollment = true;
+    r.required_amr.insert("otp".to_string());
     let mut admitted = session(AuthLevel::Basic, &["pwd"], SignedDuration::ZERO);
     admitted.external_sign_in = Some(sid_core::models::ExternalSignIn::Federated);
-    let decision = r.decide(&admitted, Timestamp::now());
-    assert!(
-        matches!(decision, LoginDecision::Allow { .. }),
-        "{decision:?}"
-    );
-    r.required_amr.insert("otp".to_string());
-    let LoginDecision::StepUp(unmet) = r.decide(&admitted, Timestamp::now()) else {
-        panic!("the admitted sign-in still owes its methods");
-    };
-    assert_eq!(unmet.amr, ["otp"]);
-    assert!(!unmet.passkey_enrollment);
+    for (kind, owes) in [
+        (ProfileType::Federated, false),
+        (ProfileType::Corporate, true),
+    ] {
+        let mut profile = Profile::new(owes.then_some("own"));
+        profile.profile_type = kind;
+        storage.create_profile(&profile, ctx()).await.unwrap();
+        let of_account = r.clone().for_profile(&storage, profile.id).await.unwrap();
+        let LoginDecision::StepUp(unmet) = of_account.decide(&admitted, Timestamp::now()) else {
+            panic!("{kind}: the admitted sign-in still owes its methods");
+        };
+        assert_eq!(unmet.amr, ["otp"], "{kind}");
+        assert_eq!(unmet.passkey_enrollment, owes, "{kind}");
+    }
 }
 
 /// What is tested: the account's active passkey meets the enrollment

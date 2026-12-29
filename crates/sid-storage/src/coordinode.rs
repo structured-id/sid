@@ -287,7 +287,13 @@ fn finalize(tx: &Statements<'_>, chain: &str, ctx: MutationContext) -> SidResult
             session,
             profile,
             fresh_until,
-        }) => session::check_fence(tx, session, profile, fresh_until)?,
+            assignment,
+        }) => {
+            session::check_fence(tx, session, profile, fresh_until)?;
+            if let Some(assignment) = assignment {
+                principal::check_fence(tx, &assignment)?;
+            }
+        }
         Some(sid_core::models::ActorFence::Assignment(assignment)) => {
             principal::check_fence(tx, &assignment)?
         }

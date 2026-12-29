@@ -451,7 +451,11 @@ impl Passkeys {
             // and the account with the passkey asks its first assertion next:
             // the passkey is bound alone, under the proof the decision read
             // as a condition of the write, and the step-up is the answer.
-            RegistrationCompletion::BindAlone { condition, unmet } => {
+            RegistrationCompletion::BindAlone {
+                condition,
+                assignment,
+                unmet,
+            } => {
                 self.store_passkey(
                     sign_in,
                     &passkey,
@@ -460,6 +464,7 @@ impl Passkeys {
                         session: pending.id,
                         profile: pending.profile_id,
                         fresh_until: None,
+                        assignment,
                     }),
                     condition,
                 )

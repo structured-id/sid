@@ -953,6 +953,22 @@ async fn owed_step_up_answered<H: PendingSignInHost>(
         || crate::sign_in_security::answers_anomaly_step_up(proved.assurance_level))
 }
 
+/// Whether the one next step of a sign-in not kept yet is registering the
+/// passkey its account owes: `first`, its authentication, meets everything
+/// else, and no anomaly rule asks a second factor first
+/// (`requires_anomaly_step_up`). [`may_register_passkey`] decides the same
+/// for a kept one, with what it has proved since.
+pub fn registration_comes_next<O>(
+    requirements: &LoginRequirements,
+    first: &Session<O>,
+    requires_anomaly_step_up: bool,
+    now: Timestamp,
+) -> bool {
+    only_registration_left(requirements, first, now)
+        && (!requires_anomaly_step_up
+            || crate::sign_in_security::answers_anomaly_step_up(first.assurance_level))
+}
+
 /// The step-up an anomaly rule's step-up still owed asks: a second factor.
 fn owed_step_up() -> crate::login_policy::Unmet {
     crate::login_policy::Unmet {
@@ -1013,9 +1029,11 @@ pub enum RegistrationCompletion {
     /// What the context proved meets everything but the registration, and
     /// the account holding the given passkey asks its first assertion next
     /// (`unmet`): the passkey is bound alone, while `condition`, the proof it
-    /// rests on as this decision read it, still holds at the write.
+    /// rests on as this decision read it, and `assignment`, by which an
+    /// admitted return resolved the account, still hold at the write.
     BindAlone {
         condition: Option<sid_core::models::CredentialSpend>,
+        assignment: Option<PrincipalAssignmentFence>,
         unmet: Unmet,
     },
 }
@@ -1068,17 +1086,18 @@ pub async fn complete_registration<H: PendingSignInHost>(
             if !first_key {
                 return Err(PendingError::StepUp(unmet).into());
             }
-            let condition = match spend {
-                Some(kept) => Some(kept.spend),
-                None => match first_factor_fence(host, &pending).await? {
-                    Some(FirstFactorFence::Credential(fence)) => {
-                        Some(FactorSpend::still_held(fence).spend)
-                    }
-                    Some(FirstFactorFence::UpstreamLink(_) | FirstFactorFence::Assignment(_))
-                    | None => None,
-                },
+            let (first, assignment) = match first_factor_fence(host, &pending).await? {
+                Some(FirstFactorFence::Credential(fence)) => {
+                    (Some(FactorSpend::still_held(fence).spend), None)
+                }
+                Some(FirstFactorFence::Assignment(assignment)) => (None, Some(assignment)),
+                Some(FirstFactorFence::UpstreamLink(_)) | None => (None, None),
             };
-            return Ok(RegistrationCompletion::BindAlone { condition, unmet });
+            return Ok(RegistrationCompletion::BindAlone {
+                condition: spend.map(|kept| kept.spend).or(first),
+                assignment,
+                unmet,
+            });
         }
         // The registration proved nothing: a step-up the decision owes is
         // answered only by what the context proved before it.

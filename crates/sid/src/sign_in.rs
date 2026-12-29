@@ -258,6 +258,12 @@ impl FirstFactorSignedIn {
             browser_csrf: None,
         }
     }
+
+    /// Whether this is a pending sign-in: a factor to give or to register
+    /// comes before its full session.
+    pub fn is_pending(&self) -> bool {
+        !(self.second_factors.is_empty() && self.enrollable_factors.is_empty())
+    }
 }
 
 /// The operation a sign-in completes, whose result is its delivery sealed
@@ -635,7 +641,7 @@ impl SignIn {
     ) -> Result<LoginRequirements, SignInError> {
         Ok(requirements
             .clone()
-            .for_account(self.shared.storage.as_ref(), profile_id)
+            .for_profile(self.shared.storage.as_ref(), profile_id)
             .await?)
     }
 

@@ -23,6 +23,8 @@ use tonic::{Code, Request};
 
 #[path = "oidc_provider/own_application.rs"]
 mod own_application;
+#[path = "oidc_provider/own_return_registration.rs"]
+mod own_return_registration;
 
 fn provider_of(svc: &TestServices) -> OidcProviderServiceImpl {
     provider_signing_in_at(svc, None)
@@ -640,6 +642,14 @@ async fn signed_in_on(
     root: bool,
     admission: Option<Arc<dyn sid_authn::login_policy::LocalSignInAdmission>>,
 ) -> SignedIn {
+    signed_in_with(root, |storage| TestServices::admitting(storage, admission)).await
+}
+
+/// As [`signed_in_on`], at the authority `services` builds.
+async fn signed_in_with(
+    root: bool,
+    services: impl FnOnce(MockStorage) -> TestServices,
+) -> SignedIn {
     let mut profile = sid_core::models::Profile::new(Some("alice"));
     profile.given_name = Some("Alice".into());
     profile.family_name = Some("Smith".into());
@@ -663,7 +673,7 @@ async fn signed_in_on(
         .await
         .unwrap();
     }
-    let svc = TestServices::admitting(storage, admission);
+    let svc = services(storage);
     session.browser_secret_hash = Some(svc.auth.browser_cookie().session_hash(&secret));
     svc.storage
         .create_session(
@@ -5438,7 +5448,11 @@ async fn own_return_to(
         )
         .await
         .expect("the pending sign-in, not a step-up asked of the returning issuer");
-    assert_eq!(pending.second_factors, [owed as i32]);
+    // One step: a factor to give, or the passkey to register.
+    assert_eq!(
+        [pending.second_factors, pending.enrollable_factors].concat(),
+        [owed as i32]
+    );
     let sid_authn::sign_in_delivery::Delivery::Cookie(set) = &pending.signed_in.delivery else {
         panic!("the browser gets the pending sign-in's cookie");
     };

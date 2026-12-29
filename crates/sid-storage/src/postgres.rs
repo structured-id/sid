@@ -520,16 +520,16 @@ impl PostgresBackend {
                 session,
                 profile,
                 fresh_until,
+                assignment,
             }) => {
                 session_until =
-                    Some(Self::check_session_fence(tx, session, profile, fresh_until).await?)
+                    Some(Self::check_session_fence(tx, session, profile, fresh_until).await?);
+                if let Some(assignment) = assignment {
+                    Self::check_assignment_fence(tx, &assignment).await?;
+                }
             }
             Some(sid_core::models::ActorFence::Assignment(assignment)) => {
-                if !Self::assignment_stands_in_tx(tx, &assignment).await? {
-                    return Err(SidError::Fenced(
-                        "the assignment the holder acted by changed".into(),
-                    ));
-                }
+                Self::check_assignment_fence(tx, &assignment).await?
             }
             None => {}
         }
@@ -682,6 +682,20 @@ impl PostgresBackend {
         .await
         .map_err(|e| SidError::Storage(format!("check assignment: {e}")))?;
         Ok(current.is_some())
+    }
+
+    /// Fail with `Fenced` unless `fence` is still the principal's assignment,
+    /// held for the commit (see [`Self::assignment_stands_in_tx`]).
+    async fn check_assignment_fence(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        fence: &sid_core::models::PrincipalAssignmentFence,
+    ) -> SidResult<()> {
+        if Self::assignment_stands_in_tx(tx, fence).await? {
+            return Ok(());
+        }
+        Err(SidError::Fenced(
+            "the assignment the holder acted by changed".into(),
+        ))
     }
 
     /// Fail with `Fenced` once the sign-in's authorization ended at `until`.

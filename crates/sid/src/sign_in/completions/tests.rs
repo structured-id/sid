@@ -1095,6 +1095,218 @@ async fn an_admitted_sign_in_no_enrolled_factor_completes_is_refused() {
     assert!(storage.list_sessions(&id).await.unwrap().is_empty());
 }
 
+/// The installation's policy requiring every account to hold a passkey.
+fn passkey_required() -> sid_authn::login_policy::FixedLoginPolicy {
+    use sid_core::models::security_policy::{PasskeyPromptMode, SecurityPolicy};
+    let mut policy = SecurityPolicy::ce_default();
+    policy.passkey_prompt.mode = PasskeyPromptMode::Required;
+    sid_authn::login_policy::FixedLoginPolicy::of(&policy)
+}
+
+/// The wire values of `methods`.
+fn wire(methods: &[StepUpMethod]) -> Vec<i32> {
+    methods.iter().map(|m| i32::from(*m)).collect()
+}
+
+// Regression: an own Profile returning through a trusted issuer got a full
+// session without the passkey its policy requires, because the requirement
+// was dropped by the way in. Without a passkey, or with only a revoked one,
+// the return is kept pending and owes the registration; its repeat owes the
+// same.
+#[tokio::test]
+async fn an_own_profile_returning_without_a_passkey_registers_one_first() {
+    use sid_core::models::credential::CredentialStatus;
+    use sid_core::models::{AuditEntry, Credential, CredentialData, CredentialType};
+    use sid_plugin::CredentialStore as _;
+    let policy = passkey_required();
+    let evidence = password_evidence();
+    for revoked in [false, true] {
+        let storage = storage().await;
+        let sign_in = sign_in(storage.clone());
+        let id = stored_profile(storage.as_ref(), "nora").await;
+        let profile = storage.get_profile(id).await.unwrap().unwrap();
+        if revoked {
+            let mut passkey = Credential::new(
+                id,
+                CredentialType::WebAuthn,
+                CredentialData::new(b"a removed passkey".to_vec()),
+                None,
+            );
+            passkey.status = CredentialStatus::Revoked;
+            storage
+                .create_credential(&passkey, AuditEntry::system("test", "passkey").into())
+                .await
+                .unwrap();
+        }
+        let assignment = stored_assignment(&storage, id).await;
+        let admit = || {
+            sign_in.admitted_sign_in(
+                &policy,
+                &profile,
+                assignment,
+                None,
+                &evidence,
+                Some("app"),
+                Some(federated_return("federated-return-passkey")),
+                Some(CLIENT_IP),
+                AttemptContext::default(),
+            )
+        };
+
+        let first = admit().await.expect("the pending sign-in");
+        assert!(first.second_factors.is_empty());
+        assert_eq!(first.enrollable_factors, wire(&[StepUpMethod::Webauthn]));
+        assert!(first.browser_csrf.is_some());
+        assert_eq!(sessions_of(&storage, id).await, 0, "no full session");
+
+        let again = admit().await.expect("the same pending sign-in again");
+        assert_eq!(again.signed_in.session_id, first.signed_in.session_id);
+        assert_eq!(again.enrollable_factors, first.enrollable_factors);
+        assert_eq!(again.browser_csrf, first.browser_csrf);
+
+        let pending = storage
+            .get_session(first.signed_in.session_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            sign_in
+                .may_register_passkey(&policy, &pending)
+                .await
+                .unwrap()
+        );
+    }
+}
+
+// The factor the account's protection asks comes first: until it is given no
+// registration is offered, and once it is kept the repeated return owes the
+// registration alone. Bug prevented: a passkey bound on the returning
+// issuer's word before the account's own factor, or the factor asked again.
+#[tokio::test]
+async fn a_returning_accounts_factor_comes_before_its_passkey() {
+    use sid_authn::second_factor::pending::PendingOutcome;
+    let storage = storage().await;
+    let sign_in = sign_in(storage.clone());
+    let id = stored_profile(storage.as_ref(), "olga").await;
+    let profile = storage.get_profile(id).await.unwrap().unwrap();
+    enroll_totp(&storage, id).await;
+    let assignment = stored_assignment(&storage, id).await;
+    let policy = passkey_required();
+    let evidence = password_evidence();
+    let admit = || {
+        sign_in.admitted_sign_in(
+            &policy,
+            &profile,
+            assignment,
+            None,
+            &evidence,
+            Some("app"),
+            Some(federated_return("federated-return-factor")),
+            Some(CLIENT_IP),
+            AttemptContext::default(),
+        )
+    };
+
+    let first = admit().await.expect("the pending sign-in");
+    assert_eq!(first.second_factors, wire(&[StepUpMethod::Totp]));
+    assert!(first.enrollable_factors.is_empty());
+    let pending = storage
+        .get_session(first.signed_in.session_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        !sign_in
+            .may_register_passkey(&policy, &pending)
+            .await
+            .unwrap()
+    );
+
+    let outcome = sign_in
+        .complete_second_factor(&policy, pending, "otp", CeremonyClient::Browser, None, None)
+        .await
+        .expect("the factor is accepted");
+    assert!(matches!(outcome, PendingOutcome::RegisterPasskey));
+
+    let again = admit().await.expect("the same pending sign-in again");
+    assert_eq!(again.signed_in.session_id, first.signed_in.session_id);
+    assert!(again.second_factors.is_empty(), "the factor is kept");
+    assert_eq!(again.enrollable_factors, wire(&[StepUpMethod::Webauthn]));
+    assert_eq!(sessions_of(&storage, id).await, 0);
+}
+
+// The record of an identity another installation vouches for keeps no
+// credential here: the policy asks it to register nothing. Bug prevented: a
+// recipient demanding a key its visitor can never register.
+#[tokio::test]
+async fn a_received_identity_owes_no_passkey() {
+    use sid_core::models::{AuditEntry, Origin};
+    let storage = storage().await;
+    let sign_in = sign_in(storage.clone());
+    let record = crate::federated_record::record_of(
+        storage.as_ref(),
+        "https://central.sid.example.com/i/c",
+        uuid::Uuid::now_v7(),
+        Origin::Personal,
+        AuditEntry::system("test", "reference").into(),
+    )
+    .await
+    .unwrap();
+
+    let signed_in = sign_in
+        .admitted_sign_in(
+            &passkey_required(),
+            &record.profile,
+            record.assignment,
+            None,
+            &password_evidence(),
+            Some("app"),
+            Some(AdmittedCompletion {
+                own_profile: false,
+                ..federated_return("federated-return-visitor")
+            }),
+            Some(CLIENT_IP),
+            AttemptContext::default(),
+        )
+        .await
+        .expect("admitted on its issuer's evidence");
+    assert!(signed_in.enrollable_factors.is_empty());
+    assert_eq!(sessions_of(&storage, record.profile.id).await, 1);
+}
+
+// An active passkey meets the requirement whatever the returning sign-in
+// used, when that sign-in suffices: nothing is registered or asked again.
+#[tokio::test]
+async fn a_returning_account_with_a_passkey_registers_nothing_more() {
+    let storage = storage().await;
+    let sign_in = sign_in(storage.clone());
+    let id = stored_profile(storage.as_ref(), "petra").await;
+    let profile = storage.get_profile(id).await.unwrap().unwrap();
+    crate::test_support::stored_credential(
+        storage.as_ref(),
+        id,
+        sid_core::models::CredentialType::WebAuthn,
+    )
+    .await;
+
+    let signed_in = sign_in
+        .admitted_sign_in(
+            &passkey_required(),
+            &profile,
+            stored_assignment(&storage, id).await,
+            None,
+            &evidence(),
+            Some("app"),
+            Some(federated_return("federated-return-holder")),
+            Some(CLIENT_IP),
+            AttemptContext::default(),
+        )
+        .await
+        .expect("a sufficient sign-in of an account with a passkey");
+    assert!(signed_in.second_factors.is_empty() && signed_in.enrollable_factors.is_empty());
+    assert_eq!(sessions_of(&storage, id).await, 1);
+}
+
 // An admitted sign-in that is no keyed operation names no place to continue
 // after the factor: it stays refused with the step-up it owes.
 #[tokio::test]

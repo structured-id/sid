@@ -152,6 +152,20 @@ async fn assignment_stands_in_tx(
     Ok(current.is_some())
 }
 
+/// Fail with `Fenced` unless `fence` is still the principal's assignment (see
+/// [`assignment_stands_in_tx`]).
+async fn check_assignment_fence(
+    tx: &mut WriteTx,
+    fence: &sid_core::models::PrincipalAssignmentFence,
+) -> SidResult<()> {
+    if assignment_stands_in_tx(tx, fence).await? {
+        return Ok(());
+    }
+    Err(SidError::Fenced(
+        "the assignment the holder acted by changed".into(),
+    ))
+}
+
 /// SQLite storage backend (sqlx-based).
 ///
 /// Uses WAL mode for concurrent read access. All writes are serialized
@@ -314,13 +328,15 @@ impl SqliteBackend {
                 session,
                 profile,
                 fresh_until,
-            }) => check_session_fence(&mut tx, session, profile, fresh_until).await?,
-            Some(sid_core::models::ActorFence::Assignment(assignment)) => {
-                if !assignment_stands_in_tx(&mut tx, &assignment).await? {
-                    return Err(SidError::Fenced(
-                        "the assignment the holder acted by changed".into(),
-                    ));
+                assignment,
+            }) => {
+                check_session_fence(&mut tx, session, profile, fresh_until).await?;
+                if let Some(assignment) = assignment {
+                    check_assignment_fence(&mut tx, &assignment).await?;
                 }
+            }
+            Some(sid_core::models::ActorFence::Assignment(assignment)) => {
+                check_assignment_fence(&mut tx, &assignment).await?
             }
             None => {}
         }

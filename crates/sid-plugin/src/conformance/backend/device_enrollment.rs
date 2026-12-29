@@ -91,6 +91,7 @@ fn by(owner: &Owner, ceremony: CeremonyConsumption) -> MutationContext {
             session: owner.session.id,
             profile: owner.profile.id,
             fresh_until: None,
+            assignment: None,
         })
         .consuming(ceremony)
 }
@@ -473,6 +474,57 @@ pub async fn test_an_enrollment_without_current_authority_commits_nothing(
     assert!(backend.get_device(device.id).await.unwrap().is_none());
 }
 
+/// A sign-in that rests on a principal assignment authorizes a write only
+/// while that assignment stands, even with the session itself still live.
+pub async fn test_a_sign_in_holds_only_with_the_assignment_it_rests_on(
+    backend: &dyn StorageBackend,
+) {
+    use sid_core::models::{Principal, PrincipalAssignmentFence, PrincipalType};
+    let owner = owner(backend).await;
+    let key = enrolled(backend, &owner, "key-1").await;
+    let address = format!("holder{}@sid.example.com", Uuid::now_v7().simple());
+    backend
+        .save_principal(
+            &Principal::new_email(owner.profile.id, &address),
+            test_audit(),
+        )
+        .await
+        .unwrap();
+    let assignment = PrincipalAssignmentFence::of(
+        &backend
+            .get_principal_by_value(PrincipalType::Email, &address)
+            .await
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    let revoke = |assignment: PrincipalAssignmentFence| {
+        backend.revoke_device_attestation(
+            key.device_id,
+            test_audit().fenced_by(ActorFence::Session {
+                session: owner.session.id,
+                profile: owner.profile.id,
+                fresh_until: None,
+                assignment: Some(assignment),
+            }),
+        )
+    };
+
+    let moved_on = PrincipalAssignmentFence {
+        revision: assignment.revision + 1,
+        ..assignment
+    };
+    let refused = revoke(moved_on).await;
+    assert!(matches!(refused, Err(Error::Fenced(_))), "{refused:?}");
+    let stored = backend
+        .get_device_attestation_by_device_id(key.device_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(stored.status, AttestationStatus::Revoked);
+    revoke(assignment).await.unwrap();
+}
+
 /// A revocation commits only under the sign-in that authorized it: a sign-in
 /// that is past its freshness or ended since revokes nothing.
 pub async fn test_a_revocation_holds_only_under_a_live_sign_in(backend: &dyn StorageBackend) {
@@ -482,6 +534,7 @@ pub async fn test_a_revocation_holds_only_under_a_live_sign_in(backend: &dyn Sto
         session: owner.session.id,
         profile: owner.profile.id,
         fresh_until,
+        assignment: None,
     };
     let live = || async {
         backend
@@ -526,6 +579,7 @@ pub async fn test_a_revocation_holds_only_under_a_live_sign_in(backend: &dyn Sto
                     session: current.session.id,
                     profile: current.profile.id,
                     fresh_until: Some(jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1)),
+                    assignment: None,
                 }),
             )
             .await

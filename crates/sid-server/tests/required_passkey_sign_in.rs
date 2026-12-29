@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use common::TestServices;
+use common::guarded_auth::{GuardedAuth as Client, guarded, guarded_at};
 use common::mock_storage::MockStorage;
 use common::opaque_client::{bearer, register, start_login};
 use sid_authn::login_policy::{LoginPolicySource, LoginPolicyUnavailable, LoginRequirements};
@@ -117,65 +118,6 @@ async fn sign_in(svc: &TestServices) -> Result<Response<OpaqueLoginFinishRespons
     let finish = start_login(svc, PRINCIPAL, PASSWORD).await;
     svc.auth.opaque_login_finish(Request::new(finish)).await
 }
-
-/// The installation's own pages: its sign-in page.
-struct SignInPage;
-
-#[async_trait]
-impl sid_infra::authn::access::AdmittedOrigins for SignInPage {
-    async fn admits(&self, origin: &str) -> bool {
-        origin == common::SIGN_IN_ORIGIN
-    }
-}
-
-/// The auth service behind the access guard as the server runs it, on a
-/// loopback port, and a client of it: every call here passes the guard.
-async fn guarded(
-    svc: &TestServices,
-) -> sid_proto::sid::v1::auth_service_client::AuthServiceClient<tonic::transport::Channel> {
-    guarded_at(svc, None).await
-}
-
-/// [`guarded`], admitting calls by the maintenance level `projection` holds.
-async fn guarded_at(
-    svc: &TestServices,
-    projection: Option<Arc<sid_infra::authn::access::MaintenanceProjection>>,
-) -> sid_proto::sid::v1::auth_service_client::AuthServiceClient<tonic::transport::Channel> {
-    use sid_infra::authn::access::{Access, AccessRules, BrowserSessions};
-    use sid_proto::sid::v1::auth_service_server::AuthServiceServer;
-    let rules = AccessRules::from_descriptors(sid_proto::FILE_DESCRIPTOR_SET).unwrap();
-    // As the server wires it: the sign-in page's cookie is known to the guard.
-    let access = Access::new(
-        Arc::new(rules),
-        svc.jwt.shared_verifier(),
-        svc.revocation_cache.clone(),
-        svc.storage.clone(),
-        svc.revocation_cache.clone(),
-    )
-    .with_browser_sessions(BrowserSessions {
-        cookie: svc.auth.browser_cookie().clone(),
-        origins: Arc::new(SignInPage),
-    });
-    let access = Arc::new(match projection {
-        Some(projection) => access.with_maintenance(projection),
-        None => access,
-    });
-    let service = access
-        .guard(AuthServiceServer::from_arc(svc.auth.clone()))
-        .unwrap();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(
-        tonic::transport::Server::builder()
-            .add_service(service)
-            .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
-    );
-    sid_proto::sid::v1::auth_service_client::AuthServiceClient::connect(format!("http://{addr}"))
-        .await
-        .unwrap()
-}
-
-type Client = sid_proto::sid::v1::auth_service_client::AuthServiceClient<tonic::transport::Channel>;
 
 /// `message` presenting the pending context `token`, nothing else: the
 /// guard decides it is a step of that pending sign-in.
