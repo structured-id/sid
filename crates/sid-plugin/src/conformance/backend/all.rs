@@ -364,6 +364,7 @@ macro_rules! __storage_conformance {
             $crate::__storage_scenarios!($setup [$(super::$finish)?],organization:
                 test_instance_organization_and_clients
                 test_instance_organization_without_a_domain
+                test_one_instance_organization_stored_by_racing_starters
             );
             $crate::__storage_scenarios!($setup [$(super::$finish)?],principal_assignment:
                 test_claim_does_not_change_assignment

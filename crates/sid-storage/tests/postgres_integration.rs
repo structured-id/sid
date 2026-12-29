@@ -223,6 +223,37 @@ async fn contract_finish(backend: PostgresBackend, outcome: Result<(), tokio::ta
     }
 }
 
+/// The contract's race of starters storing one organization, held open: an
+/// index entered between the identifier's and the instance flag's pauses
+/// every insert there, so the starters always meet on the identifier. Without
+/// the pause they do so about once in forty runs.
+#[tokio::test]
+async fn starters_meeting_on_the_organizations_identifier_agree() {
+    let backend = contract_setup().await;
+    // Indexes are entered in the order they were created.
+    for statement in [
+        "CREATE FUNCTION pause_insert(boolean) RETURNS boolean IMMUTABLE LANGUAGE plpgsql
+         AS $$ BEGIN PERFORM pg_sleep(0.2); RETURN $1; END $$",
+        "CREATE INDEX organizations_pause ON organizations (pause_insert(is_instance))",
+        "DROP INDEX organizations_one_instance",
+        "CREATE UNIQUE INDEX organizations_one_instance ON organizations (is_instance)
+             WHERE is_instance",
+    ] {
+        sqlx::query(statement)
+            .execute(backend.pool())
+            .await
+            .unwrap();
+    }
+    let outcome = tokio::spawn({
+        let backend = backend.clone();
+        async move {
+            sid_plugin::conformance::backend::organization::test_one_instance_organization_stored_by_racing_starters(&backend).await;
+        }
+    })
+    .await;
+    contract_finish(backend, outcome).await;
+}
+
 #[tokio::test]
 async fn test_decay_ip_reputation() {
     let backend = setup().await;
