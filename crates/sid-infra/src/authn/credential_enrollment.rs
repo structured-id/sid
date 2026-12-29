@@ -36,6 +36,11 @@ impl IntoStatus for EnrollmentRefusal {
             // The canonical STEP_UP_REQUIRED detail: the method to add, the
             // password (RFC 8176 §2 `pwd`).
             .with_precondition("amr", "pwd", "prove the current password"),
+            // Nothing to continue with here.
+            EnrollmentRefusal::NotLocal => ApiError::new(
+                ErrorReason::InvalidState,
+                "this account signs in at its own issuer and keeps no credentials here",
+            ),
         }
         .into()
     }
