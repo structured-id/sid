@@ -30,6 +30,9 @@ pub enum EnrollmentRefusal {
     Stale { required: AuthLevel },
     /// A password change must prove the current password now.
     CurrentPasswordRequired,
+    /// The account is the record of an identity another installation vouches
+    /// for: its credentials are kept there, none here.
+    NotLocal,
 }
 
 /// The assurance a credential of `credential_type` is used at.
@@ -182,6 +185,9 @@ pub enum EnrollmentError {
     /// The caller's token names no live session of its own Profile.
     #[error("the caller's session is not its own live session")]
     SessionInvalid,
+    /// The session stands, and its Profile is no longer stored.
+    #[error("profile {0} not found")]
+    ProfileNotFound(ProfileId),
     /// The stored session or credentials could not be read.
     #[error("storage: {0}")]
     Storage(sid_core::Error),
@@ -204,6 +210,7 @@ pub async fn authorize(
     passkey_satisfies_mfa: bool,
 ) -> Result<(), EnrollmentError> {
     let session = own_session(storage, caller).await?;
+    keeps_credentials(storage, caller.profile_id).await?;
     let active = active_credentials(storage, caller.profile_id).await?;
     Ok(check_enrollment(
         &session,
@@ -310,6 +317,7 @@ pub async fn password_change_authority(
     rule: CurrentPasswordRule,
 ) -> Result<bool, EnrollmentError> {
     let session = own_session(storage, caller).await?;
+    keeps_credentials(storage, caller.profile_id).await?;
     let active = active_credentials(storage, caller.profile_id).await?;
     match check_password_change(
         &session,
@@ -355,6 +363,25 @@ async fn own_session(
         .map_err(EnrollmentError::Storage)?
         .filter(|s| s.profile_id == caller.profile_id && !s.is_expired())
         .ok_or(EnrollmentError::SessionInvalid)
+}
+
+/// Refuse unless `profile` is an own Profile of this installation, which may
+/// hold credentials here. Decided by the account alone: an own Profile that
+/// came in through another issuer keeps its local factors.
+async fn keeps_credentials(
+    storage: &dyn sid_plugin::StorageBackend,
+    profile: ProfileId,
+) -> Result<(), EnrollmentError> {
+    let account = storage
+        .get_profile(profile)
+        .await
+        .map_err(EnrollmentError::Storage)?
+        .ok_or(EnrollmentError::ProfileNotFound(profile))?;
+    if account.profile_type.is_local() {
+        Ok(())
+    } else {
+        Err(EnrollmentRefusal::NotLocal.into())
+    }
 }
 
 /// The active credentials of `profile`.

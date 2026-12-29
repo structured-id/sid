@@ -163,6 +163,57 @@ async fn password_only_account_enrolls_first_factor() {
     start_totp(&svc, &bearer).await.expect("first TOTP");
 }
 
+/// What is tested: the record of an identity another installation vouches for
+/// starts no enrollment here, by any method, and an own Profile that came in
+/// through a trusted issuer starts each: the account decides, not its way in.
+/// Bug prevented: a challenge or a secret handed out for a credential the
+/// record can never hold, refused only at the end by the storage.
+#[tokio::test]
+async fn a_received_identity_enrolls_nothing_here() {
+    use sid_core::models::{ExternalSignIn, ProfileType};
+
+    for (kind, own) in [
+        (ProfileType::Federated, false),
+        (ProfileType::Corporate, true),
+    ] {
+        let mut profile = Profile::new(Some("admitted"));
+        profile.profile_type = kind;
+        let svc = TestServices::new(MockStorage::new().with_profile(profile.clone()));
+        let mut session = authenticated_session(&profile, AuthLevel::Standard, 1);
+        session.external_sign_in = Some(ExternalSignIn::Federated);
+        let bearer = stored_session_token(&svc, &profile, session).await;
+
+        let password = svc
+            .auth
+            .password_change_challenge(authed(Default::default(), &bearer))
+            .await
+            .map(|_| ());
+        let codes = svc
+            .auth
+            .generate_recovery_codes(authed(Default::default(), &bearer))
+            .await
+            .map(|_| ());
+        for (method, started) in [
+            ("passkey", start_passkey(&svc, &bearer).await),
+            ("totp", start_totp(&svc, &bearer).await),
+            ("recovery codes", codes),
+            ("password", password),
+        ] {
+            if own {
+                // The password change goes on to ask which password it is.
+                let asked = started.as_ref().err().map(|status| status.code());
+                let expected = (method == "password").then_some(Code::InvalidArgument);
+                assert_eq!(asked, expected, "{method}: {started:?}");
+                continue;
+            }
+            let status = started.expect_err(method);
+            assert_eq!(status.code(), Code::FailedPrecondition, "{method}");
+            let (reason, ..) = extract_error_info(&status).expect("ErrorInfo");
+            assert_eq!(reason, "INVALID_STATE", "{method}");
+        }
+    }
+}
+
 /// A fresh sufficient authentication is reused; an old one is repeated.
 #[tokio::test]
 async fn freshness_decides_reuse() {

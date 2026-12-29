@@ -5,7 +5,7 @@
 use sid_authn::credential_enrollment::{EnrollmentError, EnrollmentRefusal};
 use tonic::Status;
 
-use crate::grpc_error::refuse::storage_failure;
+use crate::grpc_error::refuse::{not_found, storage_failure};
 use crate::grpc_error::{ApiError, ErrorReason, IntoStatus};
 
 impl IntoStatus for EnrollmentRefusal {
@@ -36,6 +36,11 @@ impl IntoStatus for EnrollmentRefusal {
             // The canonical STEP_UP_REQUIRED detail: the method to add, the
             // password (RFC 8176 §2 `pwd`).
             .with_precondition("amr", "pwd", "prove the current password"),
+            // Nothing to continue with here.
+            EnrollmentRefusal::NotLocal => ApiError::new(
+                ErrorReason::InvalidState,
+                "this account signs in at its own issuer and keeps no credentials here",
+            ),
         }
         .into()
     }
@@ -48,6 +53,9 @@ impl IntoStatus for EnrollmentError {
             EnrollmentError::Caller(e) => e.into_status(),
             EnrollmentError::SessionInvalid => {
                 ApiError::new(ErrorReason::TokenInvalid, "authentication required").into()
+            }
+            EnrollmentError::ProfileNotFound(id) => {
+                not_found(ErrorReason::ProfileNotFound, "Profile", id.to_string())
             }
             EnrollmentError::Storage(e) => storage_failure(e),
         }
