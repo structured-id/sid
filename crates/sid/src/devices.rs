@@ -133,7 +133,9 @@ impl<E> From<EnrollmentError> for DeviceKeyError<E> {
     fn from(e: EnrollmentError) -> Self {
         match e {
             EnrollmentError::Refused(refusal) => Self::Enrollment(refusal),
-            EnrollmentError::Caller(_) | EnrollmentError::SessionInvalid => Self::Denied,
+            EnrollmentError::Caller(_)
+            | EnrollmentError::SessionInvalid
+            | EnrollmentError::ProfileNotFound(_) => Self::Denied,
             EnrollmentError::Storage(e) => Self::Store(e),
         }
     }
