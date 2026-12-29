@@ -5380,7 +5380,8 @@ impl StorageBackend for PostgresBackend {
         let inserted = sqlx::query(
             "INSERT INTO organizations (id, org_type, status, canonical_domain, is_instance, created_at)
              VALUES ($1, $2, $3, $4, TRUE, $5)
-             ON CONFLICT (is_instance) WHERE is_instance DO NOTHING",
+             -- On either key: starters of one organization meet on its id.
+             ON CONFLICT DO NOTHING",
         )
         .bind(org.id)
         .bind(org.org_type.map(|t| t.as_str()))
@@ -5394,6 +5395,16 @@ impl StorageBackend for PostgresBackend {
             == 1;
         if inserted {
             Self::audit_in_tx(&mut tx, &format!("organization:{}", org.id), audit).await?;
+        } else {
+            let stands: bool =
+                sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM organizations WHERE is_instance)")
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(|e| SidError::Storage(format!("instance organization: {e}")))?;
+            if !stands {
+                // Its id is held by a reference to another organization.
+                return Err(SidError::Conflict("organization already exists".into()));
+            }
         }
         tx.commit()
             .await

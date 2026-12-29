@@ -33,6 +33,56 @@ pub async fn test_instance_organization_without_a_domain(backend: &dyn StorageBa
     assert_eq!(stored.status, OrgStatus::PendingDns);
 }
 
+/// Starters of one organization known beforehand agree as those of different
+/// ones do: it is stored once, and every other insert of it, racing or later,
+/// finds it stored. An identifier a reference holds stays refused. Bug
+/// prevented: racing starters collided on the identifier instead of the
+/// installation's one place, and all but the first failed.
+pub async fn test_one_instance_organization_stored_by_racing_starters(
+    backend: &dyn StorageBackend,
+) {
+    let referenced = Organization::implicit_community();
+    let reference = sid_core::models::OrganizationReference {
+        id: referenced.id,
+        created_at: referenced.created_at,
+    };
+    assert!(
+        backend
+            .insert_organization_reference(&reference, test_audit())
+            .await
+            .unwrap()
+    );
+    assert!(
+        backend
+            .insert_instance_organization(&referenced, test_audit())
+            .await
+            .is_err(),
+        "nothing was stored, so nothing is reported as stored"
+    );
+
+    // Each starter's connection is open already, so that the inserts meet.
+    let reads = (0..8).map(|_| backend.instance_organization());
+    for read in futures::future::join_all(reads).await {
+        assert_eq!(read.unwrap(), None);
+    }
+    let org = Organization::implicit_community();
+    let starters = (0..8).map(|_| backend.insert_instance_organization(&org, test_audit()));
+    let stored: Vec<bool> = futures::future::join_all(starters)
+        .await
+        .into_iter()
+        .map(|inserted| inserted.expect("a starter that lost the race finds it stored"))
+        .collect();
+    assert_eq!(stored.iter().filter(|stored| **stored).count(), 1);
+    assert!(
+        !backend
+            .insert_instance_organization(&org, test_audit())
+            .await
+            .unwrap()
+    );
+    let kept = backend.instance_organization().await.unwrap().unwrap();
+    assert_eq!(kept.id, org.id);
+}
+
 pub async fn test_instance_organization_and_clients(backend: &dyn StorageBackend) {
     assert!(backend.instance_organization().await.unwrap().is_none());
 
