@@ -175,6 +175,59 @@ async fn an_added_set_mounts_its_annotated_rpcs() {
     );
 }
 
+/// An RPC slower than a handler's own longest call is still answered over
+/// HTTP with its own result, one of an added set included, and one that
+/// never answers ends with 504. Bug prevented: every HTTP call was cut off
+/// after the transcoder's default five seconds.
+#[tokio::test(start_paused = true)]
+async fn a_slow_rpc_is_answered_and_a_silent_one_ends() {
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt;
+
+    const FILE: &str = "sid/v1/authn/issuer.proto";
+    let answered_after = |delay: Duration, added: bool| async move {
+        let upstream = tower::service_fn(move |_: http::Request<tonic::body::Body>| async move {
+            tokio::time::sleep(delay).await;
+            Ok::<_, std::convert::Infallible>(
+                tonic::Status::unimplemented("the RPC's own answer")
+                    .into_http::<tonic::body::Body>(),
+            )
+        });
+        let config = listening_on("127.0.0.1:0");
+        let set = sid_proto::descriptor_set_of(|name| name == FILE);
+        let proxy = if added {
+            embedded_transcoder_with_sets(
+                &config,
+                &[],
+                |name| name == sid_proto::FORWARD_AUTH_PROTO,
+                &[&set],
+            )
+        } else {
+            embedded_transcoder(&config, &[], |name| name == FILE)
+        };
+        let request =
+            Request::get("/i/0123456789abcdef0123456789abcdef/.well-known/openid-configuration")
+                .body(Body::empty())
+                .unwrap();
+        let service = proxy.unwrap().service(upstream).unwrap();
+        service.oneshot(request).await.unwrap().status()
+    };
+    let slow = crate::deadline::ISSUER_CALL_TIMEOUT + Duration::from_secs(1);
+    for added in [false, true] {
+        assert_eq!(
+            answered_after(slow, added).await,
+            StatusCode::NOT_IMPLEMENTED,
+            "added: {added}"
+        );
+        assert_eq!(
+            answered_after(Duration::from_secs(3600), added).await,
+            StatusCode::GATEWAY_TIMEOUT,
+            "added: {added}"
+        );
+    }
+}
+
 /// An added set that is not a file descriptor set stops the transcoder from
 /// being built.
 #[test]

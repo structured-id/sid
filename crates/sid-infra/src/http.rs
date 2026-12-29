@@ -13,6 +13,13 @@ use structured_proxy::config::ClientAddressConfig;
 use structured_proxy::upstream::Upstream;
 use structured_proxy::{ClientAddress, ProxyServer};
 
+/// How long an HTTP request waits for its RPC to start answering. Longer than
+/// the 60 seconds a handler may spend on its own call to an issuer, so the
+/// handler's answer to a slow or silent issuer still reaches the client. A
+/// reverse proxy in front has to wait longer than this. A client's shorter
+/// `grpc-timeout` applies.
+const RESPONSE_DEADLINE: Duration = Duration::from_secs(90);
+
 /// A transcoder for the RPCs in the proto files `files` selects.
 ///
 /// `config` is a structured-proxy configuration tree, read from YAML or built
@@ -70,11 +77,21 @@ pub fn embedded_transcoder_with_sets(
     // safelisted request headers), and cookie-authenticated calls must not
     // receive them. Raw HttpBody routes, the OAuth form endpoints among
     // them, keep any body.
-    Ok(
-        ProxyServer::from_yaml_str(&serde_json::to_string(&config)?)?
-            .with_descriptors(pool)
-            .with_json_bodies_only(true),
-    )
+    let rpcs: Vec<String> = pool
+        .services()
+        .flat_map(|service| {
+            service
+                .methods()
+                .map(|rpc| rpc.full_name().to_owned())
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let proxy = ProxyServer::from_yaml_str(&serde_json::to_string(&config)?)?
+        .with_descriptors(pool)
+        .with_json_bodies_only(true);
+    Ok(rpcs.into_iter().fold(proxy, |proxy, rpc| {
+        proxy.with_rpc_response_deadline(rpc, RESPONSE_DEADLINE)
+    }))
 }
 
 /// Serve `proxy` on its listen address in front of `upstream`, the service's
