@@ -151,7 +151,7 @@ impl OAuth {
                 .login_requirements(Some(&auth.client_id))
                 .await?
                 .with_client(&client, None)
-                .for_account(self.storage.as_ref(), profile_id)
+                .for_profile(self.storage.as_ref(), profile_id)
                 .await?;
             match requirements.decide(&session, now) {
                 LoginDecision::Allow { audited } => {

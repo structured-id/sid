@@ -205,6 +205,28 @@ impl LoginRequirements {
         Ok(self)
     }
 
+    /// These requirements for an authentication of `profile` at this
+    /// installation: as [`Self::for_account`], and the record of an identity
+    /// another installation vouches for, which keeps no credential here,
+    /// owes no passkey. The account decides that, never its way in: an own
+    /// Profile that returned through a trusted issuer owes the registration.
+    pub async fn for_profile(
+        self,
+        storage: &dyn sid_plugin::StorageBackend,
+        profile: sid_core::models::ProfileId,
+    ) -> sid_core::Result<Self> {
+        let mut requirements = self.for_account(storage, profile).await?;
+        if requirements.passkey_enrollment
+            && storage
+                .get_profile(profile)
+                .await?
+                .is_some_and(|account| !account.profile_type.is_local())
+        {
+            requirements.passkey_enrollment = false;
+        }
+        Ok(requirements)
+    }
+
     /// These requirements with the active `credential` added to the
     /// account's factors: the protection it establishes, and a passkey meets
     /// the enrollment requirement. How a registration about to commit is
@@ -250,10 +272,7 @@ impl LoginRequirements {
             acr,
             amr,
             max_authentication_age,
-            // A sign-in another issuer's evidence admitted registers no key
-            // here: the recipient gets the admitted sign-in's result.
-            passkey_enrollment: self.passkey_enrollment
-                && session.external_sign_in != Some(sid_core::models::ExternalSignIn::Federated),
+            passkey_enrollment: self.passkey_enrollment,
         }
     }
 

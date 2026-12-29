@@ -522,6 +522,7 @@ mod postgres {
             session: session.id,
             profile: profile.id,
             fresh_until: None,
+            assignment: None,
         };
         let writer = {
             let (pool, chain, id) = (pool.clone(), chain.clone(), id.clone());

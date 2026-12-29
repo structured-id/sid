@@ -158,6 +158,7 @@ mod postgres {
             session: session.id,
             profile: profile.id,
             fresh_until: Some(jiff::Timestamp::now() + jiff::SignedDuration::from_millis(500)),
+            assignment: None,
         };
 
         // A transition in progress holds the barrier exclusively.

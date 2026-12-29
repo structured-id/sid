@@ -1079,7 +1079,7 @@ impl OAuth {
             .login_requirements(Some(&request.client_id))
             .await?
             .with_client(client, acr)
-            .for_account(self.storage.as_ref(), profile_id)
+            .for_profile(self.storage.as_ref(), profile_id)
             .await?;
         match requirements.decide(session, Timestamp::now()) {
             LoginDecision::Allow { audited } => {
@@ -1604,7 +1604,7 @@ impl OAuth {
         let requirements = self
             .login_requirements(None)
             .await?
-            .for_account(self.storage.as_ref(), profile)
+            .for_profile(self.storage.as_ref(), profile)
             .await?;
         Ok(match requirements.decide(&session, Timestamp::now()) {
             LoginDecision::Allow { .. } => Some(session),
@@ -1940,7 +1940,7 @@ async fn step_up_offer(
         .login_requirements(Some(&request.client_id))
         .await?
         .with_client(client, acr)
-        .for_account(oauth.storage.as_ref(), session.profile_id)
+        .for_profile(oauth.storage.as_ref(), session.profile_id)
         .await?;
     let LoginDecision::StepUp(unmet) = requirements.decide(&session, now) else {
         return Ok(None);
@@ -1959,6 +1959,7 @@ async fn step_up_offer(
         offered.map(|allowed_methods| sid_proto::sid::v1::StepUpOffer {
             allowed_methods,
             browser_csrf: sid_authn::browser_session::BrowserCsrf::encode(csrf),
+            enrollable_factors: Vec::new(),
         }),
     )
 }

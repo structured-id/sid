@@ -6,6 +6,7 @@
 
 #![allow(dead_code)]
 
+pub mod guarded_auth;
 pub mod mock_storage;
 pub mod native_client;
 pub mod oauth_client;

@@ -9,12 +9,14 @@ use std::net::IpAddr;
 
 use jiff::Timestamp;
 use sid_authn::dpop::DPopValidator;
-use sid_authn::login_policy::{LoginDecision, LoginPolicySource};
+use sid_authn::login_policy::{LoginDecision, LoginPolicySource, LoginRequirements};
 use sid_authn::native_session::{NativePolicy, RefreshRequest};
+use sid_authn::second_factor::pending::registration_comes_next;
 use sid_authn::sign_in_delivery::{CeremonyClient, RetainedDelivery, SignedIn};
 use sid_authn::sign_in_security::{
     AdmittedKind, AdmittedSession, AttemptAuthentication, Committed, Evaluated, SignInRefusal,
 };
+use sid_core::models::security_policy::EnforcementMode;
 use sid_core::models::session::SessionAuthentication;
 use sid_core::models::{
     ActorFence, OperationKey, PrincipalAssignmentFence, Profile, ProfileId, Session, SignInProof,
@@ -83,7 +85,7 @@ impl AdmittedCompletion<'_> {
         let Some(presented) = self.disclosure else {
             return Ok(signed_in);
         };
-        if !signed_in.second_factors.is_empty() {
+        if signed_in.is_pending() {
             return Ok(signed_in);
         }
         // An answer by reference repeats the kept snapshot the session's
@@ -99,6 +101,30 @@ impl AdmittedCompletion<'_> {
                 cause: e.to_string(),
             })?;
         Ok(signed_in)
+    }
+}
+
+/// The next step of an admitted return: one of the account's enrolled
+/// factors, or the registration of the passkey it owes, never both.
+#[derive(Debug)]
+struct AdmittedSteps {
+    factors: Vec<StepUpMethod>,
+    enrollable: Vec<StepUpMethod>,
+}
+
+impl AdmittedSteps {
+    fn is_empty(&self) -> bool {
+        self.factors.is_empty() && self.enrollable.is_empty()
+    }
+
+    /// The pending sign-in `signed_in` that owes this step.
+    fn owed_by(self, signed_in: SignedIn, browser_csrf: Option<String>) -> FirstFactorSignedIn {
+        FirstFactorSignedIn {
+            signed_in,
+            second_factors: self.factors.into_iter().map(i32::from).collect(),
+            enrollable_factors: self.enrollable.into_iter().map(i32::from).collect(),
+            browser_csrf,
+        }
     }
 }
 
@@ -456,7 +482,8 @@ impl SignIn {
 
     /// The pending sign-in of an admitted return that owes `owed`, when one
     /// of the account's enrolled factors completes it under `requirements`
-    /// (with the account's protection): the context keeps the evidence's
+    /// (with the account's protection), or the passkey the policy requires
+    /// is all it lacks and is registered in it: the context keeps the evidence's
     /// actual authentication, the assignment it resolved and the
     /// continuation it returns to, and commits under `policy` while the
     /// assignment holds. Otherwise the refusal `owed`. It commits with the
@@ -488,10 +515,24 @@ impl SignIn {
         // bounded elevation included: the factors are chosen on what the
         // completion will hold.
         let (pending, policy) = self.decided_session(profile, pending)?;
-        let factors = self
-            .admitted_factors(profile.id, &requirements, &pending)
+        // Any step would only lead to the registration this installation
+        // cannot run: refused now, as a local first factor is.
+        if !self.shared.passkeys
+            && requirements.passkey_enrollment
+            && requirements.enforcement != EnforcementMode::Audit
+        {
+            return Err(SignInError::PasskeysNotConfigured);
+        }
+        let register_next = registration_comes_next(
+            &requirements,
+            &pending,
+            requires_anomaly_step_up,
+            Timestamp::now(),
+        );
+        let steps = self
+            .admitted_steps(register_next, &requirements, &pending)
             .await?;
-        if factors.is_empty() {
+        if steps.is_empty() {
             return Err(match owed {
                 SignInError::Rules(refusal) => self.no_factor_completes(refusal, &requirements),
                 other => other,
@@ -547,20 +588,57 @@ impl SignIn {
                 };
             }
         };
-        tracing::info!(profile = %profile.id, ?factors, "Admitted sign-in awaits the account's factor");
-        Ok(FirstFactorSignedIn {
-            signed_in,
-            second_factors: factors.into_iter().map(i32::from).collect(),
-            enrollable_factors: Vec::new(),
-            browser_csrf,
+        tracing::info!(profile = %profile.id, ?steps, "Admitted sign-in awaits the account's next step");
+        Ok(steps.owed_by(signed_in, browser_csrf))
+    }
+
+    /// The next step of the admitted sign-in kept as `pending`, under
+    /// `requirements` (with the account's protection).
+    async fn kept_admitted_steps(
+        &self,
+        login_policy: &dyn LoginPolicySource,
+        requirements: &LoginRequirements,
+        pending: &Session,
+    ) -> Result<AdmittedSteps, SignInError> {
+        let register_next = self.may_register_passkey(login_policy, pending).await?;
+        self.admitted_steps(register_next, requirements, pending)
+            .await
+    }
+
+    /// What `first`, an admitted return, does next under `requirements`: with
+    /// `register_next` the registration of the passkey its account owes,
+    /// otherwise one of the account's enrolled factors. An owed registration
+    /// that is not next hides none of them: it follows the factor.
+    async fn admitted_steps(
+        &self,
+        register_next: bool,
+        requirements: &LoginRequirements,
+        first: &Session,
+    ) -> Result<AdmittedSteps, SignInError> {
+        if register_next && self.shared.passkeys {
+            return Ok(AdmittedSteps {
+                factors: Vec::new(),
+                enrollable: vec![StepUpMethod::Webauthn],
+            });
+        }
+        let factor_first = LoginRequirements {
+            passkey_enrollment: false,
+            ..requirements.clone()
+        };
+        Ok(AdmittedSteps {
+            factors: self
+                .admitted_factors(first.profile_id, &factor_first, first)
+                .await?,
+            enrollable: Vec::new(),
         })
     }
 
     /// What the sign-in page reading the context of `continuation` is offered
     /// for `pending`, the pending sign-in its cookie names: the methods the
     /// account's enrolled factors complete it with now, under the login
-    /// requirements of `client_id` (none: the organization's), and the
-    /// context's CSRF token. `None` when `pending` is no admitted sign-in
+    /// requirements of `client_id` (none: the organization's), or the
+    /// passkey it registers once nothing else is owed, and the context's
+    /// CSRF token. `None` when `pending` is no admitted sign-in
     /// returning to exactly `continuation`, or nothing completes it any
     /// more. Reading it changes nothing and starts no challenge.
     pub async fn admitted_offer(
@@ -589,13 +667,14 @@ impl SignIn {
                 pending.profile_id,
             )
             .await?;
-        let factors = self
-            .admitted_factors(pending.profile_id, &requirements, pending)
+        let steps = self
+            .kept_admitted_steps(login_policy, &requirements, pending)
             .await?;
         Ok(
-            (!factors.is_empty()).then(|| sid_proto::sid::v1::StepUpOffer {
-                allowed_methods: factors.into_iter().map(i32::from).collect(),
+            (!steps.is_empty()).then(|| sid_proto::sid::v1::StepUpOffer {
+                allowed_methods: steps.factors.into_iter().map(i32::from).collect(),
                 browser_csrf: sid_authn::browser_session::BrowserCsrf::encode(csrf),
+                enrollable_factors: steps.enrollable.into_iter().map(i32::from).collect(),
             }),
         )
     }
@@ -628,9 +707,7 @@ impl SignIn {
 
     /// The enrolled factors of `owner` that complete `first` under
     /// `requirements`: a registered passkey whose key method meets them, and
-    /// the second factors a local first factor is offered. None is enrolled
-    /// here: a factor the account does not hold is not added in the middle of
-    /// another issuer's return.
+    /// the second factors a local first factor is offered.
     async fn admitted_factors(
         &self,
         owner: ProfileId,
@@ -845,10 +922,10 @@ impl SignIn {
             )
             .await?;
         if session.awaits_second_factor() {
-            let factors = self
-                .admitted_factors(session.profile_id, &requirements, session)
+            let steps = self
+                .kept_admitted_steps(login_policy, &requirements, session)
                 .await?;
-            if factors.is_empty() {
+            if steps.is_empty() {
                 return Err(SignInError::AuthenticationFailed);
             }
             let browser_csrf = session
@@ -858,12 +935,7 @@ impl SignIn {
             let signed_in = delivery
                 .signed_in(&self.cookie, session)
                 .ok_or(SignInError::AuthenticationFailed)?;
-            return Ok(FirstFactorSignedIn {
-                signed_in,
-                second_factors: factors.into_iter().map(i32::from).collect(),
-                enrollable_factors: Vec::new(),
-                browser_csrf,
-            });
+            return Ok(steps.owed_by(signed_in, browser_csrf));
         }
         if let LoginDecision::StepUp(unmet) = requirements.decide(session, Timestamp::now()) {
             return Err(SignInRefusal::StepUp(unmet).into());

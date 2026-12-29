@@ -275,6 +275,7 @@ pub fn sign_in_fence(session: &Session) -> sid_core::models::ActorFence {
         session: session.id,
         profile: session.profile_id,
         fresh_until: None,
+        assignment: None,
     }
 }
 
@@ -286,6 +287,7 @@ pub fn binding_fence(session: &Session) -> sid_core::models::ActorFence {
         session: session.id,
         profile: session.profile_id,
         fresh_until: Some(session.authenticated_at + SignedDuration::from_hours(FULL_TRUST_HOURS)),
+        assignment: None,
     }
 }
 

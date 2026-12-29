@@ -92,11 +92,15 @@ pub enum ActorFence {
     Authority(super::AuthorityBasis),
     /// A Profile's own sign-in: the write holds only while `session` is
     /// still `profile`'s and unexpired, the Profile can still sign in, and,
-    /// when `fresh_until` is given, the commit happens before it.
+    /// when `fresh_until` is given, the commit happens before it. A sign-in
+    /// that rests on a principal assignment names it as `assignment`, which
+    /// must then still stand too: what a former holder's sign-in decided
+    /// never commits after the Profile passed to another.
     Session {
         session: super::SessionId,
         profile: super::ProfileId,
         fresh_until: Option<jiff::Timestamp>,
+        assignment: Option<super::PrincipalAssignmentFence>,
     },
     /// A Profile's holder acting by the principal assignment they sign in
     /// by, without a session here: the write holds only while that
