@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.138](https://github.com/structured-id/sid/compare/v0.2.137...v0.2.138) - 2026-12-29
+
+### Fixed
+
+- *(http)* let slow RPCs answer over HTTP ([#1325](https://github.com/structured-id/sid/pull/1325))
+
 ## [0.2.137](https://github.com/structured-id/sid/compare/v0.2.136...v0.2.137) - 2026-12-29
 
 ### Fixed
