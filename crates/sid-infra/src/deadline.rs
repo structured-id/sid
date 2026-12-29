@@ -32,8 +32,10 @@ impl<S> Deadline<S> {
     }
 }
 
-/// How long a call to the issuer may take, its whole answer included.
-pub const ISSUER_CALL_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a call to the issuer may take, its whole answer included. Sized
+/// for a loaded installation, whose storage may take tens of seconds to
+/// commit, and below the time a reverse proxy in front waits for an answer.
+pub const ISSUER_CALL_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// The channel every issuer client calls over: each call bounded by
 /// [`ISSUER_CALL_TIMEOUT`].

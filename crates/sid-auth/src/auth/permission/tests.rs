@@ -29,7 +29,9 @@ fn test_dpop_confirmation() {
     assert_eq!(c.proof_iat.unwrap().seconds, now.as_second() - 2);
     let verified = c.verified_at.unwrap().seconds;
     assert_eq!(verified, now.as_second());
-    assert_eq!(c.valid_until.unwrap().seconds, verified + 30);
+    // As long as the request may wait for its decision.
+    let waited = sid_infra::deadline::ISSUER_CALL_TIMEOUT.as_secs() as i64;
+    assert_eq!(c.valid_until.unwrap().seconds, verified + waited);
 
     let expiring = dpop_confirmation(
         "jkt-1",

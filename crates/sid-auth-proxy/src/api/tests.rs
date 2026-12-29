@@ -262,7 +262,7 @@ async fn a_refresh_held_elsewhere_is_awaited() {
             .claim_refresh(&id, &"refresh-1".into(), Duration::from_secs(15), |_| true)
             .await
             .unwrap(),
-        RefreshClaim::Claimed(_)
+        RefreshClaim::Claimed(..)
     ));
     let other_replica = {
         let sessions = bff.sessions.clone();

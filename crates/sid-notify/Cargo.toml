@@ -26,7 +26,7 @@ sid-authn = { workspace = true }
 # The shared receiver: calls are admitted with tokens for the installation's
 # account API resource, decided by its issuer.
 sid-auth = { workspace = true, default-features = false }
-sid-infra = { workspace = true, features = ["nats", "authn-grpc"] }
+sid-infra = { workspace = true, features = ["nats", "authn-grpc", "issuer-client"] }
 sid-serve = { workspace = true }
 # Durable job store in this service's own PostgreSQL database.
 sid-storage = { workspace = true, features = ["storage-pg"] }

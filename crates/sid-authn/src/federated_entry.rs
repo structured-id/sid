@@ -96,13 +96,19 @@ pub fn is_entry_cookie(session: &str, name: &str) -> bool {
         })
 }
 
-/// The longest one code exchange may take: past it the token request is
-/// abandoned as of unknown outcome.
-const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(10);
+/// The longest one code exchange may take, at a loaded issuer too: past it
+/// the token request is abandoned as of unknown outcome.
+const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// How long an exchange's owner holds it: its timeout and the steps around
 /// it, with margin for replicas' clock skew. A holder past it has stopped.
-const EXCHANGE_LEASE: Duration = Duration::from_secs(40);
+const EXCHANGE_LEASE: Duration = Duration::from_secs(90);
+
+/// The end of a lease kept for recording what the exchange came to and for
+/// the clock skew: no exchange runs into it.
+const EXCHANGE_RECORDING: Duration = Duration::from_secs(15);
+const _: () =
+    assert!(EXCHANGE_TIMEOUT.as_secs() + EXCHANGE_RECORDING.as_secs() <= EXCHANGE_LEASE.as_secs());
 
 /// The issuer this installation receives issuance from, and its registered
 /// client there.
@@ -702,6 +708,9 @@ impl FederatedEntry {
             match &read.value {
                 Progress::Pending(pending) => {
                     let pending = pending.clone();
+                    // Counted from before the lease is recorded, so the
+                    // exchange never outlasts it however long that takes.
+                    let leased_at = tokio::time::Instant::now();
                     let owned = Progress::Exchanging {
                         pending: pending.clone(),
                         owned_until: Timestamp::now()
@@ -717,56 +726,47 @@ impl FederatedEntry {
                     else {
                         continue;
                     };
-                    let next = match self.redeem(code, &pending).await {
-                        Redemption::Answered(id_token) => Progress::Received {
-                            pending: pending.clone(),
-                            id_token: id_token.expose_secret().to_owned(),
-                        },
+                    let ambiguous = || EntryError::Ambiguous {
+                        continuation: pending.continuation.clone(),
+                        request: pending.request.clone(),
+                    };
+                    // What the attempt leaves of the entry, and what its return
+                    // is told unless it goes on.
+                    let (next, told) = match self.redeem(code, &pending, leased_at).await {
+                        Redemption::Answered(id_token) => (
+                            Progress::Received {
+                                pending: pending.clone(),
+                                id_token: id_token.expose_secret().to_owned(),
+                            },
+                            None,
+                        ),
                         // The request never left: the code is unspent.
-                        Redemption::NotSent(reason) => {
-                            self.pending
-                                .replace(
-                                    &key,
-                                    &owned,
-                                    &Progress::Pending(pending.clone()),
-                                    pending.deadline,
-                                )
-                                .await?;
-                            return Err(EntryError::Issuer(reason));
-                        }
+                        Redemption::NotSent(reason) => (
+                            Progress::Pending(pending.clone()),
+                            Some(EntryError::Issuer(reason)),
+                        ),
                         Redemption::Refused(reason) => {
-                            self.pending.take(&key).await?;
-                            return Err(EntryError::Refused(reason));
+                            (Progress::Ended, Some(EntryError::Refused(reason)))
                         }
-                        Redemption::NoIdToken => {
-                            self.pending.take(&key).await?;
-                            return Err(EntryError::Token(
+                        Redemption::NoIdToken => (
+                            Progress::Ended,
+                            Some(EntryError::Token(
                                 "the token response carries no ID Token".into(),
-                            ));
-                        }
+                            )),
+                        ),
                         Redemption::Unknown(reason) => {
                             tracing::warn!(
                                 issuer = %self.trusted.issuer,
                                 %reason,
                                 "federated entry: the code's redemption has no known outcome"
                             );
-                            let (continuation, request) =
-                                (pending.continuation.clone(), pending.request.clone());
-                            self.pending
-                                .replace(
-                                    &key,
-                                    &owned,
-                                    &Progress::Ambiguous {
-                                        continuation: continuation.clone(),
-                                        request: request.clone(),
-                                    },
-                                    pending.deadline,
-                                )
-                                .await?;
-                            return Err(EntryError::Ambiguous {
-                                continuation,
-                                request,
-                            });
+                            (
+                                Progress::Ambiguous {
+                                    continuation: pending.continuation.clone(),
+                                    request: pending.request.clone(),
+                                },
+                                Some(ambiguous()),
+                            )
                         }
                     };
                     if self
@@ -775,11 +775,12 @@ impl FederatedEntry {
                         .await?
                         .is_none()
                     {
-                        // Only the owning attempt moves an exchanging entry.
-                        return Err(EntryError::Ambiguous {
-                            continuation: pending.continuation,
-                            request: pending.request,
-                        });
+                        // Only the owning attempt moves an exchanging entry:
+                        // one that lost it changes nothing another recorded.
+                        return Err(ambiguous());
+                    }
+                    if let Some(told) = told {
+                        return Err(told);
                     }
                 }
                 // Another return owns the exchange: while its lease runs it
@@ -826,7 +827,15 @@ impl FederatedEntry {
                         match self.validate(id_token, &pending).await {
                             Ok(validated) => validated,
                             Err(e @ EntryError::Token(_)) => {
-                                self.pending.take(&key).await?;
+                                if self
+                                    .pending
+                                    .replace(&key, &read, &Progress::Ended, pending.deadline)
+                                    .await?
+                                    .is_none()
+                                {
+                                    // Another return moved the entry on.
+                                    continue;
+                                }
                                 return Err(e);
                             }
                             Err(e) => return Err(e),
@@ -1003,15 +1012,32 @@ impl FederatedEntry {
         )
     }
 
-    /// Redeem `code` at the issuer within [`EXCHANGE_TIMEOUT`]. An attempt
-    /// abandoned there may have spent it.
-    async fn redeem(&self, code: &str, pending: &Pending) -> Redemption {
+    /// Redeem `code` at the issuer within [`EXCHANGE_TIMEOUT`], the entry's
+    /// deadline and the lease recorded at `leased_at`, whichever ends first.
+    /// With none of that time left the code is not sent; an attempt abandoned
+    /// after sending may have spent it.
+    async fn redeem(
+        &self,
+        code: &str,
+        pending: &Pending,
+        leased_at: tokio::time::Instant,
+    ) -> Redemption {
+        let now = tokio::time::Instant::now();
+        // An entry past its deadline leaves no time.
+        let entry_left = Duration::try_from(pending.deadline.duration_since(Timestamp::now()))
+            .unwrap_or_default();
+        let until = (now + EXCHANGE_TIMEOUT)
+            .min(now + entry_left)
+            .min(leased_at + EXCHANGE_LEASE - EXCHANGE_RECORDING);
+        if until <= now {
+            return Redemption::NotSent("no time was left to exchange the code".into());
+        }
         let code = EntryCode {
             code,
             redirect_uri: &pending.redirect_uri,
             code_verifier: &pending.code_verifier,
         };
-        tokio::time::timeout(EXCHANGE_TIMEOUT, self.issuers.redeem(&self.trusted, &code))
+        tokio::time::timeout_at(until, self.issuers.redeem(&self.trusted, &code))
             .await
             .unwrap_or_else(|_| Redemption::Unknown("no answer in time".into()))
     }

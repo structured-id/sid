@@ -629,6 +629,18 @@ async fn current_period(
 }
 
 async fn retire_periods(pool: &PgPool, before: Timestamp) -> SidResult<u64> {
+    // Read without the boundary lock: most passes find nothing, and issuing a
+    // period must not wait for them.
+    let due: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM operation_periods WHERE accepted_until < $1)",
+    )
+    .bind(before.pg())
+    .fetch_one(pool)
+    .await
+    .map_err(|e| SidError::Storage(format!("operation periods: {e}")))?;
+    if !due {
+        return Ok(0);
+    }
     let mut tx = pool
         .begin()
         .await

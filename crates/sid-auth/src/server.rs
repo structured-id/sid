@@ -54,11 +54,10 @@ impl AuthServer {
         let upstream = tonic::transport::Channel::from_shared(config.upstream.clone())
             .map_err(|e| anyhow::anyhow!("upstream {}: {e}", config.upstream))?
             .connect_timeout(std::time::Duration::from_secs(5))
-            .timeout(std::time::Duration::from_secs(5))
             .connect_lazy();
-        // Issuer calls end within the same bound, their whole answer included.
-        let issuer =
-            sid_infra::deadline::Deadline::new(upstream.clone(), std::time::Duration::from_secs(5));
+        // Issuer calls end within a bound, their whole answer included; the
+        // decision bounds every call it makes ([`Pdp::decide`]).
+        let issuer = sid_infra::deadline::issuer(upstream.clone());
         let checker = config
             .authz_checker
             .as_ref()

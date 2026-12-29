@@ -217,8 +217,8 @@ pub async fn key_is_admitted_once(store: &dyn CeremonyStateStore) {
 }
 
 /// A key admitted for a holder is confirmed to that holder and refused to
-/// any other while it lives; a confirmation does not extend it, and once it
-/// expires another holder takes it.
+/// any other while it lives; a confirmation does not extend it, once it
+/// expires another holder takes it, and only its own holder ends it early.
 pub async fn admission_is_confirmed_only_to_its_holder(store: &dyn CeremonyStateStore) {
     let (ns, key) = (namespace(), key());
     assert!(
@@ -256,6 +256,27 @@ pub async fn admission_is_confirmed_only_to_its_holder(store: &dyn CeremonyState
     assert!(
         !store
             .admit_for(&ns, &key, b"request-1", LONG)
+            .await
+            .unwrap()
+    );
+    // A holder ends its admission at once by replacing it for no time; one
+    // whose admission lapsed ends nothing of the next holder's.
+    let end = async |holder| {
+        store
+            .replace_ceremony_state(&ns, &key, holder, b"", Duration::ZERO)
+            .await
+    };
+    assert!(!end(b"request-1").await.unwrap());
+    assert!(
+        !store
+            .admit_for(&ns, &key, b"request-3", LONG)
+            .await
+            .unwrap()
+    );
+    assert!(end(b"request-2").await.unwrap());
+    assert!(
+        store
+            .admit_for(&ns, &key, b"request-3", LONG)
             .await
             .unwrap()
     );

@@ -150,6 +150,8 @@ enum Answer {
     Rotate { lifetime: i64 },
     /// Fails the call this way.
     Fail(fn(String) -> GrantFailure),
+    /// Does it only after this long.
+    After(Duration, Box<Answer>),
 }
 
 /// The application's client at the in-process issuer.
@@ -278,13 +280,18 @@ impl ApplicationClient for Client {
         refresh_token: String,
     ) -> Result<IssuedTokens, GrantFailure> {
         self.presented.lock().unwrap().push(refresh_token);
-        let answer = self
+        let mut answer = self
             .refreshes
             .lock()
             .unwrap()
             .pop_front()
             .unwrap_or(Answer::Rotate { lifetime: 300 });
+        while let Answer::After(delay, then) = answer {
+            tokio::time::sleep(delay).await;
+            answer = *then;
+        }
         match answer {
+            Answer::After(..) => unreachable!("waited out above"),
             Answer::Rotate { lifetime } => Ok(IssuedTokens {
                 access_token: self.access_token(RESOURCE, lifetime),
                 refresh_token: Some(self.refresh_token()),
@@ -904,10 +911,99 @@ async fn concurrent_calls_refresh_once() {
     );
 }
 
+/// A loaded issuer that answers a refresh after most of a minute is waited
+/// for, by the replica refreshing and by the one waiting for it: the grant is
+/// presented once and both use the new token.
+#[tokio::test(start_paused = true)]
+async fn a_slow_refresh_is_waited_for() {
+    let world = World::new();
+    let (first, second) = (world.replica(), world.replica());
+    let id = sign_in(&world, &first).await;
+    let before = expiring(&world, &id).await;
+    world.client.refreshes.lock().unwrap().push_back(slow(
+        Duration::from_secs(45),
+        Answer::Rotate { lifetime: 300 },
+    ));
+    let (call_a, call_b) = (
+        page_call(&id, &before.csrf_token),
+        page_call(&id, &before.csrf_token),
+    );
+    let (a, b) = tokio::join!(first.bearer(&call_a), second.bearer(&call_b));
+    let (a, b) = (a.unwrap(), b.unwrap());
+    assert_eq!(world.client.presented(), ["refresh-1"]);
+    assert_eq!(a.token().expose_secret(), b.token().expose_secret());
+    assert_ne!(
+        a.token().expose_secret(),
+        before.access_token.expose_secret()
+    );
+}
+
+/// The browser gave up on the call whose refresh was in flight: the refresh
+/// still ends and its tokens are stored. Dropped with the call, the rotated
+/// pair would be lost, and the replaced token presented after the claim's
+/// hold would read as theft and sign the user out.
+#[tokio::test(start_paused = true)]
+async fn an_abandoned_call_does_not_lose_its_refresh() {
+    let world = World::new();
+    let replica = world.replica();
+    let id = sign_in(&world, &replica).await;
+    let before = expiring(&world, &id).await;
+    world.client.refreshes.lock().unwrap().push_back(slow(
+        Duration::from_secs(20),
+        Answer::Rotate { lifetime: 300 },
+    ));
+    let call = page_call(&id, &before.csrf_token);
+    tokio::time::timeout(Duration::from_secs(1), replica.bearer(&call))
+        .await
+        .expect_err("the browser gave up first");
+    let after = replica.bearer(&call).await.unwrap();
+    assert_ne!(
+        after.token().expose_secret(),
+        before.access_token.expose_secret()
+    );
+    assert_eq!(world.client.presented(), ["refresh-1"]);
+}
+
+/// A failed refresh is over at once for everyone: the replica waiting for it
+/// reports the failure then, not when the claim's hold runs out, and the next
+/// call refreshes.
+#[tokio::test(start_paused = true)]
+async fn a_failed_refresh_holds_nobody() {
+    let world = World::new();
+    let (first, second) = (world.replica(), world.replica());
+    let id = sign_in(&world, &first).await;
+    let csrf = expiring(&world, &id).await.csrf_token;
+    world.client.refreshes.lock().unwrap().push_back(slow(
+        Duration::from_secs(1),
+        Answer::Fail(GrantFailure::Declined),
+    ));
+    let started = tokio::time::Instant::now();
+    let (call_a, call_b) = (page_call(&id, &csrf), page_call(&id, &csrf));
+    let (a, b) = tokio::join!(first.bearer(&call_a), second.bearer(&call_b));
+    for refused in [a.unwrap_err(), b.unwrap_err()] {
+        assert!(
+            matches!(refused, SessionFailure::Unavailable { .. }),
+            "{refused:?}"
+        );
+    }
+    second.bearer(&page_call(&id, &csrf)).await.unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(world.client.presented(), ["refresh-1", "refresh-1"]);
+}
+
+/// `answer`, given only after `delay`.
+fn slow(delay: Duration, answer: Answer) -> Answer {
+    Answer::After(delay, Box::new(answer))
+}
+
 /// A refresh whose answer was lost may have rotated the grant: the session
-/// stays and the call is an outage. Nothing replays the refresh by itself,
-/// and while the lost refresh's claim holds no replica presents the same
-/// refresh token again; a call then reports the refresh unfinished.
+/// stays and the call is an outage. Nothing replays the refresh by itself;
+/// the next call presents the same token at once, while the issuer's grace
+/// window for a replaced token is still open, and the issuer decides.
 #[tokio::test(start_paused = true)]
 async fn a_lost_refresh_answer_keeps_the_session() {
     let world = World::new();
@@ -934,18 +1030,14 @@ async fn a_lost_refresh_answer_keeps_the_session() {
     assert_eq!(world.client.presented(), ["refresh-1"]);
     assert!(world.store().get_session(&id).await.unwrap().is_some());
 
-    let waited = replica.bearer(&page_call(&id, &csrf)).await.unwrap_err();
+    let started = tokio::time::Instant::now();
+    replica.bearer(&page_call(&id, &csrf)).await.unwrap();
+    assert_eq!(world.client.presented(), ["refresh-1", "refresh-1"]);
     assert!(
-        matches!(
-            waited,
-            SessionFailure::Unavailable {
-                dependency: "session store",
-                ..
-            }
-        ),
-        "{waited:?}"
+        started.elapsed() < REFRESH_POLL,
+        "the call waited out the lost refresh's claim: {:?}",
+        started.elapsed()
     );
-    assert_eq!(world.client.presented(), ["refresh-1"]);
 }
 
 /// An issuer that cannot serve the refresh now leaves the session as it was.

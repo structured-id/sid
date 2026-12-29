@@ -53,7 +53,6 @@ async fn main() -> anyhow::Result<()> {
     let grpc_channel = tonic::transport::Channel::from_shared(config.grpc_upstream().to_string())
         .expect("invalid gRPC upstream URL")
         .connect_timeout(std::time::Duration::from_secs(5))
-        .timeout(std::time::Duration::from_secs(5))
         .connect_lazy();
 
     // One cache for both things replicas must agree on: the sessions below

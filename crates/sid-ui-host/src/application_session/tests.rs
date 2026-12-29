@@ -802,7 +802,7 @@ async fn only_the_applications_origin_uses_the_session() {
 struct SlowIssuers;
 
 /// Longer than a refresh claim's hold.
-const SLOW_LOOKUP: Duration = Duration::from_secs(20);
+const SLOW_LOOKUP: Duration = Duration::from_secs(300);
 
 #[async_trait::async_trait]
 impl IssuerSource for SlowIssuers {
@@ -882,18 +882,9 @@ impl tower::Service<http::Request<tonic::body::Body>> for RotatingIssuer {
 /// verifying the returned token and storing it. Past the claim another replica
 /// may present the same refresh token, so a verification that is still
 /// waiting on a slow directory then is abandoned, not completed late.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_refresh_ends_within_its_claim() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    tokio::spawn(
-        tonic::transport::Server::builder()
-            .add_service(RotatingIssuer)
-            .serve_with_incoming(tonic::transport::server::TcpIncoming::from(listener)),
-    );
-    let channel =
-        sid_infra::deadline::bounded_channel(&format!("http://{address}"), Duration::from_secs(10))
-            .unwrap();
+    let channel = sid_infra::deadline::in_process(RotatingIssuer);
     let key = ClientKey::generate_ed25519().unwrap().0;
     let client = RpClient::delivered(key, INSTALLATION.into(), channel, connection()).unwrap();
     let sessions = Arc::new(BffSessionStore::new(memory(), LONG, LONG, LONG));

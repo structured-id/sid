@@ -581,6 +581,7 @@ fn pending_with(receiver: Receiver, current: bool) -> Arc<PendingQuestion> {
         token: "t".into(),
         confirmation: None,
         current,
+        until: admission_ends(),
     })
 }
 

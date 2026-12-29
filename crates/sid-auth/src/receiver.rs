@@ -99,6 +99,8 @@ struct PendingQuestion {
     /// The issuer reported the token active at admission: its owner may be
     /// let through without a question ([`allow_owner`]).
     current: bool,
+    /// When the call's admission runs out of time, the question included.
+    until: tokio::time::Instant,
 }
 
 impl std::fmt::Debug for PendingQuestion {
@@ -131,11 +133,10 @@ impl Receiver {
         let upstream = tonic::transport::Channel::from_shared(config.upstream.clone())
             .map_err(|e| anyhow::anyhow!("upstream {}: {e}", config.upstream))?
             .connect_timeout(std::time::Duration::from_secs(5))
-            .timeout(std::time::Duration::from_secs(5))
             .connect_lazy();
-        // Issuer calls end within the same bound, their whole answer included.
-        let issuer =
-            sid_infra::deadline::Deadline::new(upstream.clone(), std::time::Duration::from_secs(5));
+        // Issuer calls end within a bound, their whole answer included; an
+        // admission bounds every call it makes ([`in_time`]).
+        let issuer = sid_infra::deadline::issuer(upstream.clone());
         let checker = ClientCredential::checker(&config.checker, issuer.clone())?;
         Ok(Self::new(
             name,
@@ -182,16 +183,19 @@ impl Receiver {
         rule: &AccessRule,
         action: &str,
     ) -> Result<Admitted, Status> {
-        let verified = self.verify(method, path, headers).await?;
-        ceiling(rule, &verified.claims)?;
-        // The question admits the call's proof at the issuer within its own
-        // exchange.
-        self.decide(&verified, action, "").await?;
-        Ok(Admitted {
-            claims: verified.claims,
-            resource: verified.resource,
-            decision: Decision::Allowed,
+        in_time(admission_ends(), async {
+            let verified = self.verify(method, path, headers).await?;
+            ceiling(rule, &verified.claims)?;
+            // The question admits the call's proof at the issuer within its
+            // own exchange.
+            self.decide(&verified, action, "").await?;
+            Ok(Admitted {
+                claims: verified.claims,
+                resource: verified.resource,
+                decision: Decision::Allowed,
+            })
         })
+        .await
     }
 
     /// Admit a call to `path` made with `method` and `headers` as
@@ -207,57 +211,65 @@ impl Receiver {
         action: &str,
         owned: bool,
     ) -> Result<Admitted, Status> {
-        let verified = self.verify(method, path, headers).await?;
-        // The credential's kind and scopes bound every caller, the owner
-        // let through by the handler included.
-        ceiling(rule, &verified.claims)?;
-        // An owner is let through without a question, so whether the token is
-        // still current is asked of its issuer now (RFC 7662 §2.2).
-        if owned {
-            match self.checker.introspect(verified.presented.token()).await {
-                Ok(true) => {}
-                Ok(false) => return Err(unauthenticated()),
-                Err(e) => {
-                    return Err(sid_infra::grpc_error::refuse::dependency_unavailable(
-                        "token state",
-                        e,
-                    ));
+        let until = admission_ends();
+        in_time(until, async {
+            let verified = self.verify(method, path, headers).await?;
+            // The credential's kind and scopes bound every caller, the owner
+            // let through by the handler included.
+            ceiling(rule, &verified.claims)?;
+            // An owner is let through without a question, so whether the token
+            // is still current is asked of its issuer now (RFC 7662 §2.2).
+            if owned {
+                match self.checker.introspect(verified.presented.token()).await {
+                    Ok(true) => {}
+                    Ok(false) => return Err(unauthenticated()),
+                    Err(e) => {
+                        return Err(sid_infra::grpc_error::refuse::dependency_unavailable(
+                            "token state",
+                            e,
+                        ));
+                    }
                 }
             }
-        }
-        // No question is asked before the handler names the object, so the
-        // issuer admits the call's proof now: a replayed proof reaches no
-        // handler.
-        if let Some(confirmation) = &verified.confirmation {
-            match crate::auth::permission::admit(
-                Some(&self.checker),
-                &self.authz,
-                &self.name,
-                &self.target.issuer,
-                verified.presented.token(),
-                verified.resource,
-                confirmation,
-            )
-            .await
-            .map_err(|e| {
-                sid_infra::grpc_error::refuse::dependency_unavailable("sender proof admission", e)
-            })? {
-                true => {}
-                false => return Err(unauthenticated()),
+            // No question is asked before the handler names the object, so the
+            // issuer admits the call's proof now: a replayed proof reaches no
+            // handler.
+            if let Some(confirmation) = &verified.confirmation {
+                match crate::auth::permission::admit(
+                    Some(&self.checker),
+                    &self.authz,
+                    &self.name,
+                    &self.target.issuer,
+                    verified.presented.token(),
+                    verified.resource,
+                    confirmation,
+                )
+                .await
+                .map_err(|e| {
+                    sid_infra::grpc_error::refuse::dependency_unavailable(
+                        "sender proof admission",
+                        e,
+                    )
+                })? {
+                    true => {}
+                    false => return Err(unauthenticated()),
+                }
             }
-        }
-        let pending = PendingQuestion {
-            receiver: self.clone(),
-            action: action.to_owned(),
-            token: verified.presented.token().into(),
-            confirmation: verified.confirmation,
-            current: owned,
-        };
-        Ok(Admitted {
-            claims: verified.claims,
-            resource: verified.resource,
-            decision: Decision::Pending(Arc::new(pending)),
+            let pending = PendingQuestion {
+                receiver: self.clone(),
+                action: action.to_owned(),
+                token: verified.presented.token().into(),
+                confirmation: verified.confirmation,
+                current: owned,
+                until,
+            };
+            Ok(Admitted {
+                claims: verified.claims,
+                resource: verified.resource,
+                decision: Decision::Pending(Arc::new(pending)),
+            })
         })
+        .await
     }
 
     /// The issuer's decision on `verified`'s subject performing `action` on
@@ -423,6 +435,27 @@ impl<S: NamedService> Guarded<S> {
     }
 }
 
+/// When an admission beginning now runs out of time: it has the time of one
+/// issuer call however many calls it takes.
+fn admission_ends() -> tokio::time::Instant {
+    tokio::time::Instant::now() + sid_infra::deadline::ISSUER_CALL_TIMEOUT
+}
+
+/// `work` of an admission, unavailable unless done by `until`.
+async fn in_time<T>(
+    until: tokio::time::Instant,
+    work: impl Future<Output = Result<T, Status>>,
+) -> Result<T, Status> {
+    tokio::time::timeout_at(until, work)
+        .await
+        .unwrap_or_else(|elapsed| {
+            Err(sid_infra::grpc_error::refuse::dependency_unavailable(
+                "authorization check",
+                elapsed,
+            ))
+        })
+}
+
 /// The credential kind the issuer stated for a resource token; a token
 /// without one is no credential a receiver admits.
 fn kind_of(claims: &ForwardAuthClaims) -> Option<CredentialKind> {
@@ -569,17 +602,18 @@ pub async fn authorize_object<T>(
             .extensions()
             .get::<Admitted>()
             .ok_or_else(unauthenticated)?;
-        pending
-            .receiver
-            .ask(
+        in_time(
+            pending.until,
+            pending.receiver.ask(
                 pending.token.expose_secret(),
                 &admitted.claims,
                 admitted.resource,
                 pending.confirmation.as_ref(),
                 &pending.action,
                 object,
-            )
-            .await?;
+            ),
+        )
+        .await?;
     }
     let admitted = request
         .extensions_mut()
