@@ -588,9 +588,14 @@ impl RoleAssignment {
     /// administrator role across the installation: the one assignment that
     /// allows every action on every project and protected resource.
     pub fn administers_installation(&self) -> bool {
+        self.administers_installation_at(Timestamp::now())
+    }
+
+    /// [`Self::administers_installation`] at the instant `at`.
+    pub fn administers_installation_at(&self, at: Timestamp) -> bool {
         self.role_id == INSTALLATION_ADMINISTRATOR_ROLE_ID
             && self.scope.as_deref() == Some(INSTALLATION_SCOPE)
-            && !self.is_expired()
+            && !self.is_expired_at(at)
     }
 
     /// The protected resource this assignment is scoped to, if any.
@@ -609,9 +614,14 @@ impl RoleAssignment {
 
     /// Check if this assignment has expired.
     pub fn is_expired(&self) -> bool {
-        self.expires_at
-            .map(|exp| Timestamp::now() > exp)
-            .unwrap_or(false)
+        self.is_expired_at(Timestamp::now())
+    }
+
+    /// Whether this assignment has ended at the instant `at`: it holds until
+    /// its expiry and no longer from that instant on. One without an expiry
+    /// never ends.
+    pub fn is_expired_at(&self, at: Timestamp) -> bool {
+        self.expires_at.is_some_and(|end| at >= end)
     }
 
     /// Hours remaining until expiry, or None if no expiry / already expired.

@@ -72,9 +72,10 @@ impl<S: StorageBackend + ?Sized> RbacService<S> {
             .await?;
         let mut seen_role_ids = HashSet::new();
         let mut effective_role_ids = Vec::new();
+        let now = jiff::Timestamp::now();
         for assignment in &assignments {
             // A role held on one protected resource counts only there.
-            if assignment.is_expired() || assignment.resource_scope().is_some() {
+            if assignment.is_expired_at(now) || assignment.resource_scope().is_some() {
                 continue;
             }
             if seen_role_ids.insert(assignment.role_id) {
@@ -206,20 +207,27 @@ impl GrantTarget {
     }
 }
 
-/// The roles `assignments` bring to a decision on `target`, in assignment
-/// order, each role once: the unexpired assignments that count there, and
-/// the installation administrator's (`None`), which counts everywhere.
-pub(crate) fn picks(assignments: &[RoleAssignment], target: GrantTarget) -> Vec<Option<RoleId>> {
+/// The roles `assignments` bring to a decision on `target` made at `now`, in
+/// assignment order, each role once: the assignments unexpired then that
+/// count there, and the installation administrator's (`None`), which counts
+/// everywhere.
+pub(crate) fn picks(
+    assignments: &[RoleAssignment],
+    target: GrantTarget,
+    now: jiff::Timestamp,
+) -> Vec<Option<RoleId>> {
     let mut seen = HashSet::new();
     let mut picked = Vec::new();
     for assignment in assignments {
-        if assignment.administers_installation() {
+        if assignment.administers_installation_at(now) {
             if seen.insert(assignment.role_id) {
                 picked.push(None);
             }
             continue;
         }
-        if assignment.is_expired() || !target.counts(assignment) || !seen.insert(assignment.role_id)
+        if assignment.is_expired_at(now)
+            || !target.counts(assignment)
+            || !seen.insert(assignment.role_id)
         {
             continue;
         }

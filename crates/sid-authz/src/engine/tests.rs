@@ -251,6 +251,83 @@ async fn test_check_expired_role_denies() {
     assert!(!resp.is_allowed());
 }
 
+/// The decision of `engine` on `request` made at `at`.
+async fn allowed_at(
+    engine: &CeAuthzEngine<MockStorage>,
+    request: &AuthzCheckRequest,
+    at: jiff::Timestamp,
+) -> bool {
+    engine
+        .decide(request, None, &mut Reads::at(at))
+        .await
+        .unwrap()
+        .is_allowed()
+}
+
+// A temporary assignment grants up to its end and nothing from that instant
+// on. Bug prevented: the instant of the end itself still granting.
+#[tokio::test]
+async fn a_temporary_assignment_ends_at_its_expiry() {
+    let (engine, storage, project_id) = setup().await;
+    let profile_id = ProfileId::generate();
+    let role = create_test_role(project_id, "temp", &["profiles:read"]);
+    storage
+        .create_role(&role, AuditEntry::system("test", "test").into())
+        .await
+        .unwrap();
+    let end = jiff::Timestamp::now() + jiff::SignedDuration::from_hours(8);
+    storage
+        .create_role_assignment(
+            &RoleAssignment::new(RoleAssignmentPrincipal::Profile(profile_id), role.id)
+                .with_expiry(end),
+            AuditEntry::system("test", "test").into(),
+        )
+        .await
+        .unwrap();
+    let request = AuthzCheckRequest {
+        subject: format!("user:{profile_id}"),
+        action: "profiles:read".into(),
+        resource: format!("project:{project_id}"),
+        context: Default::default(),
+    };
+
+    let before = end - jiff::SignedDuration::from_nanos(1);
+    assert!(allowed_at(&engine, &request, before).await, "before");
+    assert!(!allowed_at(&engine, &request, end).await, "at the end");
+}
+
+// An installation administrator assigned without an end stays authorized
+// past 90 days, and a revocation ends it whatever the time. Bug prevented: a
+// hidden lifetime on an assignment that names none.
+#[tokio::test]
+async fn an_administrator_without_an_end_holds_until_revoked() {
+    let (engine, storage, project_id) = setup().await;
+    let admin = ProfileId::generate();
+    let assignment = RoleAssignment::new(
+        RoleAssignmentPrincipal::Profile(admin),
+        Role::installation_administrator().id,
+    )
+    .on_installation();
+    storage
+        .create_role_assignment(&assignment, AuditEntry::system("test", "test").into())
+        .await
+        .unwrap();
+    let request = AuthzCheckRequest {
+        subject: format!("user:{admin}"),
+        action: "profiles:read".into(),
+        resource: format!("project:{project_id}"),
+        context: Default::default(),
+    };
+
+    let later = jiff::Timestamp::now() + jiff::SignedDuration::from_hours(91 * 24);
+    assert!(allowed_at(&engine, &request, later).await, "after 91 days");
+    storage
+        .delete_role_assignment(assignment.id, AuditEntry::system("test", "test").into())
+        .await
+        .unwrap();
+    assert!(!allowed_at(&engine, &request, later).await, "revoked");
+}
+
 #[tokio::test]
 async fn test_check_invalid_subject() {
     let (engine, _, project_id) = setup().await;
