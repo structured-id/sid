@@ -1013,9 +1013,9 @@ checksum = "396de984970346b0d9e93d1415082923c679e5ae5c3ee3dcbd104f5610af126b"
 
 [[package]]
 name = "coordinode-client"
-version = "0.20.0"
+version = "0.21.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e436201417c6fdb59fc0d8200391acd7c71dc7fdd8c36ef8fd5577c2c0af3826"
+checksum = "da6b0dfc56c1f0dc52e313b32f163010cdfe8a29f97988d0a800a352c6f80cc6"
 dependencies = [
  "h2",
  "http-body",
@@ -1039,9 +1039,9 @@ dependencies = [
 
 [[package]]
 name = "coordinode-cluster"
-version = "0.20.0"
+version = "0.21.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7ef8b2724840bc608b6afbccc19de06e2f70ac7e807ba76eba3601bd6d2983aa"
+checksum = "00da8a70db3e02845105c5795db9a6b959deafd1439bbeaf3e3f48462ab392ed"
 dependencies = [
  "coordinode-storage",
  "parking_lot 0.13.0",
@@ -1054,9 +1054,9 @@ dependencies = [
 
 [[package]]
 name = "coordinode-core"
-version = "0.20.0"
+version = "0.21.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bae8193de41ccd4e40d3075626355ac01c226175c06cc21776b375da130624e4"
+checksum = "075591395ebaddab7d4c75b7578fabee524604d235827023deb53633e2c8c636"
 dependencies = [
  "atomic-waker",
  "bytes",
@@ -1076,9 +1076,9 @@ dependencies = [
 
 [[package]]
 name = "coordinode-embed"
-version = "0.20.0"
+version = "0.21.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b67cf6e348cb015fe15d3913acf7702475c6044e2ac209ff8341d1f80de59d2e"
+checksum = "a67be30444511cb876bda5b42b7f5bbd2db23a1b5335e082a9b355804cdd9eb7"
 dependencies = [
  "coordinode-core",
  "coordinode-lsm-tree",
@@ -1129,9 +1129,9 @@ dependencies = [
 
 [[package]]
 name = "coordinode-modality"
-version = "0.20.0"
+version = "0.21.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e75222afebe66469921a6a17b18365d0376af51798bb86d50f55802afe0e7c49"
+checksum = "e8d54ca80f41eaebb5ccab387049eb3599aff0f0c477783b9148af503ba38e64"
 dependencies = [
  "bytes",
  "coordinode-core",
@@ -1149,9 +1149,9 @@ dependencies = [
 
 [[package]]
 name = "coordinode-query"
-version = "0.20.0"
+version = "0.21.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3121fa74fcf1975044171f4b9a7db153e6a3fb95325e8bdd9a86d0428cd7dfeb"
+checksum = "e2149f4c100c48a01056f65f3a9a94e09bb631cda572b534cc2507dedfbe5133"
 dependencies = [
  "coordinode-cluster",
  "coordinode-core",
@@ -1182,9 +1182,9 @@ dependencies = [
 
 [[package]]
 name = "coordinode-replicate"
-version = "0.20.0"
+version = "0.21.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "16bcc1518fbb615c63149256140775cd07e10ac445c90ef8a1480b4b26cd3263"
+checksum = "8c9e692881209140315895ab7682873a0e771085e4546d0d1553168f11314036"
 dependencies = [
  "coordinode-core",
  "coordinode-storage",
@@ -1198,9 +1198,9 @@ dependencies = [
 
 [[package]]
 name = "coordinode-search"
-version = "0.20.0"
+version = "0.21.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0c741726443190bf034796943d4f1ce56ff4031608dfe4f904b97023b94a14c5"
+checksum = "f1105ee8ac062938370650e33472a7a47939da903b011fc8beb11f65647f2cb0"
 dependencies = [
  "aes-gcm",
  "coordinode-core",
@@ -1209,6 +1209,7 @@ dependencies = [
  "hmac",
  "parking_lot 0.13.0",
  "rand 0.10.5",
+ "safer_owning_ref",
  "serde",
  "sha2 0.11.3",
  "tantivy",
@@ -1219,9 +1220,9 @@ dependencies = [
 
 [[package]]
 name = "coordinode-storage"
-version = "0.20.0"
+version = "0.21.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b301623732e167ced636ad61dfdf7fae69807ce7138aecca6076044d653e8f35"
+checksum = "ad1f95f4391a54887637a214bbb8477a890a10904e3495bc45f83552ca7c496c"
 dependencies = [
  "bytes",
  "coordinode-core",
@@ -1252,9 +1253,9 @@ dependencies = [
 
 [[package]]
 name = "coordinode-vector"
-version = "0.20.0"
+version = "0.21.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a6989c596f0c8d520e025ae94532b154565574e2660490fada145b6a15ee36f5"
+checksum = "24a331f60fd5d8b3973579f72ee114e94a128ad3b4cb52821aef20d3f9544278"
 dependencies = [
  "coordinode-core",
  "coordinode-storage",
@@ -3699,6 +3700,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "maybe-dangling"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "59dbb09ed53f8e4f314e353dc6c1853ae5b4c480a668a422657804a544ea9f65"
+
+[[package]]
 name = "maybe-rayon"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5518,6 +5525,16 @@ name = "saa"
 version = "5.6.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f38ee1614d412d25c4d210d230b039b301bd8c0d45e17a0d26327826d9d0c37a"
+
+[[package]]
+name = "safer_owning_ref"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c1202383da87cfa1ab63f548bbb12e1dc22c256f885a7c30c4e433be49e6c1ba"
+dependencies = [
+ "maybe-dangling",
+ "stable_deref_trait",
+]
 
 [[package]]
 name = "salsa20"
