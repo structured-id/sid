@@ -5,7 +5,7 @@
 use sid_authn::credential_enrollment::{EnrollmentError, EnrollmentRefusal};
 use tonic::Status;
 
-use crate::grpc_error::refuse::storage_failure;
+use crate::grpc_error::refuse::{not_found, storage_failure};
 use crate::grpc_error::{ApiError, ErrorReason, IntoStatus};
 
 impl IntoStatus for EnrollmentRefusal {
@@ -53,6 +53,9 @@ impl IntoStatus for EnrollmentError {
             EnrollmentError::Caller(e) => e.into_status(),
             EnrollmentError::SessionInvalid => {
                 ApiError::new(ErrorReason::TokenInvalid, "authentication required").into()
+            }
+            EnrollmentError::ProfileNotFound(id) => {
+                not_found(ErrorReason::ProfileNotFound, "Profile", id.to_string())
             }
             EnrollmentError::Storage(e) => storage_failure(e),
         }

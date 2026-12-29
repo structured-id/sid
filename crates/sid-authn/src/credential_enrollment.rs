@@ -185,6 +185,9 @@ pub enum EnrollmentError {
     /// The caller's token names no live session of its own Profile.
     #[error("the caller's session is not its own live session")]
     SessionInvalid,
+    /// The session stands, and its Profile is no longer stored.
+    #[error("profile {0} not found")]
+    ProfileNotFound(ProfileId),
     /// The stored session or credentials could not be read.
     #[error("storage: {0}")]
     Storage(sid_core::Error),
@@ -373,7 +376,7 @@ async fn keeps_credentials(
         .get_profile(profile)
         .await
         .map_err(EnrollmentError::Storage)?
-        .ok_or(EnrollmentError::SessionInvalid)?;
+        .ok_or(EnrollmentError::ProfileNotFound(profile))?;
     if account.profile_type.is_local() {
         Ok(())
     } else {
