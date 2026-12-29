@@ -63,6 +63,7 @@ fn sign_in_with(storage: Arc<dyn StorageBackend>, jwt: Option<Arc<JwtService>>) 
         captcha_provider: Arc::new(sid_authn::captcha::SidPowProvider::new([0u8; 32], 4, 300)),
         opaque: opaque(),
         keys: keys(),
+        passkeys: true,
     })
 }
 

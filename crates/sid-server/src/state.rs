@@ -6,7 +6,6 @@ use sid_authn::oauth2::OAuth2Server;
 use sid_authn::opaque::OpaqueRouter;
 use sid_authn::opaque_zkpp::ZkppOpaqueServer;
 use sid_authn::revocation_cache::RevocationCache;
-use sid_authn::webauthn::WebAuthnServer;
 use sid_core::{Error as SidError, Result as SidResult};
 use sid_plugin::StorageBackend;
 use std::sync::Arc;
@@ -17,7 +16,6 @@ use crate::feature_flags::FeatureFlagService;
 pub struct AppState {
     pub storage: Arc<dyn StorageBackend>,
     pub oauth2: Arc<OAuth2Server>,
-    pub webauthn: Arc<WebAuthnServer>,
     /// What access tokens are verified with.
     pub tokens: Arc<TokenVerifier>,
     pub opaque_router: Arc<OpaqueRouter>,

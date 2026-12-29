@@ -6,6 +6,7 @@ use sid_core::models::{AuditEntry, InviteConfig, MutationContext};
 const SERVED: Served = Served {
     registration: true,
     password_reset: true,
+    passkeys: true,
 };
 
 fn policy(mode: EnrollmentMode) -> EnrollmentPolicy {
@@ -129,11 +130,23 @@ fn test_projection_names_what_the_engine_serves() {
         &policy(EnrollmentMode::Open),
         7,
         Served {
-            registration: true,
             password_reset: false,
+            ..SERVED
         },
     );
     assert!(!without_reset.password_reset_open);
+
+    // Without a relying party the page is not told of passkeys, so it shows
+    // no button and starts no browser prompt.
+    let without_passkeys = projection(
+        &policy(EnrollmentMode::Open),
+        7,
+        Served {
+            passkeys: false,
+            ..SERVED
+        },
+    );
+    assert_eq!(without_passkeys.sign_in_methods, ["opaque"]);
 }
 
 /// The host's own registration switch closes the page under a mode that is

@@ -137,7 +137,10 @@ impl Assertion {
 /// Passkey ceremonies at one relying party, with the ceremonies started and
 /// not yet finished.
 pub struct Passkeys {
-    webauthn: Arc<WebAuthnServer>,
+    /// None on an installation without a relying party (one reached only at
+    /// an IP address, which is no RP ID: WebAuthn Level 3 §4): every
+    /// ceremony is then refused before it reads or writes anything.
+    webauthn: Option<Arc<WebAuthnServer>>,
     /// The profile each started ceremony binds a passkey to or signs in:
     /// only that profile may finish it.
     ceremonies: ChallengeStore<ProfileId>,
@@ -159,7 +162,7 @@ const CEREMONY_TTL: std::time::Duration = std::time::Duration::from_secs(300);
 impl Passkeys {
     /// Ceremonies of `webauthn`, kept in `ceremonies` sealed by `keys`.
     pub fn new(
-        webauthn: Arc<WebAuthnServer>,
+        webauthn: Option<Arc<WebAuthnServer>>,
         ceremonies: Arc<dyn sid_plugin::CeremonyStateStore>,
         keys: Arc<dyn sid_keys::KeyManager>,
     ) -> Self {
@@ -187,9 +190,12 @@ impl Passkeys {
         }
     }
 
-    /// The relying party ID every user handle and passkey is scoped to.
-    pub fn rp_id(&self) -> &str {
-        self.webauthn.rp_id()
+    /// The relying party every user handle and passkey is scoped to, or the
+    /// refusal of an installation that has none.
+    pub fn relying_party(&self) -> Result<&WebAuthnServer, SignInError> {
+        self.webauthn
+            .as_deref()
+            .ok_or(SignInError::PasskeysNotConfigured)
     }
 
     /// Start the first passkey of the registration whose context is
@@ -202,7 +208,7 @@ impl Passkeys {
         name: &str,
     ) -> Result<PasskeyRegistrationStartResponse, PasskeyError> {
         let result = self
-            .webauthn
+            .relying_party()?
             .registration_start::<ProfileId>(user_handle, name, &[])
             .await
             .map_err(|e| internal("start a first passkey", e))?;
@@ -227,6 +233,7 @@ impl Passkeys {
         user_handle: WebAuthnUserHandle,
         credential: &[u8],
     ) -> Result<RegisteredPasskey, PasskeyError> {
+        let relying_party = self.relying_party()?;
         let credential =
             RegistrationResponse::parse(credential).map_err(|_| PasskeyError::InvalidField {
                 field: "credential",
@@ -244,8 +251,7 @@ impl Passkeys {
         if started_by != context {
             return Err(expired());
         }
-        let passkey = self
-            .webauthn
+        let passkey = relying_party
             .registration_finish(&credential)
             .await
             .map_err(|e| match e {
@@ -297,6 +303,7 @@ impl Passkeys {
         login_policy: &dyn LoginPolicySource,
         caller: &Caller,
     ) -> Result<WebAuthnRegistrationStartResponse, PasskeyError> {
+        self.relying_party()?;
         self.binding_authority(sign_in, login_policy, caller)
             .await?;
         let result = self
@@ -323,6 +330,7 @@ impl Passkeys {
         login_policy: &dyn LoginPolicySource,
         pending: &Session,
     ) -> Result<WebAuthnRegistrationStartResponse, PasskeyError> {
+        self.relying_party()?;
         if !sign_in.may_register_passkey(login_policy, pending).await? {
             // A proof that no longer holds (a kept factor revoked) is refused
             // as such, not as a registration the sign-in does not owe.
@@ -364,6 +372,7 @@ impl Passkeys {
         native_key: Option<&str>,
         request: WebAuthnRegistrationFinishRequest,
     ) -> Result<(WebAuthnRegistrationFinishResponse, SignedIn), PasskeyError> {
+        self.relying_party()?;
         if !sign_in.may_register_passkey(login_policy, &pending).await? {
             // Only the passkey this sign-in's own registration named and
             // bound lets it go on here: one another context registered for
@@ -486,6 +495,7 @@ impl Passkeys {
         profile_id: ProfileId,
         purpose: MutationPurpose,
     ) -> Result<sid_authn::webauthn::CeremonyStart, PasskeyError> {
+        let relying_party = self.relying_party()?;
         let storage = sign_in.storage();
         let profile = storage
             .get_profile(profile_id)
@@ -498,7 +508,7 @@ impl Passkeys {
         let user_handle = storage
             .ensure_webauthn_user_handle(
                 profile.id,
-                self.webauthn.rp_id(),
+                relying_party.rp_id(),
                 WebAuthnUserHandle(rand::random()),
                 MutationContext::from(AuditEntry::user(
                     profile.id.to_string(),
@@ -508,7 +518,7 @@ impl Passkeys {
                 .for_purpose(purpose),
             )
             .await?;
-        self.webauthn
+        relying_party
             .registration_start(
                 user_handle,
                 profile.username.as_deref().unwrap_or(""),
@@ -578,7 +588,7 @@ impl Passkeys {
         label: Option<String>,
     ) -> Result<Credential, PasskeyError> {
         let passkey = self
-            .webauthn
+            .relying_party()?
             .registration_finish(credential)
             .await
             .map_err(|e| match e {
@@ -609,6 +619,7 @@ impl Passkeys {
         caller: &Caller,
         request: WebAuthnRegistrationFinishRequest,
     ) -> Result<WebAuthnRegistrationFinishResponse, PasskeyError> {
+        self.relying_party()?;
         let profile_id = caller.profile_id;
         let credential = registration_response(&request.credential)?;
         // Another profile's pending ceremony reads as expired.
@@ -655,7 +666,7 @@ impl Passkeys {
         request: WebAuthnAuthenticationStartRequest,
     ) -> Result<WebAuthnAuthenticationStartResponse, PasskeyError> {
         let started = self
-            .webauthn
+            .relying_party()?
             .discoverable_authentication_start()
             .await
             .map_err(|e| internal("start passkey sign-in", e))?;
@@ -688,6 +699,7 @@ impl Passkeys {
         context: AttemptContext<'_>,
         native_key: Option<&str>,
     ) -> Result<FirstFactorSignedIn, PasskeyError> {
+        let relying_party = self.relying_party()?;
         let storage = sign_in.storage();
         let state_key = assertion.ceremony()?;
         // The login the ceremony was started with, or none; consumed here
@@ -704,7 +716,7 @@ impl Passkeys {
         // creates nothing.
         let user_handle = response.user_handle();
         let asserted = storage
-            .get_profile_by_webauthn_user_handle(self.webauthn.rp_id(), user_handle)
+            .get_profile_by_webauthn_user_handle(relying_party.rp_id(), user_handle)
             .await?;
         let profile = match login {
             // A named sign-in finishes only for the account its login
@@ -726,8 +738,7 @@ impl Passkeys {
                 .ok_or(PasskeyError::AuthenticationFailed)?,
         };
         let passkeys = active(storage.as_ref(), profile.id).await?;
-        let finished = self
-            .webauthn
+        let finished = relying_party
             .discoverable_authentication_finish(&response, user_handle, &passkeys)
             .await;
         let verified = match finished {

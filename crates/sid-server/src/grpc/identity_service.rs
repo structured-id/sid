@@ -222,6 +222,12 @@ impl IdentityServiceImpl {
         self
     }
 
+    /// State whether the installation has a WebAuthn relying party.
+    pub fn serving_passkeys(mut self, serves_passkeys: bool) -> Self {
+        self.identity.set_serves_passkeys(serves_passkeys);
+        self
+    }
+
     /// The authenticated caller of `request`.
     #[allow(clippy::result_large_err)]
     async fn caller<T>(&self, request: &Request<T>) -> Result<Caller, Status> {

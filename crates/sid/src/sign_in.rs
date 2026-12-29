@@ -38,7 +38,7 @@ use sid_authn::sign_in_security::{
 };
 use sid_core::Error as SidError;
 use sid_core::models::event::{Event, event_types};
-use sid_core::models::security_policy::SecurityPolicy;
+use sid_core::models::security_policy::{EnforcementMode, SecurityPolicy};
 use sid_core::models::session::AuthLevel;
 use sid_core::models::{
     ActorFence, AuditEntry, Credential, CredentialData, CredentialFence, MutationContext,
@@ -53,11 +53,18 @@ use sid_plugin::storage::StorageBackend;
 use sid_proto::sid::v1::authn::NativeCredentialSet;
 use tracing::{info, warn};
 
-/// The local sign-in methods the engine always serves, by the names the
-/// sign-in API uses: the password and a passkey through the discoverable
-/// flow. One list for what a page shows before an identifier is typed and
-/// for what is offered after it.
-pub const LOCAL_SIGN_IN_METHODS: [&str; 2] = ["opaque", "webauthn"];
+/// The local sign-in methods an installation serves, by the names the
+/// sign-in API uses: the password always, and a passkey through the
+/// discoverable flow where the installation has a relying party (`passkeys`).
+/// One list for what a page shows before an identifier is typed and for what
+/// is offered after it.
+pub(crate) fn local_sign_in_methods(passkeys: bool) -> Vec<String> {
+    let mut methods = vec!["opaque".to_owned()];
+    if passkeys {
+        methods.push("webauthn".to_owned());
+    }
+    methods
+}
 
 /// Why a sign-in is refused or failed.
 #[derive(Debug, thiserror::Error)]
@@ -104,6 +111,11 @@ pub enum SignInError {
     /// part of it. Refused before anything commits.
     #[error("bearer tokens are not served by this host")]
     BearerNotServed,
+    /// The installation has no WebAuthn relying party, and the call is a
+    /// passkey ceremony or the sign-in needs one: no other method the account
+    /// has meets its requirements. Refused before anything commits.
+    #[error("passkeys are not configured on this installation")]
+    PasskeysNotConfigured,
     /// The sign-in's kept state could not be read or written.
     #[error(transparent)]
     Ceremony(#[from] ChallengeStoreError),
@@ -304,6 +316,10 @@ pub struct SignInParts {
     pub opaque: Arc<OpaqueRouter>,
     /// Opens the sealed password files and seals the kept sign-in state.
     pub keys: Arc<dyn sid_keys::KeyManager>,
+    /// Whether the installation has a WebAuthn relying party: without one no
+    /// passkey is offered, and a sign-in only a passkey could complete is
+    /// refused with [`SignInError::PasskeysNotConfigured`].
+    pub passkeys: bool,
 }
 
 /// How long a started password sign-in may be finished.
@@ -345,6 +361,8 @@ struct Shared {
     captcha_provider: Arc<dyn CaptchaProvider>,
     opaque: Arc<OpaqueRouter>,
     keys: Arc<dyn sid_keys::KeyManager>,
+    /// Whether passkey ceremonies can run here.
+    passkeys: bool,
     /// Password sign-ins between start and finish.
     logins: ChallengeStore<PendingSignIn<ProfileId>>,
     /// The credential each pending second-factor context's first factor
@@ -372,6 +390,7 @@ impl SignIn {
                 ),
                 opaque: parts.opaque,
                 keys: parts.keys,
+                passkeys: parts.passkeys,
                 storage: parts.storage,
                 jwt: parts.jwt,
                 revocation: parts.revocation,
@@ -532,8 +551,46 @@ impl SignIn {
             attempt,
             &requirements,
         )
-        .await?;
+        .await
+        .map_err(|refusal| {
+            if self.owes_unserved_registration(&refusal, &requirements) {
+                SignInError::PasskeysNotConfigured
+            } else {
+                refusal.into()
+            }
+        })?;
         Ok(admitted.from_device(device, None))
+    }
+
+    /// Whether `refusal` asks for the passkey `requirements` make the account
+    /// register, which it cannot do here. Audit enforcement asks for none.
+    fn owes_unserved_registration(
+        &self,
+        refusal: &SignInRefusal,
+        requirements: &LoginRequirements,
+    ) -> bool {
+        !self.shared.passkeys
+            && requirements.enforcement != EnforcementMode::Audit
+            && matches!(refusal, SignInRefusal::StepUp(unmet) if unmet.passkey_enrollment)
+    }
+
+    /// The answer to a sign-in refused with `refusal` after none of the
+    /// account's factors could complete it: that passkeys are not configured
+    /// where only one could, `refusal` itself otherwise.
+    fn no_factor_completes(
+        &self,
+        refusal: SignInRefusal,
+        requirements: &LoginRequirements,
+    ) -> SignInError {
+        let only_a_passkey = self.owes_unserved_registration(&refusal, requirements)
+            || !self.shared.passkeys
+                && matches!(&refusal, SignInRefusal::StepUp(unmet)
+                    if crate::second_factor::a_passkey_can_meet(unmet));
+        if only_a_passkey {
+            SignInError::PasskeysNotConfigured
+        } else {
+            refusal.into()
+        }
     }
 
     /// [`Self::evaluate`] for a sign-in that may wait for a step-up it owes:
@@ -660,7 +717,7 @@ impl SignIn {
         };
         let credentials: &dyn CredentialStore<Owner = ProfileId> = self.shared.storage.as_ref();
         let device = context.user_agent.map(device_id);
-        sid_authn::sign_in_security::first_factor(
+        let (decision, admission) = sid_authn::sign_in_security::first_factor(
             &Rules(self),
             credentials,
             &profile_id,
@@ -672,27 +729,34 @@ impl SignIn {
             judged,
         )
         .await
-        .map(|(decision, admission)| {
-            let decision = match decision {
-                FirstFactor::Admitted(session) => {
-                    FirstFactor::Admitted(session.from_device(device, None))
-                }
-                FirstFactor::AwaitsSecondFactor {
-                    factors,
-                    enrollable,
-                    pending,
-                } => FirstFactor::AwaitsSecondFactor {
-                    factors,
-                    enrollable,
-                    pending: pending.from_device(device, None),
-                },
-            };
-            (decision, admission)
-        })
         .map_err(|refusal| match refusal {
-            FirstFactorRefusal::Rules(refusal) => refusal.into(),
+            FirstFactorRefusal::Rules(refusal) => self.no_factor_completes(refusal, requirements),
             FirstFactorRefusal::Factors(e) => factor_failure(e),
-        })
+        })?;
+        let decision = match decision {
+            FirstFactor::Admitted(session) => {
+                FirstFactor::Admitted(session.from_device(device, None))
+            }
+            // A second factor would only lead to the registration this
+            // installation cannot run: refused now, with no pending sign-in.
+            FirstFactor::AwaitsSecondFactor { .. }
+                if !self.shared.passkeys
+                    && requirements.passkey_enrollment
+                    && requirements.enforcement != EnforcementMode::Audit =>
+            {
+                return Err(SignInError::PasskeysNotConfigured);
+            }
+            FirstFactor::AwaitsSecondFactor {
+                factors,
+                enrollable,
+                pending,
+            } => FirstFactor::AwaitsSecondFactor {
+                factors,
+                enrollable,
+                pending: pending.from_device(device, None),
+            },
+        };
+        Ok((decision, admission))
     }
 
     /// Record `profile_id`'s sign-in from `client_ip`, the address the rules
@@ -907,9 +971,9 @@ impl SignIn {
     /// account: it is the same for every identifier of a type, so it cannot
     /// tell whether one has an account (WebAuthn Level 3 §14.6.2); each
     /// method's own step refuses an unknown account like a wrong secret.
-    /// Password and passkey sign-in are always served (passkeys through the
-    /// discoverable flow); magic links only with `magic_links`, and only to an
-    /// email address.
+    /// Password sign-in is always served; passkeys, through the discoverable
+    /// flow, where the installation has a relying party; magic links only with
+    /// `magic_links`, and only to an email address.
     pub fn sign_in_methods(
         &self,
         principal: &str,
@@ -917,10 +981,7 @@ impl SignIn {
     ) -> Result<sid_proto::sid::v1::ResolvePrincipalResponse, SignInError> {
         let handle = sid_authn::normalize::normalize_principal(principal)
             .map_err(|e| SignInError::InvalidIdentifier(e.to_string()))?;
-        let mut available_methods: Vec<String> = LOCAL_SIGN_IN_METHODS
-            .iter()
-            .map(|method| (*method).to_owned())
-            .collect();
+        let mut available_methods = local_sign_in_methods(self.shared.passkeys);
         if magic_links
             && handle.principal_type.to_principal_type()
                 == sid_core::models::principal::PrincipalType::Email

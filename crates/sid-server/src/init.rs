@@ -126,7 +126,6 @@ pub struct CeComponents {
     /// What the services that only accept tokens verify them with.
     pub tokens: Arc<TokenVerifier>,
     pub oauth2: Arc<OAuth2Server>,
-    pub webauthn: Arc<WebAuthnServer>,
     pub opaque_router: Arc<OpaqueRouter>,
     pub opaque_zkpp: Arc<arc_swap::ArcSwap<Option<Arc<ZkppOpaqueServer>>>>,
     /// When `opaque_zkpp` can serve password operations, reported on the
@@ -238,22 +237,29 @@ pub struct CeComponents {
 }
 
 /// The WebAuthn relying party: the ID (`SID_RP_ID`) and origin
-/// (`SID_RP_ORIGIN`) the deployment names. Both are required and nothing is
-/// derived for a missing one: the issuer and the login origin are separate
-/// settings. The origin must be exactly an origin, not a URL trimmed to one.
-/// Whether the origin's host is on the RP ID is checked by the relying party
-/// itself (WebAuthn Level 3 §5.1.4.1).
+/// (`SID_RP_ORIGIN`) the deployment names, or none when it names neither: the
+/// installation then serves no passkeys, as one reached only at an IP address,
+/// which is no RP ID. One without the other is refused, and nothing is derived
+/// for it: the issuer and the login origin are separate settings. An empty
+/// value, as a Compose file passes an unset variable, names nothing. The
+/// origin must be exactly an origin, not a URL trimmed to one. Whether the
+/// origin's host is on the RP ID is checked by the relying party itself
+/// (WebAuthn Level 3 §5.1.4.1).
 pub fn webauthn_relying_party(
     rp_id: Option<String>,
     rp_origin: Option<String>,
-) -> anyhow::Result<(String, Url)> {
-    let rp_id = rp_id.context("SID_RP_ID is required: the WebAuthn relying party ID")?;
-    let origin =
-        rp_origin.context("SID_RP_ORIGIN is required: the WebAuthn relying party origin")?;
+) -> anyhow::Result<Option<(String, Url)>> {
+    let named = |value: Option<String>| value.filter(|value| !value.is_empty());
+    let (rp_id, origin) = match (named(rp_id), named(rp_origin)) {
+        (None, None) => return Ok(None),
+        (Some(rp_id), Some(origin)) => (rp_id, origin),
+        (None, Some(_)) => anyhow::bail!("SID_RP_ID is required when SID_RP_ORIGIN is set"),
+        (Some(_), None) => anyhow::bail!("SID_RP_ORIGIN is required when SID_RP_ID is set"),
+    };
     // The same checks a stored pair passes.
     let pair = sid_core::models::PasskeySignIn::new(&rp_id, &origin)
         .context("SID_RP_ID and SID_RP_ORIGIN")?;
-    Ok((pair.rp_id().to_owned(), pair.main_origin().clone()))
+    Ok(Some((pair.rp_id().to_owned(), pair.main_origin().clone())))
 }
 
 /// The WebAuthn relying party ID and origin the installation's preparation
@@ -849,7 +855,7 @@ pub struct CeHost {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum PasskeySignInSource {
     /// `SID_RP_ID` and `SID_RP_ORIGIN` in the settings: a standalone or
-    /// embedded installation.
+    /// embedded installation. With neither set it serves no passkeys.
     #[default]
     Settings,
     /// The pair the installation's preparation stored in its web settings:
@@ -1325,19 +1331,26 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
     // ── WebAuthn ──
     // The relying party is the login origin the deployment names, or the
     // one the installation's preparation stored, never derived from the
-    // issuer.
-    let (rp_id, rp_origin_url) = match host.passkey_sign_in {
+    // issuer. A deployment that names none runs without passkeys.
+    let relying_party = match host.passkey_sign_in {
         PasskeySignInSource::Settings => {
             webauthn_relying_party(setting("SID_RP_ID")?, setting("SID_RP_ORIGIN")?)?
         }
-        PasskeySignInSource::Stored => stored_relying_party(storage.as_ref()).await?,
+        PasskeySignInSource::Stored => Some(stored_relying_party(storage.as_ref()).await?),
     };
-    let webauthn = Arc::new(WebAuthnServer::new(
-        &rp_id,
-        &rp_origin_url,
-        storage.clone(),
-        key_manager.clone(),
-    )?);
+    let webauthn = match relying_party {
+        Some((rp_id, origin)) => Some(Arc::new(WebAuthnServer::new(
+            &rp_id,
+            &origin,
+            storage.clone(),
+            key_manager.clone(),
+        )?)),
+        None => {
+            info!("SID_RP_ID and SID_RP_ORIGIN are not set: passkeys are off");
+            None
+        }
+    };
+    let serves_passkeys = webauthn.is_some();
 
     // ── ZKPP ──
     let zkpp_cache_dir = setting("SID_DATA_DIR")?.unwrap_or_else(|| ".sid-data".to_string());
@@ -1466,7 +1479,6 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
     let app_state = AppState {
         storage: storage.clone(),
         oauth2: oauth2.clone(),
-        webauthn: webauthn.clone(),
         tokens: tokens.clone(),
         opaque_router: opaque_router.clone(),
         opaque_zkpp: opaque_zkpp.clone(),
@@ -1550,7 +1562,8 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
         cascade_service.clone(),
         closure_service.clone(),
         data_export,
-    );
+    )
+    .serving_passkeys(serves_passkeys);
     // The passkey prompt follows the login policy the sign-ins follow.
     let identity_svc = Arc::new(match host.login_policy.clone() {
         Some(source) => identity_svc.with_login_policy(source),
@@ -1672,7 +1685,7 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
     let auth_svc = AuthServiceImpl::new(
         storage.clone(),
         oauth2.clone(),
-        webauthn.clone(),
+        webauthn,
         jwt.clone(),
         tokens.clone(),
         opaque_router.clone(),
@@ -1730,6 +1743,7 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
         sid::public_settings::Served {
             registration: feature_flags.is_registration_enabled().await,
             password_reset,
+            passkeys: serves_passkeys,
         },
     )
     .await
@@ -1753,6 +1767,7 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
                 settings.serve(sid::public_settings::Served {
                     registration: flags.is_registration_enabled().await,
                     password_reset,
+                    passkeys: serves_passkeys,
                 });
             }
         });
@@ -2008,7 +2023,6 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
         jwt,
         tokens,
         oauth2,
-        webauthn,
         opaque_router,
         opaque_zkpp,
         zkpp_ready,

@@ -292,6 +292,11 @@ fn step_up_can_meet(method: StepUpMethod, unmet: &Unmet, passkey_keys: &[&str]) 
     })
 }
 
+/// Whether some passkey, whatever its key method, could meet `unmet`.
+pub(crate) fn a_passkey_can_meet(unmet: &Unmet) -> bool {
+    step_up_can_meet(StepUpMethod::Webauthn, unmet, &["hwk", "swk"])
+}
+
 /// Whether a step-up by `method` is admitted at a session's `decay`: every
 /// method while fresh, a phishing-resistant passkey only at medium decay, and
 /// none past it, when only a full sign-in renews the session.
@@ -395,7 +400,9 @@ const CEREMONY_TTL: std::time::Duration = std::time::Duration::from_secs(300);
 /// The second factors of one installation, with the ceremonies started and
 /// not yet finished.
 pub struct SecondFactors {
-    webauthn: Arc<WebAuthnServer>,
+    /// None on an installation without a relying party: a passkey then steps
+    /// nothing up, an enrolled one included.
+    webauthn: Option<Arc<WebAuthnServer>>,
     /// The issuer whose step-up deliveries are sealed to it.
     issuer: String,
     /// The ceremonies every authority shares: TOTP and recovery codes.
@@ -407,7 +414,7 @@ pub struct SecondFactors {
 
 impl SecondFactors {
     pub fn new(
-        webauthn: Arc<WebAuthnServer>,
+        webauthn: Option<Arc<WebAuthnServer>>,
         issuer: String,
         ceremonies: Arc<dyn sid_plugin::CeremonyStateStore>,
         keys: Arc<dyn sid_keys::KeyManager>,
@@ -423,6 +430,14 @@ impl SecondFactors {
             ceremonies: FactorCeremonies::new(issuer.clone(), "profile", ceremonies, keys),
             issuer,
         }
+    }
+
+    /// The relying party of the passkey step-ups, or the refusal of an
+    /// installation that has none.
+    fn relying_party(&self) -> Result<&WebAuthnServer, SignInError> {
+        self.webauthn
+            .as_deref()
+            .ok_or(SignInError::PasskeysNotConfigured)
     }
 
     /// Accept `code` for `secret` once: a wrong code and a code already
@@ -976,6 +991,7 @@ impl SecondFactors {
             .await?
             .into_iter()
             .filter(|c| c.status.is_active())
+            .filter(|c| c.credential_type != CredentialType::WebAuthn || self.webauthn.is_some())
             .collect();
         let has = |kind| enrolled.iter().any(|c| c.credential_type == kind);
         let allowed: Vec<StepUpMethod> = [
@@ -1069,14 +1085,14 @@ impl SecondFactors {
                 Ok(answer(None, None, allowed))
             }
             StepUpMethod::Webauthn => {
+                let relying_party = self.relying_party()?;
                 let active =
                     crate::passkey::active(sign_in.storage().as_ref(), session.profile_id).await?;
                 let passkeys: Vec<&Credential> = active.iter().collect();
                 if passkeys.is_empty() {
                     return Err(SecondFactorError::NotEnrolled("passkey"));
                 }
-                let started = self
-                    .webauthn
+                let started = relying_party
                     .authentication_start(AssertionPurpose::StepUp, passkeys)
                     .await
                     .map_err(|e| internal("start passkey step-up", e))?;
@@ -1288,6 +1304,7 @@ impl SecondFactors {
                 (vec![RECOVERY_CODE_AMR], AuthLevel::Standard, spend)
             }
             StepUpMethod::Webauthn => {
+                let relying_party = self.relying_party()?;
                 let Some(complete_step_up_request::Proof::WebauthnAssertion(assertion)) =
                     request.proof
                 else {
@@ -1314,8 +1331,7 @@ impl SecondFactors {
                 }
                 let storage = sign_in.storage();
                 let passkeys = crate::passkey::active(storage.as_ref(), profile_id).await?;
-                let asserted = self
-                    .webauthn
+                let asserted = relying_party
                     .authentication_finish(AssertionPurpose::StepUp, &credential, &passkeys)
                     .await
                     .map_err(|e| match e {

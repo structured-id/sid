@@ -1100,6 +1100,9 @@ struct Options {
     /// The host's admission of the local sign-in; None keeps the sign-in
     /// page the only page running local ceremonies.
     local_admission: Option<Arc<dyn sid_authn::login_policy::LocalSignInAdmission>>,
+    /// Name no WebAuthn relying party, as an installation reached at an IP
+    /// address runs.
+    without_passkeys: bool,
 }
 
 /// What the authentication service is built from besides its storage and
@@ -1108,7 +1111,8 @@ pub struct AuthOptions {
     pub opaque_router: Arc<OpaqueRouter>,
     pub jwt: Arc<JwtService>,
     pub oauth2: Arc<OAuth2Server>,
-    pub webauthn: Arc<WebAuthnServer>,
+    /// The relying party; None serves no passkeys.
+    pub webauthn: Option<Arc<WebAuthnServer>>,
     pub revocation_cache: Arc<RevocationCache>,
     pub feature_flags: FeatureFlagService,
     pub magic_link: Option<Arc<MagicLinkService>>,
@@ -1545,7 +1549,7 @@ fn default_auth_options(
         opaque_router: test_opaque_router(),
         oauth2: Arc::new(OAuth2Server::new(*jwt.issuance())),
         jwt,
-        webauthn: test_webauthn(storage.clone()),
+        webauthn: Some(test_webauthn(storage.clone())),
         revocation_cache: revocation_cache.clone(),
         feature_flags: FeatureFlagService::disabled(),
         magic_link: None,
@@ -1583,7 +1587,7 @@ pub fn auth_service_before_keys(storage: Arc<dyn StorageBackend>) -> Arc<AuthSer
             opaque_router: test_opaque_router(),
             oauth2: Arc::new(OAuth2Server::new(*jwt.issuance())),
             jwt,
-            webauthn: test_webauthn(storage.clone()),
+            webauthn: Some(test_webauthn(storage.clone())),
             revocation_cache: revocation_cache.clone(),
             feature_flags: FeatureFlagService::disabled(),
             magic_link: None,
@@ -1714,6 +1718,7 @@ impl TestServices {
                 without_sign_in_page: false,
                 login_policy: None,
                 local_admission: None,
+                without_passkeys: false,
             },
         )
     }
@@ -1737,6 +1742,7 @@ impl TestServices {
                 without_sign_in_page: false,
                 login_policy: None,
                 local_admission: None,
+                without_passkeys: false,
             },
         )
     }
@@ -1760,6 +1766,7 @@ impl TestServices {
                 without_sign_in_page: false,
                 login_policy: None,
                 local_admission: None,
+                without_passkeys: false,
             },
         )
     }
@@ -1782,6 +1789,7 @@ impl TestServices {
                 without_sign_in_page: false,
                 login_policy: None,
                 local_admission: admission,
+                without_passkeys: false,
             },
         )
     }
@@ -1800,6 +1808,7 @@ impl TestServices {
                 without_sign_in_page: true,
                 login_policy: None,
                 local_admission: None,
+                without_passkeys: false,
             },
         )
     }
@@ -1821,6 +1830,7 @@ impl TestServices {
                 without_sign_in_page: false,
                 login_policy: None,
                 local_admission: None,
+                without_passkeys: false,
             },
         )
     }
@@ -1843,6 +1853,32 @@ impl TestServices {
                 without_sign_in_page: false,
                 login_policy: Some(source),
                 local_admission: None,
+                without_passkeys: false,
+            },
+        )
+    }
+
+    /// TestServices of an installation without a WebAuthn relying party,
+    /// under `policy`, with magic links on.
+    #[allow(dead_code)]
+    pub fn without_passkeys(
+        storage: MockStorage,
+        policy: &sid_core::models::SecurityPolicy,
+    ) -> Self {
+        Self::with_options(
+            storage,
+            FeatureFlagService::disabled(),
+            Options {
+                zkpp: None,
+                magic_links: true,
+                security_policy: None,
+                browser_cookie: None,
+                without_sign_in_page: false,
+                login_policy: Some(Arc::new(sid_authn::login_policy::FixedLoginPolicy::of(
+                    policy,
+                ))),
+                local_admission: None,
+                without_passkeys: true,
             },
         )
     }
@@ -1866,6 +1902,7 @@ impl TestServices {
                 without_sign_in_page: false,
                 login_policy: Some(source),
                 local_admission: Some(admission),
+                without_passkeys: false,
             },
         )
     }
@@ -1883,6 +1920,7 @@ impl TestServices {
                 without_sign_in_page: false,
                 login_policy: None,
                 local_admission: None,
+                without_passkeys: false,
             },
         )
     }
@@ -1899,6 +1937,7 @@ impl TestServices {
                 without_sign_in_page: false,
                 login_policy: None,
                 local_admission: None,
+                without_passkeys: false,
             },
         )
     }
@@ -1923,6 +1962,7 @@ impl TestServices {
                 without_sign_in_page: false,
                 login_policy: None,
                 local_admission: None,
+                without_passkeys: false,
             },
         )
     }
@@ -2043,6 +2083,7 @@ impl TestServices {
                 without_sign_in_page: false,
                 login_policy,
                 local_admission: None,
+                without_passkeys: false,
             },
         );
         let mut replica = replica;
@@ -2067,6 +2108,7 @@ impl TestServices {
             without_sign_in_page,
             login_policy,
             local_admission,
+            without_passkeys,
         } = options;
         let storage: Arc<dyn StorageBackend> = mock_storage.clone();
         // A scoped (`/i/<handle>`) issuer of the installation, the form of a
@@ -2121,7 +2163,7 @@ impl TestServices {
             .expect("account API verifier");
         let jwt = Arc::new(test_jwt_service().with_account_api(Arc::new(account_api)));
         let oauth2 = Arc::new(OAuth2Server::new(*jwt.issuance()));
-        let webauthn = test_webauthn(storage.clone());
+        let webauthn = (!without_passkeys).then(|| test_webauthn(storage.clone()));
         let revocation_cache = Arc::new(RevocationCache::recorded_in(
             std::time::Duration::from_secs(900),
             cache_backend.clone(),
@@ -2182,7 +2224,8 @@ impl TestServices {
             cascade_service.clone(),
             closure_service,
             data_export,
-        );
+        )
+        .serving_passkeys(!without_passkeys);
         // The same policy the sign-ins of these services follow.
         let identity = match identity_security_policy {
             Some(policy) => identity.with_security_policy(policy),

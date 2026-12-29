@@ -561,6 +561,7 @@ async fn public_settings_follow_the_stored_mode() {
         Served {
             registration: true,
             password_reset: false,
+            passkeys: true,
         },
     )
     .await
