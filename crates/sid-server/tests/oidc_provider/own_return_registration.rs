@@ -181,25 +181,26 @@ async fn a_lost_factor_answer_leads_to_the_same_registration() {
     );
 
     let code = sid_authn::generate_current_totp(&seed);
+    // As the second-factor page sends it: the first call spends the code.
     for attempt in ["verified", "repeated"] {
-        let owed = complete_with_totp(&browser, &cookie, &offer.browser_csrf, code.clone())
+        let verified = svc
+            .auth
+            .verify_totp(page_call(
+                &browser,
+                VerifyTotpRequest { code: code.clone() },
+                &cookie,
+                Some(&offer.browser_csrf),
+            ))
             .await
-            .expect_err("the registration is still owed");
-        assert!(asks_registration(&owed), "{attempt}: {owed:?}");
+            .expect(attempt)
+            .into_inner();
+        assert!(verified.verified && verified.session_id.is_none());
+        assert_eq!(verified.enrollable_factors, WEBAUTHN, "{attempt}");
     }
-    let verified = svc
-        .auth
-        .verify_totp(page_call(
-            &browser,
-            VerifyTotpRequest { code },
-            &cookie,
-            Some(&offer.browser_csrf),
-        ))
+    let owed = complete_with_totp(&browser, &cookie, &offer.browser_csrf, code)
         .await
-        .expect("the second-factor page gets the same step")
-        .into_inner();
-    assert!(verified.verified && verified.session_id.is_none());
-    assert_eq!(verified.enrollable_factors, WEBAUTHN);
+        .expect_err("the registration is still owed");
+    assert!(asks_registration(&owed), "{owed:?}");
     assert_eq!(full_sessions(svc, profile).await, before);
 
     let next = pending_offer(&browser, &cookie, &rd)
