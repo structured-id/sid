@@ -4,7 +4,7 @@
 
 use sid_core::models::{
     AssignmentSet, AssignmentSetChange, MutationContext, RoleAssignment, RoleAssignmentId,
-    RoleAssignmentPrincipal,
+    RoleAssignmentPrincipal, RoleId,
 };
 use sid_core::{Error as SidError, Result as SidResult};
 use sqlx::Postgres;
@@ -124,20 +124,32 @@ impl PostgresBackend {
             .map_err(read_failed)
     }
 
-    /// Lock, in `tx`, the assignments it removes, in one order. Before any
-    /// fence is checked: a fence share-locks the assignment that authorizes
-    /// the removal, which may be one of these, and two removals sharing it
-    /// would each wait for the other.
-    pub(super) async fn lock_removed_in_tx(
+    /// Lock, in `tx`, what a removal of assignments decides on, before its
+    /// fences are checked, answering the administrator assignments:
+    ///
+    /// - the roles of its fences first, as a role edit locks its role and
+    ///   then the assignment authorizing the edit, which may be any below;
+    /// - the administrators and their assignments;
+    /// - the removed assignments last. A fence share-locks the one that
+    ///   authorizes the removal, which may be among them, and two removals
+    ///   sharing it would each wait for the other.
+    pub(super) async fn lock_removal_in_tx(
         tx: &mut Tx<'_>,
         removed: &[RoleAssignmentId],
-    ) -> SidResult<()> {
+        roles: &[RoleId],
+    ) -> SidResult<Vec<(uuid::Uuid, String)>> {
+        sqlx::query("SELECT 1 FROM roles WHERE id = ANY($1) ORDER BY id FOR SHARE")
+            .bind(roles)
+            .execute(&mut **tx)
+            .await
+            .map_err(|e| SidError::Storage(format!("lock roles of a removal: {e}")))?;
+        let administrators = Self::administrator_assignments_in_tx(tx).await?;
         sqlx::query("SELECT 1 FROM role_assignments WHERE id = ANY($1) ORDER BY id FOR UPDATE")
             .bind(removed)
             .execute(&mut **tx)
             .await
             .map_err(|e| SidError::Storage(format!("lock removed role assignments: {e}")))?;
-        Ok(())
+        Ok(administrators)
     }
 
     pub(super) async fn replace_role_assignment_set(
@@ -154,22 +166,22 @@ impl PostgresBackend {
         }
         let failed = |e: sqlx::Error| SidError::Storage(format!("replace role assignments: {e}"));
         let mut tx = self.pool.begin().await.map_err(failed)?;
-        // The locks in the order every assignment write takes them: the
-        // administrators, the assignments removed, the fenced authority, then
-        // the set's revision, which a removal's trigger takes after its row.
+        // What the removal decides on, the fenced authority, then the set's
+        // revision, which a single removal's trigger takes after its row.
         let removed: Vec<RoleAssignmentId> = change.delete.iter().map(|(id, _)| *id).collect();
-        let administrators = if removed.is_empty() {
-            Vec::new()
-        } else {
-            Self::administrator_assignments_in_tx(&mut tx).await?
-        };
-        Self::lock_removed_in_tx(&mut tx, &removed).await?;
-        let fences = change
+        let fences: Vec<_> = change
             .create
             .iter()
             .map(|(_, f)| f)
             .chain(change.delete.iter().map(|(_, f)| f))
-            .chain(&change.hold);
+            .chain(&change.hold)
+            .collect();
+        let administrators = if removed.is_empty() {
+            Vec::new()
+        } else {
+            let roles: Vec<RoleId> = fences.iter().map(|f| f.role.0).collect();
+            Self::lock_removal_in_tx(&mut tx, &removed, &roles).await?
+        };
         for fence in fences {
             Self::check_assignment_fence_in_tx(&mut tx, fence).await?;
         }

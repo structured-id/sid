@@ -6532,11 +6532,8 @@ impl StorageBackend for PostgresBackend {
             .begin()
             .await
             .map_err(|e| SidError::Storage(e.to_string()))?;
-        // The administrators first: the fence share-locks the actor's own
-        // assignment, and two administrators revoking at once would each wait
-        // for the other's share lock.
-        Self::keep_last_administrator_in_tx(&mut tx, id).await?;
-        Self::lock_removed_in_tx(&mut tx, &[id]).await?;
+        let administrators = Self::lock_removal_in_tx(&mut tx, &[id], &[fence.role.0]).await?;
+        crate::check_other_administrator_assignment(id, &administrators)?;
         Self::check_assignment_fence_in_tx(&mut tx, fence).await?;
         let removed: Option<(Option<sid_core::models::ProvisioningConnectorId>,)> = sqlx::query_as(
             "DELETE FROM role_assignments WHERE id = $1 RETURNING provisioning_connector_id",

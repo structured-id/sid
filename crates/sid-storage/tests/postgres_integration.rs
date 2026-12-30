@@ -1397,10 +1397,9 @@ async fn a_move_keeps_every_narrowing() {
 
 /// Two changes at once remove the assignment that authorizes them, in an
 /// installation with no administrator to queue on: one commits, the other is
-/// refused as deciding on what is gone. Both are stopped at the role, which
-/// the fence reads after the assignment. Bug prevented: each held the
-/// assignment shared from its fence and waited for the other to remove it, so
-/// PostgreSQL aborted one of them with a storage error.
+/// refused as deciding on what is gone. Both are stopped at that assignment.
+/// Bug prevented: each held it shared from its fence and waited for the other
+/// to remove it, so PostgreSQL aborted one of them with a storage error.
 #[tokio::test]
 async fn concurrent_removals_of_their_own_authority_never_deadlock() {
     use sid_core::models::{
@@ -1434,10 +1433,10 @@ async fn concurrent_removals_of_their_own_authority_never_deadlock() {
                 recipient_membership: None,
             };
 
-            let mut role_held = backend.pool().begin().await.unwrap();
-            sqlx::query("SELECT 1 FROM roles WHERE id = $1 FOR UPDATE")
-                .bind(role.id)
-                .execute(&mut *role_held)
+            let mut stopped = backend.pool().begin().await.unwrap();
+            sqlx::query("SELECT 1 FROM role_assignments WHERE id = $1 FOR UPDATE")
+                .bind(held.id)
+                .execute(&mut *stopped)
                 .await
                 .unwrap();
             let changes: Vec<_> = (0..2)
@@ -1464,24 +1463,8 @@ async fn concurrent_removals_of_their_own_authority_never_deadlock() {
                     })
                 })
                 .collect();
-            tokio::time::timeout(std::time::Duration::from_secs(10), async {
-                loop {
-                    let waiting: i64 = sqlx::query_scalar(
-                        "SELECT count(*) FROM pg_stat_activity
-                         WHERE datname = current_database() AND wait_event_type = 'Lock'",
-                    )
-                    .fetch_one(backend.pool())
-                    .await
-                    .unwrap();
-                    if waiting == 2 {
-                        break;
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-                }
-            })
-            .await
-            .expect("both changes wait");
-            role_held.commit().await.unwrap();
+            until_waiting(&backend, 2).await;
+            stopped.commit().await.unwrap();
 
             let mut committed = 0;
             for change in changes {
@@ -1495,6 +1478,150 @@ async fn concurrent_removals_of_their_own_authority_never_deadlock() {
                 }
             }
             assert_eq!(committed, 1, "replaces: {replaces}");
+        }
+    })
+    .await;
+}
+
+/// Waits until `count` connections of the test's own database wait for a lock.
+async fn until_waiting(backend: &PostgresBackend, count: i64) {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let waiting: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM pg_stat_activity
+                 WHERE datname = current_database() AND wait_event_type = 'Lock'",
+            )
+            .fetch_one(backend.pool())
+            .await
+            .unwrap();
+            if waiting == count {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the changes wait for a lock");
+}
+
+/// A role is edited while an assignment of it is removed, the editor's
+/// authority being that very assignment or an administrator's: the removal
+/// commits, and the edit commits or is refused for its lost authority. The
+/// removal is stopped at the assignment authorizing it, before the edit
+/// starts. Bug prevented: the removal locked the assignments before the role
+/// and the edit the role before its assignment, so each waited for the other
+/// and PostgreSQL aborted one of them.
+#[tokio::test]
+async fn a_removal_never_deadlocks_with_an_edit_of_its_role() {
+    use sid_core::models::{
+        AssignmentFence, AssignmentSet, AssignmentSetChange, AuthorityBasis, INSTALLATION_SCOPE,
+        ProjectId, Role, RoleAssignment, RoleAssignmentPrincipal, RoleEditFence,
+    };
+    use sid_plugin::conformance::backend::{create_test_profile, test_audit};
+    in_isolated_postgres(|backend| async move {
+        backend.ensure_system_project(test_audit()).await.unwrap();
+        let mut role = Role::new(ProjectId::SYSTEM, "documents", "Documents");
+        role.permissions = vec!["documents:read".into()];
+        let managers = Role::new(ProjectId::SYSTEM, "managers", "Managers");
+        for created in [&role, &managers] {
+            backend.create_role(created, test_audit()).await.unwrap();
+        }
+        let assigned = async |name: &str, role: &Role, scope: Option<&str>| {
+            let profile = create_test_profile(name);
+            backend
+                .create_profile(&profile, test_audit())
+                .await
+                .unwrap();
+            let mut assignment =
+                RoleAssignment::new(RoleAssignmentPrincipal::Profile(profile.id), role.id);
+            assignment.scope = scope.map(Into::into);
+            backend
+                .create_role_assignment(&assignment, test_audit())
+                .await
+                .unwrap();
+            assignment
+        };
+        let basis = |assignment: &RoleAssignment| AuthorityBasis {
+            assignment: assignment.id,
+            revision: 0,
+            member: None,
+        };
+        let remover = assigned("remover", &managers, None).await;
+
+        for (administrator, replaces) in
+            [(false, true), (false, false), (true, true), (true, false)]
+        {
+            let case = format!("administrator: {administrator}, replaces: {replaces}");
+            let held = assigned(&format!("held_{administrator}_{replaces}"), &role, None).await;
+            let editor = if administrator {
+                let administers = Role::installation_administrator();
+                if backend.get_role(administers.id).await.unwrap().is_none() {
+                    backend
+                        .create_role(&administers, test_audit())
+                        .await
+                        .unwrap();
+                }
+                let name = format!("administrator_{replaces}");
+                assigned(&name, &administers, Some(INSTALLATION_SCOPE)).await
+            } else {
+                held.clone()
+            };
+            let fence = AssignmentFence {
+                basis: basis(&remover),
+                role: (role.id, role.permissions.iter().cloned().collect()),
+                recipient_membership: None,
+            };
+            let set = AssignmentSet::of(&held);
+            let (expected_revision, _) = backend.role_assignment_set(&set).await.unwrap();
+
+            let mut stopped = backend.pool().begin().await.unwrap();
+            sqlx::query("SELECT 1 FROM role_assignments WHERE id = $1 FOR UPDATE")
+                .bind(remover.id)
+                .execute(&mut *stopped)
+                .await
+                .unwrap();
+            let removing = backend.clone();
+            let removed = held.id;
+            let removal = tokio::spawn(async move {
+                if !replaces {
+                    return removing
+                        .delete_role_assignment_fenced(removed, &fence, test_audit())
+                        .await;
+                }
+                let change = AssignmentSetChange {
+                    set,
+                    expected_revision,
+                    create: vec![],
+                    delete: vec![(removed, fence)],
+                    hold: vec![],
+                };
+                removing
+                    .replace_role_assignments(&change, test_audit())
+                    .await
+                    .map(|_| true)
+            });
+            until_waiting(&backend, 1).await;
+            let editing = backend.clone();
+            let mut edited = backend.get_role(role.id).await.unwrap().unwrap();
+            edited.name = case.clone();
+            let authority = RoleEditFence {
+                authority: basis(&editor),
+                bounded: None,
+            };
+            let edit = tokio::spawn(async move {
+                editing
+                    .update_role_fenced(&edited, &authority, test_audit())
+                    .await
+            });
+            until_waiting(&backend, 2).await;
+            stopped.commit().await.unwrap();
+
+            assert!(removal.await.unwrap().expect(&case), "{case}");
+            match edit.await.unwrap() {
+                Ok(true) if administrator => {}
+                Err(sid_core::Error::Fenced(_)) if !administrator => {}
+                other => panic!("{case}: {other:?}"),
+            }
         }
     })
     .await;
