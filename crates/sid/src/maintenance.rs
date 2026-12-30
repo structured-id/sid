@@ -226,11 +226,13 @@ impl Maintenance {
                 })
             }),
         ));
-        // Facts every destination accepted. Idempotent, so no job lock.
+        // Facts every destination accepted. Idempotent, so no job lock. At the
+        // start too: an installation released while idle may never run for a
+        // whole interval.
         jobs.push(Job::shared(
             "relayed_fact_purge",
             hour,
-            FirstRun::AfterInterval,
+            FirstRun::AtStart,
             with(|s| {
                 Box::pin(async move {
                     match sid_authn::event_relay::purge_relayed_facts(s.as_ref(), Timestamp::now())
