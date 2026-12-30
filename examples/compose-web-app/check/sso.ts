@@ -258,20 +258,22 @@ async function stepUp(stand: SsoStand, at: Endpoints): Promise<void> {
     { timeout: 120_000 },
   );
   await page.getByLabel("Login").fill(who.login);
-  await confirms(true);
-  const ceremony = page.waitForRequest(
-    (sent) => sent.url().endsWith("/WebAuthnAuthenticationStart"),
-    { timeout: 60_000 },
-  );
+  // The authenticator confirms again only once the ceremony for this login has
+  // begun: the page withdraws its own offer before it, so nothing else can be
+  // what signs in. A gRPC-Web message is sent as it is or in base64.
+  let forLogin = false;
+  await page.route("**/WebAuthnAuthenticationStart", async (route) => {
+    const body = route.request().postDataBuffer() ?? Buffer.alloc(0);
+    const sent = [body, Buffer.from(body.toString("latin1"), "base64")];
+    if (sent.some((message) => message.includes(who.login))) {
+      forLogin = true;
+      await confirms(true);
+    }
+    await route.continue();
+  });
   await page.locator('[data-test="passkey"]').click();
-  // A gRPC-Web message is sent as it is or in base64.
-  const body = (await ceremony).postDataBuffer() ?? Buffer.alloc(0);
-  stand.expect(
-    "the ceremony is for the login typed",
-    [body, Buffer.from(body.toString("latin1"), "base64")].some((sent) => sent.includes(who.login)),
-    true,
-  );
   await signedIn;
+  stand.expect("the ceremony is for the login typed", forLogin, true);
   const byName = new URL(page.url());
   stand.expect("the named passkey sign-in completes the request", byName.searchParams.has("code"), true);
   stand.expect("the named sign-in's state", byName.searchParams.get("state"), named.state);
