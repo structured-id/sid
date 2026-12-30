@@ -20,6 +20,30 @@ async fn plan(backend: &SqliteBackend, sql: &str, params: &[&str]) -> Vec<String
         .collect()
 }
 
+/// A claim finding nothing due only reads: it answers while a writer holds
+/// the one writing connection, though work of its kind is stored for later.
+/// Bug prevented: idle workers taking the database's only write lock every
+/// few seconds for no result.
+#[tokio::test]
+async fn an_idle_claim_waits_for_no_writer() {
+    let backend = SqliteBackend::new_in_memory().await.unwrap();
+    let kind = WorkKind::new("test.idle").unwrap();
+    let mut later = NewWork::new(kind.clone(), vec![]);
+    later.not_before = Some(jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1));
+    assert!(backend.enqueue_work(&later).await.unwrap());
+
+    let _writing = backend.writer.acquire().await.unwrap();
+    let minute = std::time::Duration::from_secs(60);
+    let claimed = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        backend.claim_work(&[kind], "w", 10, minute),
+    )
+    .await
+    .expect("an idle claim waited for the writer")
+    .unwrap();
+    assert!(claimed.is_empty());
+}
+
 /// Every statement a claim runs searches its own index by kind and time,
 /// never reading the open backlog or the whole table: the claim holds the
 /// write lock, and reading every open item made each claim as slow as the

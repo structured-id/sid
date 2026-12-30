@@ -97,6 +97,33 @@ async fn a_claim_reads_only_due_work_through_its_indexes() {
     assert!(!sweep.contains("Seq Scan on durable_work"), "{sweep}");
 }
 
+/// A claim finding nothing due only reads: it takes no write lock on the
+/// table, though work of its kind is stored for later. Bug prevented: idle
+/// workers running an update every few seconds for no result.
+#[tokio::test]
+async fn an_idle_claim_takes_no_write_lock() {
+    let pool = pool().await;
+    let kind = fresh_kind();
+    let mut later = NewWork::new(kind.clone(), vec![]);
+    later.not_before = Some(jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1));
+    assert!(enqueue(&pool, &later).await.unwrap());
+
+    // The locks a transaction took are held until it ends.
+    let mut tx = pool.begin().await.unwrap();
+    let claimed = claim(&mut tx, &[kind], "w", 10, Duration::from_secs(60))
+        .await
+        .unwrap();
+    assert!(claimed.is_empty());
+    let write_locks: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM pg_locks WHERE pid = pg_backend_pid()
+             AND relation = 'durable_work'::regclass AND mode = 'RowExclusiveLock'",
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    assert_eq!(write_locks, 0, "an idle claim wrote");
+}
+
 /// The listing of a kind's failed work reads its pages in order from the
 /// failed index: no read of the kind's whole history and no sort, however
 /// many dead letters and finished items it holds.

@@ -202,7 +202,7 @@ const HAS_DUE_SQL: &str = "SELECT EXISTS (SELECT 1 FROM durable_work
 /// Each statement commits on its own: a sweep only ends work that is already
 /// over, so it needs nothing in common with the claim that follows it.
 async fn claim(
-    pool: &PgPool,
+    conn: &mut PgConnection,
     kinds: &[WorkKind],
     worker: &str,
     limit: u32,
@@ -215,14 +215,14 @@ async fn claim(
     let storage = |e: sqlx::Error| SidError::Storage(format!("claim work: {e}"));
     let sweep: bool = sqlx::query_scalar(SWEEP_DUE_SQL)
         .bind(&kinds)
-        .fetch_one(pool)
+        .fetch_one(&mut *conn)
         .await
         .map_err(storage)?;
     if sweep {
         // Past its validity: expired, never attempted again.
         sqlx::query(EXPIRE_SQL)
             .bind(&kinds)
-            .execute(pool)
+            .execute(&mut *conn)
             .await
             .map_err(storage)?;
     }
@@ -231,7 +231,7 @@ async fn claim(
         .bind(worker)
         .bind(lease.as_secs_f64())
         .bind(i64::from(limit))
-        .fetch_all(pool)
+        .fetch_all(&mut *conn)
         .await
         .map_err(storage)?;
     rows.iter()
@@ -604,7 +604,12 @@ macro_rules! work_store_over_pool {
                 limit: u32,
                 lease: std::time::Duration,
             ) -> SidResult<Vec<ClaimedWork>> {
-                claim(&self.pool, kinds, worker, limit, lease).await
+                let mut conn = self
+                    .pool
+                    .acquire()
+                    .await
+                    .map_err(|e| SidError::Storage(format!("claim work: {e}")))?;
+                claim(&mut conn, kinds, worker, limit, lease).await
             }
 
             async fn complete_work(
