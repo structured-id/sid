@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Password sign-in (OPAQUE, RFC 9807 §6) for any authenticated account type.
-//! The host resolves the principal, keeps the lockout, opens the stored
-//! password and reads the account; this module keeps the two-step ceremony,
-//! its answers for accounts that cannot sign in and the credential checks.
+//! The host resolves the principal, opens the stored password and reads the
+//! account; this module keeps the two-step ceremony, its attempt budget, its
+//! answers for accounts that cannot sign in and the credential checks.
 
 use std::fmt::Display;
+use std::net::IpAddr;
 
 use async_trait::async_trait;
 use serde::de::DeserializeOwned;
@@ -16,8 +17,10 @@ use sid_ids::OpaqueLoginId;
 use sid_plugin::{CredentialStore, LoginState, StoredCredential};
 use tracing::warn;
 
+use crate::anomaly::{AnomalyDetector, OpenAttempt};
 use crate::challenge_store::{ChallengeStore, ChallengeStoreError};
 use crate::opaque::OpaqueRouter;
+use crate::sign_in_security::SignInRefusal;
 
 /// Server state between sign-in start and finish.
 #[derive(Serialize, Deserialize)]
@@ -36,16 +39,20 @@ pub enum PendingSignIn<O> {
         /// The stored password as the start read it: the session must still
         /// find it so (a reset replaces it in place).
         credential_data: CredentialData,
+        /// The attempt as the start counted it.
+        attempt: OpenAttempt,
     },
     /// A sign-in that cannot succeed: no account holds the principal, or its
     /// account has no password. Stored and consumed like a real state and
     /// refused like a wrong password, so neither the timing of either step nor
-    /// the answer tells whether the account exists. `identity` is the key its
-    /// failed attempts count against, `owner` the account without a password
-    /// when one holds the principal. Its tag moves with the password state's,
-    /// so across builds the two still answer alike.
+    /// the answer tells whether the account exists. `owner` is the account
+    /// without a password when one holds the principal. Its tag moves with the
+    /// password state's, so across builds the two still answer alike.
     #[serde(rename = "DecoyFenced")]
-    Decoy { identity: String, owner: Option<O> },
+    Decoy {
+        owner: Option<O>,
+        attempt: OpenAttempt,
+    },
 }
 
 /// Why a sign-in step gave no result.
@@ -77,7 +84,7 @@ pub trait PasswordSignInHost: Send + Sync {
     /// The account the host reads for a verified owner.
     type Account: Send;
     /// A refusal or failure of the host, returned as is.
-    type Error: Send + From<PasswordSignInError>;
+    type Error: Send + From<PasswordSignInError> + From<SignInRefusal>;
 
     fn credentials(&self) -> &dyn CredentialStore<Owner = Self::Owner>;
     fn opaque(&self) -> &OpaqueRouter;
@@ -86,16 +93,16 @@ pub trait PasswordSignInHost: Send + Sync {
     /// The account `principal` signs in to now; `None` when none may.
     async fn resolve(&self, principal: &str) -> Result<Option<Self::Owner>, Self::Error>;
 
-    /// Refuse while failed attempts against `identity` hold a lockout.
-    async fn refuse_if_locked(&self, identity: &str) -> Result<(), Self::Error>;
+    /// The attempt budgets every sign-in of these accounts shares.
+    fn anomaly(&self) -> &AnomalyDetector;
 
-    /// Count a failed attempt against `identity`; `owner` is the account it
-    /// was against, `None` when no account holds the principal.
-    async fn record_failure(
-        &self,
-        identity: &str,
-        owner: Option<&Self::Owner>,
-    ) -> Result<(), Self::Error>;
+    /// The address the request came from.
+    fn client_address(&self) -> Option<IpAddr>;
+
+    /// Record a wrong password in the host's own history; `owner` is the
+    /// account it was given for, `None` when no account holds the principal.
+    /// The attempt itself is counted already.
+    async fn record_wrong_password(&self, owner: Option<&Self::Owner>) -> Result<(), Self::Error>;
 
     /// The OPAQUE record of `credential`, opened from its sealed form, and
     /// the form the store holds for it now (opening may write it back
@@ -129,17 +136,41 @@ pub struct Started {
     pub login_id: OpaqueLoginId,
 }
 
-/// Keep `pending` for the finish of a new login, under that login's id.
-async fn keep<H: PasswordSignInHost>(
+/// Hand out `credential_response` as a new login: the response lets its
+/// client test a password without ever finishing, so the attempt is counted
+/// against `identity` and the client's address first. The state `pending`
+/// makes of the counted attempt is kept for the finish.
+async fn answer<H: PasswordSignInHost>(
     host: &H,
-    pending: &PendingSignIn<H::Owner>,
-) -> Result<OpaqueLoginId, H::Error> {
+    identity: &str,
+    credential_response: Vec<u8>,
+    pending: impl FnOnce(OpenAttempt) -> PendingSignIn<H::Owner> + Send,
+) -> Result<Started, H::Error> {
     let login_id = OpaqueLoginId::generate();
+    let attempt = host
+        .anomaly()
+        .open_attempt(identity, host.client_address(), login_id.into_uuid())
+        .await
+        .map_err(unavailable::<H::Error>)?
+        .ok_or_else(|| too_many_attempts(host))?;
     host.pending()
-        .insert(&login_id.into_uuid().into(), pending)
+        .insert(&login_id.into_uuid().into(), &pending(attempt))
         .await
         .map_err(PasswordSignInError::from)?;
-    Ok(login_id)
+    Ok(Started {
+        credential_response,
+        login_id,
+    })
+}
+
+fn too_many_attempts<H: PasswordSignInHost>(host: &H) -> H::Error {
+    SignInRefusal::TooManyAttempts(host.anomaly().lockout_duration()).into()
+}
+
+/// Attempt state that cannot be read or written refuses the sign-in: an
+/// uncounted attempt would never reach the lockout.
+fn unavailable<E: From<SignInRefusal>>(e: sid_core::Error) -> E {
+    SignInRefusal::Unavailable(e.to_string()).into()
 }
 
 /// An account whose password the sign-in verified.
@@ -149,10 +180,6 @@ pub struct Verified<A> {
     /// (`GrantStore::create_session_atomic`): a reset committed meanwhile
     /// refuses that session.
     pub proved_by: CredentialFence,
-}
-
-fn storage<E: From<PasswordSignInError>>(e: sid_core::Error) -> E {
-    PasswordSignInError::Storage(e).into()
 }
 
 /// The identifier a decoy answers under: stable per principal, so a repeated
@@ -184,16 +211,16 @@ async fn decoy_start<H: PasswordSignInHost>(
             warn!("OPAQUE fake login start failed: {}", e);
             PasswordSignInError::AuthenticationFailed
         })?;
-    let login_id = keep(host, &PendingSignIn::Decoy { identity, owner }).await?;
-    Ok(Started {
-        credential_response,
-        login_id,
+    answer(host, &identity, credential_response, |attempt| {
+        PendingSignIn::Decoy { owner, attempt }
     })
+    .await
 }
 
 /// Start a sign-in of `principal`. A start that cannot succeed is answered
-/// like a real one (a decoy), never refused early; failed attempts count
-/// against the account when one holds the principal, else the principal.
+/// like a real one (a decoy), never refused early. Each answer is one attempt
+/// against the account when one holds the principal, else the principal; a
+/// finish that proves the password takes it back.
 pub async fn start<H: PasswordSignInHost>(
     host: &H,
     principal: &str,
@@ -203,7 +230,14 @@ pub async fn start<H: PasswordSignInHost>(
     let identity = owner
         .as_ref()
         .map_or_else(|| principal.to_string(), ToString::to_string);
-    host.refuse_if_locked(&identity).await?;
+    if host
+        .anomaly()
+        .lockout_active(&identity)
+        .await
+        .map_err(unavailable::<H::Error>)?
+    {
+        return Err(too_many_attempts(host));
+    }
 
     let Some(owner) = owner else {
         return decoy_start(host, principal, credential_request, identity, None).await;
@@ -213,7 +247,7 @@ pub async fn start<H: PasswordSignInHost>(
         .credentials()
         .get_credentials_by_profile(owner.clone(), Some(CredentialType::Opaque))
         .await
-        .map_err(storage)?;
+        .map_err(PasswordSignInError::Storage)?;
     // The store keeps at most one active password per account; revoked rows
     // stay for history and never authenticate.
     let Some(password) = passwords.iter().find(|c| c.status.is_active()) else {
@@ -221,7 +255,7 @@ pub async fn start<H: PasswordSignInHost>(
             .credentials()
             .get_credentials_by_profile(owner.clone(), Some(CredentialType::LegacyHash))
             .await
-            .map_err(storage)?;
+            .map_err(PasswordSignInError::Storage)?;
         if !imported.is_empty() {
             return Err(PasswordSignInError::MigrationRequired.into());
         }
@@ -241,26 +275,41 @@ pub async fn start<H: PasswordSignInHost>(
             PasswordSignInError::AuthenticationFailed
         })?;
 
-    let login_id = keep(
-        host,
-        &PendingSignIn::Password {
+    let credential_id = password.id;
+    answer(host, &identity, credential_response, |attempt| {
+        PendingSignIn::Password {
             state,
             owner,
-            credential_id: password.id,
+            credential_id,
             credential_data: opened.stored,
-        },
-    )
-    .await?;
-    Ok(Started {
-        credential_response,
-        login_id,
+            attempt,
+        }
     })
+    .await
+}
+
+/// Refuse the finish of `attempt` during a lockout it did not start itself:
+/// the attempt that reached the limit is still one the limit admits.
+async fn refuse_if_locked_out<H: PasswordSignInHost>(
+    host: &H,
+    attempt: &OpenAttempt,
+) -> Result<(), H::Error> {
+    if host
+        .anomaly()
+        .attempt_locked_out(attempt)
+        .await
+        .map_err(unavailable::<H::Error>)?
+    {
+        return Err(too_many_attempts(host));
+    }
+    Ok(())
 }
 
 /// Finish the sign-in `login` names: the account whose password
 /// `finalization` proves, after its password is marked used. A lockout is
 /// checked before the password, so during one a right and a wrong password
-/// get the same answer.
+/// get the same answer. The start counted the attempt: a wrong password
+/// leaves it counted, a right one takes it back.
 pub async fn finish<H: PasswordSignInHost>(
     host: &H,
     login: &OpaqueLoginId,
@@ -274,29 +323,35 @@ pub async fn finish<H: PasswordSignInHost>(
         Err(ChallengeStoreError::Encoding(_)) => return Err(PasswordSignInError::Expired.into()),
         Err(e) => return Err(PasswordSignInError::from(e).into()),
     };
-    let (state, owner, credential_id, credential_data) = match pending {
+    let (state, owner, credential_id, credential_data, attempt) = match pending {
         PendingSignIn::Password {
             state,
             owner,
             credential_id,
             credential_data,
-        } => (state, owner, credential_id, credential_data),
-        PendingSignIn::Decoy { identity, owner } => {
+            attempt,
+        } => (state, owner, credential_id, credential_data, attempt),
+        PendingSignIn::Decoy { owner, attempt } => {
             // A lockout reached while this attempt was in flight answers the
             // same here as for a real account.
-            host.refuse_if_locked(&identity).await?;
-            host.record_failure(&identity, owner.as_ref()).await?;
+            refuse_if_locked_out(host, &attempt).await?;
+            host.record_wrong_password(owner.as_ref()).await?;
             return Err(PasswordSignInError::AuthenticationFailed.into());
         }
     };
-    let identity = owner.to_string();
-    host.refuse_if_locked(&identity).await?;
+    refuse_if_locked_out(host, &attempt).await?;
 
     if let Err(e) = host.opaque().login_finish(&state, finalization, &[]) {
         warn!("OPAQUE login finish failed: {}", e);
-        host.record_failure(&identity, Some(&owner)).await?;
+        host.record_wrong_password(Some(&owner)).await?;
         return Err(PasswordSignInError::AuthenticationFailed.into());
     }
+    // Before the sign-in rules run: they judge the attempts of others, not
+    // this one. The state was taken above, so no other finish repeats it.
+    host.anomaly()
+        .attempt_succeeded(&attempt)
+        .await
+        .map_err(unavailable::<H::Error>)?;
 
     // An account removed while the sign-in was in flight signs nobody in.
     let account = host
@@ -311,14 +366,14 @@ pub async fn finish<H: PasswordSignInHost>(
         .mark_credential_used(
             credential_id,
             sid_core::models::MutationContext::from(AuditEntry::user(
-                identity,
+                owner.to_string(),
                 "credential.used",
                 credential_id.0.to_string(),
             ))
             .for_purpose(sid_core::models::MutationPurpose::SignIn),
         )
         .await
-        .map_err(storage)?;
+        .map_err(PasswordSignInError::Storage)?;
     if !still_active {
         return Err(PasswordSignInError::AuthenticationFailed.into());
     }
@@ -345,7 +400,7 @@ async fn current_form<H: PasswordSignInHost>(
         .credentials()
         .get_credential(id)
         .await
-        .map_err(storage)?
+        .map_err(PasswordSignInError::Storage)?
     else {
         return Ok(read);
     };

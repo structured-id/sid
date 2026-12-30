@@ -161,22 +161,47 @@ pub trait CeremonyStateStore: SingleUseAdmissions {
         ))
     }
 
-    /// Count one more event under `key` and return the count in its window:
-    /// the first event opens a window of `window` from now, events within it
-    /// add to it, and the first event after it ends opens a new one at 1.
-    /// Concurrent events on any replica are each counted exactly once.
+    /// Count one more event under `key`: the first event opens a window of
+    /// `window` from now, events within it add to it, and the first event
+    /// after it ends opens a new one at 1. Concurrent events on any replica
+    /// are each counted exactly once.
+    async fn count_event(
+        &self,
+        namespace: &str,
+        key: &CeremonyKey<'_>,
+        window: Duration,
+    ) -> Result<CountedEvent>;
+
+    /// [`Self::count_event`] of an event never taken back: its count alone.
     async fn count_in_window(
         &self,
         namespace: &str,
         key: &CeremonyKey<'_>,
         window: Duration,
-    ) -> Result<u64>;
+    ) -> Result<u64> {
+        Ok(self.count_event(namespace, key, window).await?.count)
+    }
+
+    /// Take one counted event back out of the window it was counted in,
+    /// leaving every other event; nothing once that window has ended or gave
+    /// way to a later one. The caller takes an event back once: the store
+    /// counts events and does not tell them apart. A key whose events are
+    /// taken back is never cleared ([`Self::clear_count`]): a window that
+    /// ended by its deadline and the next one end apart, while one cleared
+    /// and opened again within a millisecond ends with the cleared one.
+    async fn uncount_event(
+        &self,
+        namespace: &str,
+        key: &CeremonyKey<'_>,
+        event: &CountedEvent,
+    ) -> Result<()>;
 
     /// The count under `key` in its current window, counting nothing: 0 when
     /// nothing was counted or its window has ended.
     async fn read_count(&self, namespace: &str, key: &CeremonyKey<'_>) -> Result<u64>;
 
     /// Forget the count under `key`: the next event opens a new window at 1.
+    /// Not for a key whose events [`Self::uncount_event`] takes back.
     async fn clear_count(&self, namespace: &str, key: &CeremonyKey<'_>) -> Result<()>;
 
     /// Drop every state and admission expired by now. Returns how many.
@@ -199,6 +224,16 @@ pub trait CeremonyStateStore: SingleUseAdmissions {
             "this ceremony state store does not transfer its records".into(),
         ))
     }
+}
+
+/// One event as [`CeremonyStateStore::count_event`] counted it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CountedEvent {
+    /// The count of the window with this event in it.
+    pub count: u64,
+    /// The end of that window in whole milliseconds, which tells it from
+    /// every other window of a key that is never cleared.
+    pub window_ends: jiff::Timestamp,
 }
 
 /// Live ceremony records with their deadlines, as a transfer carries them.
@@ -239,8 +274,9 @@ pub struct CeremonyCount {
 /// A state or admission by (namespace, key): its value and its deadline.
 type Entries = std::collections::HashMap<Slot, (Vec<u8>, std::time::Instant)>;
 
-/// A count by (namespace, key): the count and its window's end.
-type Counts = std::collections::HashMap<Slot, (u64, std::time::Instant)>;
+/// A count by (namespace, key): the count, the instant its window ends, and
+/// that end as [`CountedEvent::window_ends`] names it.
+type Counts = std::collections::HashMap<Slot, (u64, std::time::Instant, jiff::Timestamp)>;
 
 /// The namespace and key a record is held under.
 type Slot = (String, CeremonyKey<'static>);
@@ -276,6 +312,22 @@ fn deadline(ttl: Duration) -> Result<std::time::Instant> {
     std::time::Instant::now()
         .checked_add(ttl)
         .ok_or_else(|| sid_core::Error::Internal(format!("ceremony state lifetime {ttl:?}")))
+}
+
+/// `ttl` past `wall` in whole milliseconds, the precision every store keeps
+/// a deadline at.
+fn wall_deadline(wall: jiff::Timestamp, ttl: Duration) -> Result<jiff::Timestamp> {
+    wall.checked_add(ttl)
+        .ok()
+        .and_then(|t| {
+            t.round(
+                jiff::TimestampRound::new()
+                    .smallest(jiff::Unit::Millisecond)
+                    .mode(jiff::RoundMode::Trunc),
+            )
+            .ok()
+        })
+        .ok_or_else(|| sid_core::Error::Internal("ceremony deadline out of range".into()))
 }
 
 #[async_trait]
@@ -381,24 +433,46 @@ impl CeremonyStateStore for InProcessCeremonyState {
         }
     }
 
-    async fn count_in_window(
+    async fn count_event(
         &self,
         namespace: &str,
         key: &CeremonyKey<'_>,
         window: Duration,
-    ) -> Result<u64> {
+    ) -> Result<CountedEvent> {
         let ends = deadline(window)?;
+        let window_ends = wall_deadline(jiff::Timestamp::now(), window)?;
         let now = std::time::Instant::now();
         let mut counts = self.counts.lock().unwrap_or_else(|p| p.into_inner());
-        let entry = counts.entry(slot(namespace, key)).or_insert((0, now));
+        let entry = counts
+            .entry(slot(namespace, key))
+            .or_insert((0, now, window_ends));
         if entry.1 <= now {
-            *entry = (0, ends);
+            *entry = (0, ends, window_ends);
         }
         entry.0 = entry
             .0
             .checked_add(1)
             .ok_or_else(|| sid_core::Error::Internal(format!("count of {key} overflows")))?;
-        Ok(entry.0)
+        Ok(CountedEvent {
+            count: entry.0,
+            window_ends: entry.2,
+        })
+    }
+
+    async fn uncount_event(
+        &self,
+        namespace: &str,
+        key: &CeremonyKey<'_>,
+        event: &CountedEvent,
+    ) -> Result<()> {
+        let mut counts = self.counts.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some((count, _, window_ends)) = counts.get_mut(&slot(namespace, key))
+            && *window_ends == event.window_ends
+            && *count > 0
+        {
+            *count -= 1;
+        }
+        Ok(())
     }
 
     async fn read_count(&self, namespace: &str, key: &CeremonyKey<'_>) -> Result<u64> {
@@ -406,8 +480,8 @@ impl CeremonyStateStore for InProcessCeremonyState {
         let counts = self.counts.lock().unwrap_or_else(|p| p.into_inner());
         Ok(counts
             .get(&slot(namespace, key))
-            .filter(|(_, ends)| *ends > now)
-            .map_or(0, |(count, _)| *count))
+            .filter(|(_, ends, _)| *ends > now)
+            .map_or(0, |(count, ..)| *count))
     }
 
     async fn clear_count(&self, namespace: &str, key: &CeremonyKey<'_>) -> Result<()> {
@@ -425,7 +499,7 @@ impl CeremonyStateStore for InProcessCeremonyState {
         entries.retain(|_, (_, expires)| *expires > now);
         let mut counts = self.counts.lock().unwrap_or_else(|p| p.into_inner());
         let counted = counts.len();
-        counts.retain(|_, (_, ends)| *ends > now);
+        counts.retain(|_, (_, ends, _)| *ends > now);
         Ok(
             u64::try_from(before - entries.len() + counted - counts.len())
                 .expect("map length fits u64"),
@@ -434,20 +508,6 @@ impl CeremonyStateStore for InProcessCeremonyState {
 
     async fn export_ceremony_state(&self) -> Result<CeremonyRecords> {
         let (now, wall) = (std::time::Instant::now(), jiff::Timestamp::now());
-        let at = |deadline: std::time::Instant| {
-            wall.checked_add(deadline - now)
-                .ok()
-                // Milliseconds, the precision every store keeps a deadline at.
-                .and_then(|t| {
-                    t.round(
-                        jiff::TimestampRound::new()
-                            .smallest(jiff::Unit::Millisecond)
-                            .mode(jiff::RoundMode::Trunc),
-                    )
-                    .ok()
-                })
-                .ok_or_else(|| sid_core::Error::Internal("ceremony deadline out of range".into()))
-        };
         let mut states = Vec::new();
         for ((namespace, key), (value, expires)) in self.entries().iter() {
             if *expires > now {
@@ -455,12 +515,12 @@ impl CeremonyStateStore for InProcessCeremonyState {
                     namespace: namespace.clone(),
                     key: key.clone(),
                     value: value.clone(),
-                    expires_at: at(*expires)?,
+                    expires_at: wall_deadline(wall, *expires - now)?,
                 });
             }
         }
         let mut counts = Vec::new();
-        for ((namespace, key), (count, ends)) in
+        for ((namespace, key), (count, ends, window_ends)) in
             self.counts.lock().unwrap_or_else(|p| p.into_inner()).iter()
         {
             if *ends > now {
@@ -468,7 +528,7 @@ impl CeremonyStateStore for InProcessCeremonyState {
                     namespace: namespace.clone(),
                     key: key.clone(),
                     count: *count,
-                    window_ends: at(*ends)?,
+                    window_ends: *window_ends,
                 });
             }
         }
@@ -499,7 +559,7 @@ impl CeremonyStateStore for InProcessCeremonyState {
             }
         }
         for c in &records.counts {
-            if let Some((count, ends)) = counts.get(&(c.namespace.clone(), c.key.clone()))
+            if let Some((count, ends, _)) = counts.get(&(c.namespace.clone(), c.key.clone()))
                 && *ends > now
                 && *count != c.count
             {
@@ -519,9 +579,9 @@ impl CeremonyStateStore for InProcessCeremonyState {
         }
         for c in &records.counts {
             let slot = (c.namespace.clone(), c.key.clone());
-            let live = counts.get(&slot).is_some_and(|(_, e)| *e > now);
+            let live = counts.get(&slot).is_some_and(|(_, e, _)| *e > now);
             if let (false, Some(ends)) = (live, until(c.window_ends)) {
-                counts.insert(slot, (c.count, ends));
+                counts.insert(slot, (c.count, ends, c.window_ends));
                 stored += 1;
             }
         }

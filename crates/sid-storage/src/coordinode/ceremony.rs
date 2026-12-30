@@ -13,7 +13,8 @@ use coordinode_core::graph::types::Value;
 use sid_core::models::CeremonyKey;
 use sid_core::{Error as SidError, Result as SidResult};
 use sid_plugin::{
-    CeremonyCount, CeremonyEntry, CeremonyRecords, CeremonyStateStore, SingleUseAdmissions,
+    CeremonyCount, CeremonyEntry, CeremonyRecords, CeremonyStateStore, CountedEvent,
+    SingleUseAdmissions,
 };
 
 use super::{CoordinodeBackend, Decision, Params, Statements, get_bytes, get_int};
@@ -128,13 +129,13 @@ fn count_of(key: &dyn std::fmt::Display, count: i64) -> SidResult<u64> {
 }
 
 /// Count one more event under `slot` in `tx`: the first opens a window of
-/// `window` from now, a later one within it adds to it. The count after it.
+/// `window` from now, a later one within it adds to it.
 fn count_once(
     tx: &Statements<'_>,
     slot: &[u8],
     key: &CeremonyKey<'_>,
     window: Duration,
-) -> SidResult<u64> {
+) -> SidResult<CountedEvent> {
     let now = now();
     let held = counted(tx, slot)?;
     let (count, ends) = match held {
@@ -159,7 +160,10 @@ fn count_once(
             .with("count", Value::Int(count))
             .with("window_end", Value::Int(ends)),
     )?;
-    count_of(key, count)
+    Ok(CountedEvent {
+        count: count_of(key, count)?,
+        window_ends: instant(ends)?,
+    })
 }
 
 /// Delete every node of `label` whose `deadline` property passed.
@@ -282,7 +286,7 @@ impl CeremonyStateStore for CoordinodeBackend {
             if held.as_ref().is_some_and(|(_, expires)| *expires > now) {
                 return Ok(Decision::Abandon(sid_plugin::Creation::Held));
             }
-            if count_once(tx, &count, &count_key, window)? > max {
+            if count_once(tx, &count, &count_key, window)?.count > max {
                 return Ok(Decision::Abandon(sid_plugin::Creation::Limited));
             }
             write(tx, &state, held.is_some(), &value, deadline(now, ttl)?)?;
@@ -372,12 +376,38 @@ impl CeremonyStateStore for CoordinodeBackend {
         .await
     }
 
-    async fn count_in_window(
+    async fn uncount_event(
+        &self,
+        namespace: &str,
+        key: &CeremonyKey<'_>,
+        event: &CountedEvent,
+    ) -> SidResult<()> {
+        let slot = slot(namespace, key)?;
+        let window = event.window_ends.as_microsecond();
+        self.transaction(move |tx| {
+            let held = counted(tx, &slot)?;
+            let Some((count, _)) =
+                held.filter(|(count, ends)| *count > 0 && whole_ms(*ends) == window)
+            else {
+                return Ok(Decision::Abandon(()));
+            };
+            tx.run(
+                "MATCH (c:SidCeremonyCount) WHERE c.slot = $slot SET c.count = $count",
+                Params::default()
+                    .with("slot", Value::Binary(slot.clone()))
+                    .with("count", Value::Int(count - 1)),
+            )?;
+            Ok(Decision::Commit(()))
+        })
+        .await
+    }
+
+    async fn count_event(
         &self,
         namespace: &str,
         key: &CeremonyKey<'_>,
         window: Duration,
-    ) -> SidResult<u64> {
+    ) -> SidResult<CountedEvent> {
         let (slot, key) = (slot(namespace, key)?, key.clone().into_owned());
         self.transaction(move |tx| {
             let count = count_once(tx, &slot, &key, window)?;

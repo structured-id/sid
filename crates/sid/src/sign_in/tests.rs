@@ -629,6 +629,36 @@ async fn unknown_principal_password_sign_in_is_refused_and_counted() {
     ));
 }
 
+/// Each answered start is one attempt whether or not its finish ever comes,
+/// for a principal nobody holds and for an account alike, from any replica
+/// over the shared store; the limit admits five and refuses the sixth.
+#[tokio::test]
+async fn an_unfinished_password_sign_in_is_an_attempt() {
+    let storage = storage().await;
+    let profile = stored_profile(storage.as_ref()).await;
+    let replicas = [sign_in(storage.clone()), sign_in(storage)];
+    for principal in ["nobody@example.com", profile.username.as_deref().unwrap()] {
+        for attempt in 0..5 {
+            replicas[attempt % 2]
+                .password_start(principal, &credential_request(), None)
+                .await
+                .unwrap();
+        }
+        for replica in &replicas {
+            let sixth = replica
+                .password_start(principal, &credential_request(), None)
+                .await;
+            assert!(
+                matches!(
+                    sixth.err(),
+                    Some(SignInError::Rules(SignInRefusal::TooManyAttempts(_)))
+                ),
+                "{principal}"
+            );
+        }
+    }
+}
+
 /// A client's OPAQUE credential request (KE1) for some password.
 fn credential_request() -> Vec<u8> {
     let mut rng = rand::rand_core::UnwrapErr(rand::rngs::SysRng);

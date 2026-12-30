@@ -608,13 +608,21 @@ impl CeremonyStateStore for FailingWrites {
     ) -> sid_core::Result<bool> {
         Err(sid_core::Error::Storage("down".into()))
     }
-    async fn count_in_window(
+    async fn count_event(
         &self,
         ns: &str,
         key: &sid_core::models::CeremonyKey<'_>,
         window: Duration,
-    ) -> sid_core::Result<u64> {
-        self.0.count_in_window(ns, key, window).await
+    ) -> sid_core::Result<sid_plugin::CountedEvent> {
+        self.0.count_event(ns, key, window).await
+    }
+    async fn uncount_event(
+        &self,
+        ns: &str,
+        key: &sid_core::models::CeremonyKey<'_>,
+        event: &sid_plugin::CountedEvent,
+    ) -> sid_core::Result<()> {
+        self.0.uncount_event(ns, key, event).await
     }
     async fn read_count(
         &self,

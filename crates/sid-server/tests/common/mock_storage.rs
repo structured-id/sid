@@ -2384,15 +2384,21 @@ impl sid_plugin::CeremonyStateStore for MockStorage {
         }
         Ok(true)
     }
-    async fn count_in_window(
+    async fn count_event(
         &self,
         namespace: &str,
         key: &sid_core::models::CeremonyKey<'_>,
         window: std::time::Duration,
-    ) -> SidResult<u64> {
-        self.ceremonies
-            .count_in_window(namespace, key, window)
-            .await
+    ) -> SidResult<sid_plugin::CountedEvent> {
+        self.ceremonies.count_event(namespace, key, window).await
+    }
+    async fn uncount_event(
+        &self,
+        namespace: &str,
+        key: &sid_core::models::CeremonyKey<'_>,
+        event: &sid_plugin::CountedEvent,
+    ) -> SidResult<()> {
+        self.ceremonies.uncount_event(namespace, key, event).await
     }
     async fn read_count(
         &self,

@@ -467,6 +467,77 @@ pub async fn counts_are_read_and_cleared(store: &dyn CeremonyStateStore) {
     store.clear_count(&ns, &self::key()).await.unwrap();
 }
 
+/// An event is taken back out of its own window alone: the others stay, a
+/// later window loses nothing, and an empty one stays at zero.
+/// Bug prevented: one caller's success erasing the attempts of others.
+pub async fn a_counted_event_is_taken_back_from_its_window(store: &dyn CeremonyStateStore) {
+    let ns = namespace();
+    for key in kinds() {
+        let first = store.count_event(&ns, &key, LONG).await.unwrap();
+        let second = store.count_event(&ns, &key, LONG).await.unwrap();
+        assert_eq!((first.count, second.count), (1, 2));
+        assert_eq!(first.window_ends, second.window_ends);
+        store.uncount_event(&ns, &key, &first).await.unwrap();
+        assert_eq!(store.read_count(&ns, &key).await.unwrap(), 1);
+        assert_eq!(store.count_in_window(&ns, &key, LONG).await.unwrap(), 2);
+    }
+
+    // A later window under the same key keeps its own events.
+    let key = key();
+    let ended = store.count_event(&ns, &key, SHORT).await.unwrap();
+    tokio::time::sleep(SHORT + Duration::from_millis(500)).await;
+    store.uncount_event(&ns, &key, &ended).await.unwrap();
+    assert_eq!(store.read_count(&ns, &key).await.unwrap(), 0);
+    let later = store.count_event(&ns, &key, LONG).await.unwrap();
+    assert_eq!(later.count, 1);
+    store.uncount_event(&ns, &key, &ended).await.unwrap();
+    assert_eq!(store.read_count(&ns, &key).await.unwrap(), 1);
+
+    // The second return finds the window empty and leaves it at zero.
+    for _ in 0..2 {
+        store.uncount_event(&ns, &key, &later).await.unwrap();
+        assert_eq!(store.read_count(&ns, &key).await.unwrap(), 0);
+    }
+}
+
+/// A window moved by a transfer is the same window: its own event comes back
+/// out of it, an event of an ended one does not.
+pub async fn a_moved_count_gives_back_its_own_event(store: &dyn CeremonyStateStore) {
+    let (ns, moved_ns, key) = (namespace(), namespace(), key());
+    let ended = store.count_event(&ns, &key, SHORT).await.unwrap();
+    tokio::time::sleep(SHORT + Duration::from_millis(500)).await;
+    let counted = store.count_event(&ns, &key, LONG).await.unwrap();
+
+    let mut counts = store.export_ceremony_state().await.unwrap().counts;
+    counts.retain(|c| c.namespace == ns && c.key == key);
+    assert_eq!(counts.len(), 1);
+    counts[0].namespace.clone_from(&moved_ns);
+    let moved = crate::CeremonyRecords {
+        states: Vec::new(),
+        counts,
+    };
+    assert_eq!(store.import_ceremony_state(&moved).await.unwrap(), 1);
+    for (event, left) in [(&ended, 1), (&counted, 0)] {
+        store.uncount_event(&moved_ns, &key, event).await.unwrap();
+        assert_eq!(store.read_count(&moved_ns, &key).await.unwrap(), left);
+    }
+    assert_eq!(store.read_count(&ns, &key).await.unwrap(), 1);
+}
+
+/// Events counted and taken back concurrently leave exactly the others.
+pub async fn concurrent_events_are_taken_back_once(store: &dyn CeremonyStateStore) {
+    let (ns, key) = (namespace(), key());
+    let (ns, key) = (&ns, &key);
+    futures::future::join_all((0..16).map(|n| async move {
+        let event = store.count_event(ns, key, LONG).await.unwrap();
+        if n % 2 == 0 {
+            store.uncount_event(ns, key, &event).await.unwrap();
+        }
+    }))
+    .await;
+    assert_eq!(store.read_count(ns, key).await.unwrap(), 8);
+}
+
 /// Concurrent events are each counted once: the counts handed out are
 /// exactly 1..=n, so a limit of n admits n events across every replica.
 pub async fn concurrent_events_are_counted_once(store: &dyn CeremonyStateStore) {

@@ -717,12 +717,20 @@ impl sid_plugin::CeremonyStateStore for MockStorage {
     ) -> Result<bool> {
         unimplemented!()
     }
-    async fn count_in_window(
+    async fn count_event(
         &self,
         _: &str,
         _: &sid_core::models::CeremonyKey<'_>,
         _: std::time::Duration,
-    ) -> Result<u64> {
+    ) -> Result<sid_plugin::CountedEvent> {
+        unimplemented!()
+    }
+    async fn uncount_event(
+        &self,
+        _: &str,
+        _: &sid_core::models::CeremonyKey<'_>,
+        _: &sid_plugin::CountedEvent,
+    ) -> Result<()> {
         unimplemented!()
     }
     async fn read_count(&self, _: &str, _: &sid_core::models::CeremonyKey<'_>) -> Result<u64> {

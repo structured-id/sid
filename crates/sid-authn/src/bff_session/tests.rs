@@ -231,14 +231,24 @@ impl CeremonyStateStore for Probe {
             .await
     }
 
-    async fn count_in_window(
+    async fn count_event(
         &self,
         namespace: &str,
         key: &sid_core::models::CeremonyKey<'_>,
         window: Duration,
-    ) -> sid_core::Result<u64> {
+    ) -> sid_core::Result<sid_plugin::CountedEvent> {
         self.check()?;
-        self.inner.count_in_window(namespace, key, window).await
+        self.inner.count_event(namespace, key, window).await
+    }
+
+    async fn uncount_event(
+        &self,
+        namespace: &str,
+        key: &sid_core::models::CeremonyKey<'_>,
+        event: &sid_plugin::CountedEvent,
+    ) -> sid_core::Result<()> {
+        self.check()?;
+        self.inner.uncount_event(namespace, key, event).await
     }
 
     async fn read_count(

@@ -947,13 +947,21 @@ impl CeremonyStateStore for FencedOff {
         }
         Ok(swapped)
     }
-    async fn count_in_window(
+    async fn count_event(
         &self,
         namespace: &str,
         key: &sid_core::models::CeremonyKey<'_>,
         window: std::time::Duration,
-    ) -> sid_core::Result<u64> {
-        self.inner.count_in_window(namespace, key, window).await
+    ) -> sid_core::Result<sid_plugin::CountedEvent> {
+        self.inner.count_event(namespace, key, window).await
+    }
+    async fn uncount_event(
+        &self,
+        namespace: &str,
+        key: &sid_core::models::CeremonyKey<'_>,
+        event: &sid_plugin::CountedEvent,
+    ) -> sid_core::Result<()> {
+        self.inner.uncount_event(namespace, key, event).await
     }
     async fn read_count(
         &self,

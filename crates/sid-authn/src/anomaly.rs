@@ -7,7 +7,7 @@
 use sid_core::Result;
 use sid_core::models::CeremonyKey;
 use sid_core::models::security_policy::{CountryMode, NetworkPolicy, NetworkViolationReaction};
-use sid_plugin::CeremonyStateStore;
+use sid_plugin::{CeremonyStateStore, CountedEvent};
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -162,6 +162,20 @@ pub(crate) fn ip_key(ip: IpAddr) -> CeremonyKey<'static> {
         IpAddr::V4(ip) => ip.octets().to_vec().into(),
         IpAddr::V6(ip) => ip.octets().to_vec().into(),
     }
+}
+
+/// An attempt counted before its outcome is known: what
+/// [`AnomalyDetector::attempt_succeeded`] takes back, from any replica and
+/// whatever address the completion comes from.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct OpenAttempt {
+    /// The budget it counts against.
+    identity: String,
+    event: CountedEvent,
+    /// The address it started from, and its count there.
+    from: Option<(IpAddr, CountedEvent)>,
+    /// Names the lockout this attempt started, if it did.
+    holder: uuid::Uuid,
 }
 
 /// Haversine distance between two (lat, lon) points in kilometers.
@@ -348,6 +362,97 @@ impl AnomalyDetector {
         Ok(count <= limit)
     }
 
+    /// Count an attempt for `identity` from `source` before anything that
+    /// tells its outcome is handed out, in the budgets failed attempts use.
+    /// `None` when the limit was reached: nothing is handed out and nothing
+    /// stays counted. The attempt that reaches the limit starts the lockout
+    /// under its own `holder`, so it can still complete itself. An error
+    /// means the attempt may be counted and nothing is handed out.
+    pub async fn open_attempt(
+        &self,
+        identity: &str,
+        source: Option<IpAddr>,
+        holder: uuid::Uuid,
+    ) -> Result<Option<OpenAttempt>> {
+        let key = identity.into();
+        let window = Duration::from_secs(self.config.brute_force_window_secs);
+        let event = self.store.count_event(ATTEMPTS, &key, window).await?;
+        let limit = u64::from(self.config.brute_force_max_attempts);
+        if event.count > limit {
+            self.store.uncount_event(ATTEMPTS, &key, &event).await?;
+            return Ok(None);
+        }
+        let from = match source {
+            Some(ip) => Some((
+                ip,
+                self.store
+                    .count_event(IP_ATTEMPTS, &ip_key(ip), IP_WINDOW)
+                    .await?,
+            )),
+            None => None,
+        };
+        let attempt = OpenAttempt {
+            identity: identity.to_owned(),
+            event,
+            from,
+            holder,
+        };
+        if event.count == limit
+            && !self
+                .store
+                .admit_for(LOCKOUTS, &key, holder.as_bytes(), self.lockout_duration())
+                .await?
+        {
+            // Another lockout was started meanwhile.
+            self.uncount(&attempt).await?;
+            return Ok(None);
+        }
+        Ok(Some(attempt))
+    }
+
+    /// Whether a lockout other than the one `attempt` itself started holds
+    /// its identity.
+    pub async fn attempt_locked_out(&self, attempt: &OpenAttempt) -> Result<bool> {
+        Ok(self
+            .store
+            .read_ceremony_state(LOCKOUTS, &attempt.identity.as_str().into())
+            .await?
+            .is_some_and(|held| held != attempt.holder.as_bytes()))
+    }
+
+    /// Take back `attempt`, whose proof was right: its own counts in the
+    /// windows they were made in and the lockout it started. Every other
+    /// attempt and lockout stays. Called once, by whoever consumed the
+    /// attempt.
+    pub async fn attempt_succeeded(&self, attempt: &OpenAttempt) -> Result<()> {
+        self.uncount(attempt).await?;
+        // Ends the lockout only while it is held by this attempt.
+        self.store
+            .replace_ceremony_state(
+                LOCKOUTS,
+                &attempt.identity.as_str().into(),
+                attempt.holder.as_bytes(),
+                b"",
+                Duration::ZERO,
+            )
+            .await
+            .map(|_| ())
+    }
+
+    async fn uncount(&self, attempt: &OpenAttempt) -> Result<()> {
+        self.store
+            .uncount_event(ATTEMPTS, &attempt.identity.as_str().into(), &attempt.event)
+            .await?;
+        match &attempt.from {
+            Some((ip, event)) => {
+                self.store
+                    .uncount_event(IP_ATTEMPTS, &ip_key(*ip), event)
+                    .await
+            }
+            None => Ok(()),
+        }
+    }
+
     /// Count a login attempt from `ip` (credential stuffing).
     pub async fn record_ip_attempt(&self, ip: IpAddr) -> Result<()> {
         self.store
@@ -372,7 +477,9 @@ impl AnomalyDetector {
             .is_some())
     }
 
-    /// Lift the lockout of `identity` and forget its failed attempts.
+    /// Lift the lockout of `identity` and forget its failed attempts. Not
+    /// for an identity [`Self::open_attempt`] counts: an attempt in flight
+    /// takes its count back itself.
     pub async fn clear_lockout(&self, identity: &str) -> Result<()> {
         let key = identity.into();
         self.store.take_ceremony_state(LOCKOUTS, &key).await?;
