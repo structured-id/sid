@@ -195,14 +195,25 @@ impl WorkStore for CoordinodeBackend {
         self.transaction(move |tx| {
             let now = jiff::Timestamp::now();
             let at = |p: Params| p.with("kinds", kinds.clone()).with("now", time(now));
-            // Past its validity: expired, never attempted again.
-            tx.run(
-                "MATCH (w:SidWork) WHERE w.kind IN $kinds AND w.state IN ['pending', 'claimed']
-                   AND w.expires_at IS NOT NULL AND w.expires_at <= $now
-                 SET w.state = 'expired', w.lease_owner = null, w.lease_until = null,
-                     w.updated_at = $now",
-                at(Params::default()),
-            )?;
+            // Past its validity: expired, never attempted again. Asked for
+            // first, so a scan with nothing to end writes nothing.
+            let sweep = !tx
+                .run(
+                    "MATCH (w:SidWork) WHERE w.kind IN $kinds AND w.state IN ['pending', 'claimed']
+                       AND w.expires_at IS NOT NULL AND w.expires_at <= $now
+                     RETURN w.id AS id LIMIT 1",
+                    at(Params::default()),
+                )?
+                .is_empty();
+            if sweep {
+                tx.run(
+                    "MATCH (w:SidWork) WHERE w.kind IN $kinds AND w.state IN ['pending', 'claimed']
+                       AND w.expires_at IS NOT NULL AND w.expires_at <= $now
+                     SET w.state = 'expired', w.lease_owner = null, w.lease_until = null,
+                         w.updated_at = $now",
+                    at(Params::default()),
+                )?;
+            }
             // Due pending work and work whose lease ran out, asked apart: each
             // query compares only a property every work it matches holds. A
             // lapsed last attempt is claimed too, beyond its maximum, for its
@@ -222,6 +233,9 @@ impl WorkStore for CoordinodeBackend {
                  ORDER BY w.not_before LIMIT $limit",
                 at(Params::default()).with("limit", limit_value),
             )?);
+            if !sweep && due.is_empty() {
+                return Ok(Decision::Abandon(Vec::new()));
+            }
             let mut order = Vec::with_capacity(due.len());
             for row in &due {
                 order.push((get_int(row, "not_before")?, row));

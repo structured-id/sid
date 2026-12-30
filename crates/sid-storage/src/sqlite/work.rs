@@ -24,6 +24,20 @@ const EXPIRE_SQL: &str = "UPDATE durable_work SET state = 'expired', lease_owner
        AND state IN ('pending', 'claimed')
        AND expires_at IS NOT NULL AND expires_at <= ?";
 
+/// Whether a claim has anything to do: open work past its validity, due, or
+/// claimed under a lease that ran out. Read before the write lock is taken,
+/// so an idle scan never waits for a writer or holds one up.
+const SCAN_SQL: &str = "SELECT EXISTS (SELECT 1 FROM durable_work
+         WHERE kind IN (SELECT value FROM json_each(?1))
+           AND state IN ('pending', 'claimed')
+           AND expires_at IS NOT NULL AND expires_at <= ?2)
+     OR EXISTS (SELECT 1 FROM durable_work
+         WHERE kind IN (SELECT value FROM json_each(?1))
+           AND state = 'pending' AND not_before <= ?2)
+     OR EXISTS (SELECT 1 FROM durable_work
+         WHERE kind IN (SELECT value FROM json_each(?1))
+           AND state = 'claimed' AND lease_until <= ?2)";
+
 /// One kind's first due pending items, read in order from the due index.
 const DUE_SQL: &str = "SELECT id, not_before FROM durable_work
      WHERE kind = ? AND state = 'pending' AND not_before <= ?
@@ -194,6 +208,15 @@ impl WorkStore for SqliteBackend {
         let kinds_json =
             serde_json::to_string(&kinds.iter().map(WorkKind::as_str).collect::<Vec<_>>())
                 .map_err(|e| SidError::Internal(format!("work kinds: {e}")))?;
+        let found: bool = sqlx::query_scalar(SCAN_SQL)
+            .bind(&kinds_json)
+            .bind(&now_s)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(storage)?;
+        if !found {
+            return Ok(Vec::new());
+        }
         let mut conn = self.writer.acquire().await.map_err(storage)?;
         let mut tx = sqlx::Connection::begin_with(&mut *conn, "BEGIN IMMEDIATE")
             .await

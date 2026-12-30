@@ -151,12 +151,18 @@ const EXPIRE_SQL: &str = "UPDATE durable_work SET state = 'expired', lease_owner
      WHERE kind = ANY($1) AND state IN ('pending', 'claimed')
        AND expires_at IS NOT NULL AND expires_at <= NOW()";
 
-/// Whether a claim has anything to sweep: open work past its expiry, asked
-/// through the sweep's own index. One read in the usual case instead of an
-/// update finding nothing.
-const SWEEP_DUE_SQL: &str = "SELECT EXISTS (SELECT 1 FROM durable_work
+/// What a claim has to do: whether open work passed its expiry, and whether
+/// any can be claimed, each asked through the index its update uses. An idle
+/// scan is this one read, with no update finding nothing.
+const SCAN_SQL: &str = "SELECT EXISTS (SELECT 1 FROM durable_work
          WHERE kind = ANY($1) AND state IN ('pending', 'claimed')
-           AND expires_at IS NOT NULL AND expires_at <= NOW())";
+           AND expires_at IS NOT NULL AND expires_at <= NOW()),
+     EXISTS (SELECT 1 FROM durable_work
+         WHERE kind = ANY($1) AND state = 'pending' AND not_before <= NOW()
+           AND (expires_at IS NULL OR expires_at > NOW()))
+     OR EXISTS (SELECT 1 FROM durable_work
+         WHERE kind = ANY($1) AND state = 'claimed' AND lease_until <= NOW()
+           AND (expires_at IS NULL OR expires_at > NOW()))";
 
 /// The work a claim takes. Each kind gives its first `limit` unlocked items
 /// from the due and the lease indexes, locked as they are read, so the read
@@ -213,7 +219,7 @@ async fn claim(
     kinds.sort_unstable();
     kinds.dedup();
     let storage = |e: sqlx::Error| SidError::Storage(format!("claim work: {e}"));
-    let sweep: bool = sqlx::query_scalar(SWEEP_DUE_SQL)
+    let (sweep, claimable): (bool, bool) = sqlx::query_as(SCAN_SQL)
         .bind(&kinds)
         .fetch_one(&mut *conn)
         .await
@@ -225,6 +231,9 @@ async fn claim(
             .execute(&mut *conn)
             .await
             .map_err(storage)?;
+    }
+    if !claimable {
+        return Ok(Vec::new());
     }
     let rows = sqlx::query(CLAIM_SQL)
         .bind(&kinds)

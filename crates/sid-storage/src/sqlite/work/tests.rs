@@ -61,6 +61,24 @@ async fn a_claim_reads_only_due_work_through_its_indexes() {
             "idx_durable_work_expiry (kind=? AND expires_at",
         ),
         (
+            "scan, expired",
+            SCAN_SQL,
+            vec![kinds, now],
+            "idx_durable_work_expiry (kind=? AND expires_at",
+        ),
+        (
+            "scan, due",
+            SCAN_SQL,
+            vec![kinds, now],
+            "idx_durable_work_due (kind=? AND not_before",
+        ),
+        (
+            "scan, lapsed",
+            SCAN_SQL,
+            vec![kinds, now],
+            "idx_durable_work_lease (kind=? AND lease_until",
+        ),
+        (
             "due",
             DUE_SQL,
             vec!["kind.a", now, "32"],

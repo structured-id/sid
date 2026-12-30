@@ -92,9 +92,15 @@ async fn a_claim_reads_only_due_work_through_its_indexes() {
     }
     let claim = plan(&pool, CLAIM_SQL, &kinds).await;
     assert!(claim.contains("idx_durable_work_lease"), "{claim}");
-    let sweep = plan(&pool, SWEEP_DUE_SQL, &kinds).await;
-    assert!(sweep.contains("idx_durable_work_expiry"), "{sweep}");
-    assert!(!sweep.contains("Seq Scan on durable_work"), "{sweep}");
+    let scan = plan(&pool, SCAN_SQL, &kinds).await;
+    for index in [
+        "idx_durable_work_expiry",
+        "idx_durable_work_due",
+        "idx_durable_work_lease",
+    ] {
+        assert!(scan.contains(index), "{index}: {scan}");
+    }
+    assert!(!scan.contains("Seq Scan on durable_work"), "{scan}");
 }
 
 /// A claim finding nothing due only reads: it takes no write lock on the
