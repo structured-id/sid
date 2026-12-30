@@ -183,7 +183,7 @@ impl FirstFactorProofs {
     ) -> Result<bool, PendingError> {
         Ok(self
             .registrations
-            .insert_until(&pending.id.to_string(), &passkey, pending.expires_at)
+            .insert_until(&pending.id.into_uuid().into(), &passkey, pending.expires_at)
             .await?)
     }
 
@@ -194,7 +194,11 @@ impl FirstFactorProofs {
         credentials: &dyn CredentialStore<Owner = O>,
         pending: &Session<O>,
     ) -> Result<bool, PendingError> {
-        let Some(named) = self.registrations.read(&pending.id.to_string()).await? else {
+        let Some(named) = self
+            .registrations
+            .read(&pending.id.into_uuid().into())
+            .await?
+        else {
             return Ok(false);
         };
         Ok(credentials
@@ -222,7 +226,7 @@ impl FirstFactorProofs {
         // the context's one completion spends exactly one code.
         Ok(self
             .factors
-            .insert_until(&pending.id.to_string(), &kept, pending.expires_at)
+            .insert_until(&pending.id.into_uuid().into(), &kept, pending.expires_at)
             .await?)
     }
 
@@ -233,7 +237,7 @@ impl FirstFactorProofs {
         &self,
         pending: &Session<O>,
     ) -> Result<(Session<O>, Option<FactorSpend>), PendingError> {
-        let Some(kept) = self.factors.read(&pending.id.to_string()).await? else {
+        let Some(kept) = self.factors.read(&pending.id.into_uuid().into()).await? else {
             return Ok((pending.clone(), None));
         };
         Ok((
@@ -257,7 +261,7 @@ impl FirstFactorProofs {
     ) -> Result<(), PendingError> {
         let Some(spend) = self
             .factors
-            .read(&pending.id.to_string())
+            .read(&pending.id.into_uuid().into())
             .await?
             .and_then(|kept| kept.spend)
         else {
@@ -352,7 +356,7 @@ impl FirstFactorProofs {
         };
         Ok(self
             .proofs
-            .insert_until(&pending.id.to_string(), &kept, pending.expires_at)
+            .insert_until(&pending.id.into_uuid().into(), &kept, pending.expires_at)
             .await?)
     }
 
@@ -365,7 +369,7 @@ impl FirstFactorProofs {
     ) -> Result<bool, PendingError> {
         Ok(self
             .proofs
-            .read(&pending.id.to_string())
+            .read(&pending.id.into_uuid().into())
             .await?
             .ok_or(PendingError::SessionEnded)?
             .requires_anomaly_step_up)
@@ -379,7 +383,7 @@ impl FirstFactorProofs {
     ) -> Result<Option<String>, PendingError> {
         Ok(self
             .proofs
-            .read(&pending.id.to_string())
+            .read(&pending.id.into_uuid().into())
             .await?
             .ok_or(PendingError::SessionEnded)?
             .client_id)
@@ -391,13 +395,15 @@ impl FirstFactorProofs {
         &self,
         pending: &Session<O>,
     ) -> Result<Option<String>, PendingError> {
-        Ok(match self.proofs.read(&pending.id.to_string()).await? {
-            Some(KeptFirstFactor {
-                proof: Some(FirstFactorProof::Assignment { continuation, .. }),
-                ..
-            }) => Some(continuation),
-            _ => None,
-        })
+        Ok(
+            match self.proofs.read(&pending.id.into_uuid().into()).await? {
+                Some(KeptFirstFactor {
+                    proof: Some(FirstFactorProof::Assignment { continuation, .. }),
+                    ..
+                }) => Some(continuation),
+                _ => None,
+            },
+        )
     }
 
     /// What `pending`'s first factor proved: the credential, while it still
@@ -414,7 +420,7 @@ impl FirstFactorProofs {
     ) -> Result<Option<FirstFactorFence>, PendingError> {
         let proof = self
             .proofs
-            .read(&pending.id.to_string())
+            .read(&pending.id.into_uuid().into())
             .await?
             .ok_or(PendingError::SessionEnded)?
             .proof;

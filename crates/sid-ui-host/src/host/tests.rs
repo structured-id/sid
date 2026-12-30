@@ -554,13 +554,18 @@ struct FailingWrites(Arc<dyn CeremonyStateStore>);
 
 #[async_trait::async_trait]
 impl sid_plugin::SingleUseAdmissions for FailingWrites {
-    async fn admit_once(&self, ns: &str, key: &str, ttl: Duration) -> sid_core::Result<bool> {
+    async fn admit_once(
+        &self,
+        ns: &str,
+        key: &sid_core::models::CeremonyKey<'_>,
+        ttl: Duration,
+    ) -> sid_core::Result<bool> {
         self.0.admit_once(ns, key, ttl).await
     }
     async fn admit_for(
         &self,
         ns: &str,
-        key: &str,
+        key: &sid_core::models::CeremonyKey<'_>,
         value: &[u8],
         ttl: Duration,
     ) -> sid_core::Result<bool> {
@@ -573,22 +578,30 @@ impl CeremonyStateStore for FailingWrites {
     async fn put_ceremony_state(
         &self,
         ns: &str,
-        key: &str,
+        key: &sid_core::models::CeremonyKey<'_>,
         value: &[u8],
         ttl: Duration,
     ) -> sid_core::Result<()> {
         self.0.put_ceremony_state(ns, key, value, ttl).await
     }
-    async fn take_ceremony_state(&self, ns: &str, key: &str) -> sid_core::Result<Option<Vec<u8>>> {
+    async fn take_ceremony_state(
+        &self,
+        ns: &str,
+        key: &sid_core::models::CeremonyKey<'_>,
+    ) -> sid_core::Result<Option<Vec<u8>>> {
         self.0.take_ceremony_state(ns, key).await
     }
-    async fn read_ceremony_state(&self, ns: &str, key: &str) -> sid_core::Result<Option<Vec<u8>>> {
+    async fn read_ceremony_state(
+        &self,
+        ns: &str,
+        key: &sid_core::models::CeremonyKey<'_>,
+    ) -> sid_core::Result<Option<Vec<u8>>> {
         self.0.read_ceremony_state(ns, key).await
     }
     async fn replace_ceremony_state(
         &self,
         _: &str,
-        _: &str,
+        _: &sid_core::models::CeremonyKey<'_>,
         _: &[u8],
         _: &[u8],
         _: Duration,
@@ -598,15 +611,23 @@ impl CeremonyStateStore for FailingWrites {
     async fn count_in_window(
         &self,
         ns: &str,
-        key: &str,
+        key: &sid_core::models::CeremonyKey<'_>,
         window: Duration,
     ) -> sid_core::Result<u64> {
         self.0.count_in_window(ns, key, window).await
     }
-    async fn read_count(&self, ns: &str, key: &str) -> sid_core::Result<u64> {
+    async fn read_count(
+        &self,
+        ns: &str,
+        key: &sid_core::models::CeremonyKey<'_>,
+    ) -> sid_core::Result<u64> {
         self.0.read_count(ns, key).await
     }
-    async fn clear_count(&self, ns: &str, key: &str) -> sid_core::Result<()> {
+    async fn clear_count(
+        &self,
+        ns: &str,
+        key: &sid_core::models::CeremonyKey<'_>,
+    ) -> sid_core::Result<()> {
         self.0.clear_count(ns, key).await
     }
     async fn purge_expired_ceremony_state(&self) -> sid_core::Result<u64> {

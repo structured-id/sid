@@ -23,7 +23,7 @@ use sid_authn::browser_session::{BrowserCsrf, BrowserSecret};
 use sid_authn::challenge_store::{ChallengeStore, Versioned};
 use sid_authn::opaque_zkpp::ZkppOpaqueServer;
 use sid_authn::sign_in_delivery::CeremonyClient;
-use sid_core::models::{BrowserCsrfToken, ProfileId};
+use sid_core::models::{BrowserCsrfToken, CeremonyKey, ProfileId};
 use sid_proto::sid::v1::{
     OpaqueZkppRegistrationFinishRequest, OpaqueZkppRegistrationFinishResponse,
     OpaqueZkppRegistrationStartResponse,
@@ -128,11 +128,11 @@ impl FirstFactorEnrollments {
                     .map_err(|e| internal("enrollment context lifetime", e))?,
             )
             .map_err(|e| internal("enrollment context lifetime", e))?;
-        let operation = context_key(&secret);
+        let key = context_key(&secret);
         let stored = self
             .contexts
             .insert_until(
-                &operation,
+                &key,
                 &Context {
                     account,
                     start: start.to_owned(),
@@ -153,7 +153,7 @@ impl FirstFactorEnrollments {
         Ok(Opened {
             secret,
             csrf: csrf.as_ref().map(BrowserCsrf::encode),
-            operation,
+            operation: key.to_string(),
             expires_in: CONTEXT_TTL.as_secs() as i64,
         })
     }
@@ -192,10 +192,15 @@ impl FirstFactorEnrollments {
         expected: ProfileId,
         start: &str,
     ) -> Result<Option<ProfileId>, FirstFactorError> {
+        // An operation is the hex of its context's key; any other text names
+        // no context.
+        let Ok(key) = hex::decode(operation).map(CeremonyKey::from) else {
+            return Ok(None);
+        };
         loop {
             let Some(read) = self
                 .contexts
-                .read_versioned(operation)
+                .read_versioned(&key)
                 .await
                 .map_err(|e| internal("read an enrollment context", e))?
             else {
@@ -211,7 +216,7 @@ impl FirstFactorEnrollments {
             authorized.authorized = true;
             match self
                 .contexts
-                .replace(operation, &read, &authorized, authorized.expires_at)
+                .replace(&key, &read, &authorized, authorized.expires_at)
                 .await
                 .map_err(|e| internal("authorize an enrollment context", e))?
             {
@@ -233,7 +238,7 @@ impl FirstFactorEnrollments {
         operation: &str,
     ) -> Result<Option<String>, FirstFactorError> {
         let key = context_key(secret);
-        if key != operation {
+        if key.to_string() != operation {
             return Ok(None);
         }
         let Some(read) = self
@@ -258,7 +263,7 @@ impl FirstFactorEnrollments {
     async fn context(
         &self,
         presented: &Presented<'_>,
-    ) -> Result<Option<(String, Versioned<Context>)>, FirstFactorError> {
+    ) -> Result<Option<(CeremonyKey<'static>, Versioned<Context>)>, FirstFactorError> {
         let secret = match presented {
             Presented::Cookie { secret, .. } | Presented::Bearer(secret) => secret,
         };

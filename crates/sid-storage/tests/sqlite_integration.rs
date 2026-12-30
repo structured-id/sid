@@ -154,6 +154,8 @@ mod ceremony_state {
         key_is_admitted_once,
         concurrent_admissions_succeed_once,
         records_move_with_their_deadlines,
+        keys_of_every_kind_stay_apart,
+        keys_of_every_kind_move,
         events_count_within_their_window,
         concurrent_events_are_counted_once,
         counts_are_read_and_cleared,
@@ -945,11 +947,13 @@ async fn test_ceremony_state_expiring_behind_a_lock_is_not_replaced() {
     use sid_plugin::CeremonyStateStore;
     let (_dir, a, b) = two_instances().await;
     let ttl = std::time::Duration::from_millis(300);
-    a.put_ceremony_state("lock", "k", b"v1", ttl).await.unwrap();
+    a.put_ceremony_state("lock", &"k".into(), b"v1", ttl)
+        .await
+        .unwrap();
     let replaced = after_a_held_lock(
         &a,
         ttl,
-        b.replace_ceremony_state("lock", "k", b"v1", b"v2", ttl),
+        b.replace_ceremony_state("lock", &"k".into(), b"v1", b"v2", ttl),
     )
     .await
     .unwrap();
@@ -963,8 +967,10 @@ async fn test_ceremony_count_window_ending_behind_a_lock_restarts() {
     use sid_plugin::CeremonyStateStore;
     let (_dir, a, b) = two_instances().await;
     let window = std::time::Duration::from_millis(300);
-    a.count_in_window("lock", "k", window).await.unwrap();
-    let count = after_a_held_lock(&a, window, b.count_in_window("lock", "k", window))
+    a.count_in_window("lock", &"k".into(), window)
+        .await
+        .unwrap();
+    let count = after_a_held_lock(&a, window, b.count_in_window("lock", &"k".into(), window))
         .await
         .unwrap();
     assert_eq!(count, 1, "an ended window was added to");

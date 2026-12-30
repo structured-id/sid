@@ -75,7 +75,7 @@ impl AssertionJtiLog {
     /// unreachable store is an error, so a replay is never let through.
     pub async fn check_and_record(&self, jti: &str) -> SidResult<bool> {
         self.admissions
-            .admit_once("client-assertion-jti", jti, self.ttl)
+            .admit_once("client-assertion-jti", &jti.into(), self.ttl)
             .await
     }
 }

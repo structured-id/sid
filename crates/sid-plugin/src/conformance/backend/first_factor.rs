@@ -209,7 +209,7 @@ pub async fn test_first_factor_needs_a_stored_local_account(backend: &dyn Storag
 /// The first factor spends the enrollment context it was admitted by: a
 /// spent context admits nothing more.
 pub async fn test_first_factor_spends_its_enrollment_context(backend: &dyn StorageBackend) {
-    let key = Uuid::now_v7().to_string();
+    let key = sid_core::models::CeremonyKey::from(Uuid::now_v7());
     backend
         .put_ceremony_state(NAMESPACE, &key, b"context", Duration::from_secs(300))
         .await

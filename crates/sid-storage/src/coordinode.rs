@@ -886,14 +886,10 @@ fn storage(e: DatabaseError) -> SidError {
 
 /// The node key of `key` in `namespace`: the namespace's length first, so
 /// no two pairs share one.
-pub(super) fn slot(namespace: &str, key: &str) -> SidResult<Vec<u8>> {
+pub(super) fn slot(namespace: &str, key: &[u8]) -> SidResult<Vec<u8>> {
     let length = u32::try_from(namespace.len())
         .map_err(|_| SidError::Validation("namespace too long".into()))?;
-    let mut slot = Vec::with_capacity(4 + namespace.len() + key.len());
-    slot.extend_from_slice(&length.to_be_bytes());
-    slot.extend_from_slice(namespace.as_bytes());
-    slot.extend_from_slice(key.as_bytes());
-    Ok(slot)
+    Ok([length.to_be_bytes().as_slice(), namespace.as_bytes(), key].concat())
 }
 
 /// A UUID as its 16 bytes.

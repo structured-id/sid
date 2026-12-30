@@ -40,7 +40,7 @@ async fn owner(backend: &dyn StorageBackend) -> Owner {
 }
 
 async fn ceremony(backend: &dyn StorageBackend) -> CeremonyConsumption {
-    let key = Uuid::now_v7().to_string();
+    let key = Uuid::now_v7().into();
     backend
         .put_ceremony_state(NAMESPACE, &key, b"ceremony", Duration::from_secs(300))
         .await

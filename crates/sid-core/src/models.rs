@@ -32,6 +32,7 @@ pub mod binding_disclosure;
 pub mod blob;
 pub mod bootstrap_policy;
 pub mod branding;
+pub mod ceremony_key;
 pub mod certificate;
 pub mod claim_mapping;
 pub mod consent;
@@ -135,6 +136,7 @@ pub use branding::{
     BackgroundConfig, BrandingAssets, BrandingConfig, BrandingConfigId, BrandingStatus,
     BrandingText, ButtonStyle, DarkModeConfig, DarkModeTokens, DesignTokens,
 };
+pub use ceremony_key::CeremonyKey;
 pub use certificate::{Certificate, CertificateId, CertificateType};
 pub use claim_mapping::{ClaimMapping, ClaimTransform};
 pub use consent::{

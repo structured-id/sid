@@ -422,9 +422,8 @@ fn an_owed_passkey_registration_is_met_by_no_step_up() {
 /// a completion on another session never consumes it.
 #[test]
 fn step_up_ceremony_is_bound_to_its_session() {
-    assert_ne!(step_up_key("session-a", "c"), step_up_key("session-b", "c"));
-    assert_ne!(
-        step_up_key("session-a", "c1"),
-        step_up_key("session-a", "c2")
-    );
+    let (a, b) = (SessionId::generate(), SessionId::generate());
+    let (c1, c2) = (StepUpChallengeId::generate(), StepUpChallengeId::generate());
+    assert_ne!(step_up_key(a, c1), step_up_key(b, c1));
+    assert_ne!(step_up_key(a, c1), step_up_key(a, c2));
 }

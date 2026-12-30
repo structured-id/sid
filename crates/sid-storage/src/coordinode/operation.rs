@@ -58,7 +58,7 @@ pub(super) fn init_state(tx: &Statements<'_>) -> SidResult<Decision<()>> {
 }
 
 fn slot(namespace: &str, key: &OperationKey) -> SidResult<Vec<u8>> {
-    super::slot(namespace, key.as_str())
+    super::slot(namespace, key.as_str().as_bytes())
 }
 
 /// `period` as its stored integer.

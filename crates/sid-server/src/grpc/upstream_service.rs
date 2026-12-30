@@ -246,7 +246,7 @@ impl UpstreamService for UpstreamServiceImpl {
         };
 
         self.auth_state
-            .insert(&request.state, &auth_state)
+            .insert(&request.state.as_str().into(), &auth_state)
             .await
             .or_status()?;
 
@@ -278,7 +278,7 @@ impl UpstreamService for UpstreamServiceImpl {
         // CSRF validation: take auth state from challenge store (single-use).
         let auth_state = self
             .auth_state
-            .take(&req.state)
+            .take(&req.state.as_str().into())
             .await
             .or_status()?
             .ok_or_else(|| invalid_field("state", "unknown, expired or already used"))?;

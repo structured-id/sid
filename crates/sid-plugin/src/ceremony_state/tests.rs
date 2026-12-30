@@ -27,7 +27,19 @@ in_process!(
     admission_is_confirmed_only_to_its_holder,
     concurrent_holders_admit_once,
     records_move_with_their_deadlines,
+    keys_of_every_kind_stay_apart,
 );
+
+/// This store keeps deadlines on the monotonic clock: each export converts
+/// them to absolute times anew, so only they may differ between two exports.
+#[tokio::test]
+async fn keys_of_every_kind_move() {
+    scenario::keys_of_every_kind_move_within(
+        &InProcessCeremonyState::new(),
+        jiff::SignedDuration::from_secs(1),
+    )
+    .await;
+}
 
 /// Records are kept only while their deadline is after the cutoff: one that
 /// ends at it or before is dropped from both collections.
@@ -37,13 +49,13 @@ fn records_are_kept_while_live_at_the_cutoff() {
     let at = jiff::Timestamp::now();
     let state = |name: &str, offset: i64| CeremonyEntry {
         namespace: "ns".into(),
-        key: name.into(),
+        key: name.to_owned().into(),
         value: Vec::new(),
         expires_at: at + jiff::SignedDuration::from_secs(offset),
     };
     let count = |name: &str, offset: i64| CeremonyCount {
         namespace: "ns".into(),
-        key: name.into(),
+        key: name.to_owned().into(),
         count: 1,
         window_ends: at + jiff::SignedDuration::from_secs(offset),
     };

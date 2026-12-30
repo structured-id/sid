@@ -10,16 +10,86 @@
 use std::time::Duration;
 
 use async_trait::async_trait;
+use sid_core::models::CeremonyKey;
 use sid_core::{Error as SidError, Result as SidResult};
 use sid_plugin::{
     CeremonyCount, CeremonyEntry, CeremonyRecords, CeremonyStateStore, SingleUseAdmissions,
 };
+use uuid::Uuid;
 
 use super::PostgresBackend;
+use crate::ceremony_key::{KeyParam, key_of, keyed};
 use crate::pg_time::{FromPg, PgTime, ToPg};
 
 fn failure(what: &str) -> impl FnOnce(sqlx::Error) -> SidError + '_ {
     move |e| SidError::Storage(format!("{what}: {e}"))
+}
+
+/// Lock the state row of namespace $1 and key $2, if it exists.
+fn lock_sql(key: &CeremonyKey<'_>) -> &'static str {
+    keyed!(
+        key,
+        "SELECT 1 FROM ceremony_states WHERE namespace = $1 AND " KEY " = $2 FOR UPDATE"
+    )
+}
+
+/// Hold value $3 for $4 seconds under namespace $1 and key $2, over whatever
+/// they held.
+fn put_sql(key: &CeremonyKey<'_>) -> &'static str {
+    keyed!(
+        key,
+        "INSERT INTO ceremony_states (namespace, " KEY ", value, expires_at)
+         VALUES ($1, $2, $3, clock_timestamp() + make_interval(secs => $4))
+         ON CONFLICT (namespace, " KEY ") WHERE " KEY " IS NOT NULL DO UPDATE SET
+             value = EXCLUDED.value,
+             expires_at = clock_timestamp() + make_interval(secs => $4)"
+    )
+}
+
+/// [`put_sql`] only while the key holds no live state.
+fn create_sql(key: &CeremonyKey<'_>) -> &'static str {
+    keyed!(
+        key,
+        "INSERT INTO ceremony_states (namespace, " KEY ", value, expires_at)
+         VALUES ($1, $2, $3, clock_timestamp() + make_interval(secs => $4))
+         ON CONFLICT (namespace, " KEY ") WHERE " KEY " IS NOT NULL DO UPDATE SET
+             value = EXCLUDED.value,
+             expires_at = clock_timestamp() + make_interval(secs => $4)
+         WHERE ceremony_states.expires_at <= clock_timestamp()"
+    )
+}
+
+/// Hold value $4 for $5 seconds under namespace $1 and key $2 while they
+/// hold exactly $3, live.
+fn replace_sql(key: &CeremonyKey<'_>) -> &'static str {
+    keyed!(
+        key,
+        "UPDATE ceremony_states
+         SET value = $4, expires_at = clock_timestamp() + make_interval(secs => $5)
+         WHERE namespace = $1 AND " KEY " = $2 AND value = $3 AND expires_at > clock_timestamp()"
+    )
+}
+
+/// Count one event under namespace $1 and key $2 in its window, opening one
+/// of $3 seconds when none is open; returns the count.
+fn count_sql(key: &CeremonyKey<'_>) -> &'static str {
+    keyed!(
+        key,
+        "INSERT INTO ceremony_counts (namespace, " KEY ", count, window_ends)
+         VALUES ($1, $2, 1, clock_timestamp() + make_interval(secs => $3))
+         ON CONFLICT (namespace, " KEY ") WHERE " KEY " IS NOT NULL DO UPDATE SET
+             count = CASE WHEN ceremony_counts.window_ends <= clock_timestamp() THEN 1
+                          ELSE ceremony_counts.count + 1 END,
+             window_ends = CASE WHEN ceremony_counts.window_ends <= clock_timestamp()
+                                THEN clock_timestamp() + make_interval(secs => $3)
+                                ELSE ceremony_counts.window_ends END
+         RETURNING count"
+    )
+}
+
+/// The stored count of `key` as the contract counts it.
+fn count_of(key: &CeremonyKey<'_>, count: i64) -> SidResult<u64> {
+    u64::try_from(count).map_err(|_| SidError::Storage(format!("count of {key} is {count}")))
 }
 
 impl PostgresBackend {
@@ -30,18 +100,16 @@ impl PostgresBackend {
     async fn lock_state(
         &self,
         namespace: &str,
-        key: &str,
+        key: &CeremonyKey<'_>,
         what: &str,
     ) -> SidResult<sqlx::Transaction<'static, sqlx::Postgres>> {
         let mut tx = self.pool.begin().await.map_err(failure(what))?;
-        sqlx::query(
-            "SELECT 1 FROM ceremony_states WHERE namespace = $1 AND state_key = $2 FOR UPDATE",
-        )
-        .bind(namespace)
-        .bind(key)
-        .execute(&mut *tx)
-        .await
-        .map_err(failure(what))?;
+        sqlx::query(lock_sql(key))
+            .bind(namespace)
+            .bind(KeyParam(key))
+            .execute(&mut *tx)
+            .await
+            .map_err(failure(what))?;
         Ok(tx)
     }
 }
@@ -54,18 +122,19 @@ pub(crate) async fn consume_in_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     ceremony: &sid_core::models::CeremonyConsumption,
 ) -> SidResult<()> {
-    sqlx::query("SELECT 1 FROM ceremony_states WHERE namespace = $1 AND state_key = $2 FOR UPDATE")
+    sqlx::query(lock_sql(&ceremony.key))
         .bind(ceremony.namespace)
-        .bind(&ceremony.key)
+        .bind(KeyParam(&ceremony.key))
         .execute(&mut **tx)
         .await
         .map_err(failure("lock ceremony state"))?;
-    let removed = sqlx::query(
+    let removed = sqlx::query(keyed!(
+        &ceremony.key,
         "DELETE FROM ceremony_states
-         WHERE namespace = $1 AND state_key = $2 AND value = $3 AND expires_at > clock_timestamp()",
-    )
+         WHERE namespace = $1 AND " KEY " = $2 AND value = $3 AND expires_at > clock_timestamp()"
+    ))
     .bind(ceremony.namespace)
-    .bind(&ceremony.key)
+    .bind(KeyParam(&ceremony.key))
     .bind(&ceremony.stored)
     .execute(&mut **tx)
     .await
@@ -88,50 +157,50 @@ fn seconds(ttl: Duration) -> f64 {
 
 #[async_trait]
 impl SingleUseAdmissions for PostgresBackend {
-    async fn admit_once(&self, namespace: &str, key: &str, ttl: Duration) -> SidResult<bool> {
+    async fn admit_once(
+        &self,
+        namespace: &str,
+        key: &CeremonyKey<'_>,
+        ttl: Duration,
+    ) -> SidResult<bool> {
         // A concurrent insert of the key waits for this one; the conflict
         // then takes the key over only from an expired admission.
-        let admitted = sqlx::query(
-            "INSERT INTO ceremony_states (namespace, state_key, value, expires_at)
-             VALUES ($1, $2, ''::bytea, clock_timestamp() + make_interval(secs => $3))
-             ON CONFLICT (namespace, state_key) DO UPDATE SET
-                 value = EXCLUDED.value,
-                 expires_at = clock_timestamp() + make_interval(secs => $3)
-             WHERE ceremony_states.expires_at <= clock_timestamp()",
-        )
-        .bind(namespace)
-        .bind(key)
-        .bind(seconds(ttl))
-        .execute(&self.pool)
-        .await
-        .map_err(failure("admit once"))?
-        .rows_affected();
+        let admitted = sqlx::query(create_sql(key))
+            .bind(namespace)
+            .bind(KeyParam(key))
+            .bind(&[][..] as &[u8])
+            .bind(seconds(ttl))
+            .execute(&self.pool)
+            .await
+            .map_err(failure("admit once"))?
+            .rows_affected();
         Ok(admitted == 1)
     }
 
     async fn admit_for(
         &self,
         namespace: &str,
-        key: &str,
+        key: &CeremonyKey<'_>,
         holder: &[u8],
         ttl: Duration,
     ) -> SidResult<bool> {
         // One statement: an expired admission is taken over, the holder's own
         // live one is touched without a new deadline, another holder's live
         // one leaves the row unchanged and no row affected.
-        let held = sqlx::query(
-            "INSERT INTO ceremony_states (namespace, state_key, value, expires_at)
+        let held = sqlx::query(keyed!(
+            key,
+            "INSERT INTO ceremony_states (namespace, " KEY ", value, expires_at)
              VALUES ($1, $2, $3, clock_timestamp() + make_interval(secs => $4))
-             ON CONFLICT (namespace, state_key) DO UPDATE SET
+             ON CONFLICT (namespace, " KEY ") WHERE " KEY " IS NOT NULL DO UPDATE SET
                  value = CASE WHEN ceremony_states.expires_at <= clock_timestamp()
                               THEN EXCLUDED.value ELSE ceremony_states.value END,
                  expires_at = CASE WHEN ceremony_states.expires_at <= clock_timestamp()
                                    THEN clock_timestamp() + make_interval(secs => $4)
                                    ELSE ceremony_states.expires_at END
-             WHERE ceremony_states.expires_at <= clock_timestamp() OR ceremony_states.value = EXCLUDED.value",
-        )
+             WHERE ceremony_states.expires_at <= clock_timestamp() OR ceremony_states.value = EXCLUDED.value"
+        ))
         .bind(namespace)
-        .bind(key)
+        .bind(KeyParam(key))
         .bind(holder)
         .bind(seconds(ttl))
         .execute(&self.pool)
@@ -147,31 +216,25 @@ impl CeremonyStateStore for PostgresBackend {
     async fn put_ceremony_state(
         &self,
         namespace: &str,
-        key: &str,
+        key: &CeremonyKey<'_>,
         value: &[u8],
         ttl: Duration,
     ) -> SidResult<()> {
-        sqlx::query(
-            "INSERT INTO ceremony_states (namespace, state_key, value, expires_at)
-             VALUES ($1, $2, $3, clock_timestamp() + make_interval(secs => $4))
-             ON CONFLICT (namespace, state_key) DO UPDATE SET
-                 value = EXCLUDED.value,
-                 expires_at = clock_timestamp() + make_interval(secs => $4)",
-        )
-        .bind(namespace)
-        .bind(key)
-        .bind(value)
-        .bind(seconds(ttl))
-        .execute(&self.pool)
-        .await
-        .map_err(failure("store ceremony state"))?;
+        sqlx::query(put_sql(key))
+            .bind(namespace)
+            .bind(KeyParam(key))
+            .bind(value)
+            .bind(seconds(ttl))
+            .execute(&self.pool)
+            .await
+            .map_err(failure("store ceremony state"))?;
         Ok(())
     }
 
     async fn put_ceremony_state_owing(
         &self,
         namespace: &str,
-        key: &str,
+        key: &CeremonyKey<'_>,
         value: &[u8],
         ttl: Duration,
         owed: &sid_core::models::NewWork,
@@ -181,20 +244,14 @@ impl CeremonyStateStore for PostgresBackend {
             .begin()
             .await
             .map_err(failure("store ceremony state"))?;
-        sqlx::query(
-            "INSERT INTO ceremony_states (namespace, state_key, value, expires_at)
-             VALUES ($1, $2, $3, clock_timestamp() + make_interval(secs => $4))
-             ON CONFLICT (namespace, state_key) DO UPDATE SET
-                 value = EXCLUDED.value,
-                 expires_at = clock_timestamp() + make_interval(secs => $4)",
-        )
-        .bind(namespace)
-        .bind(key)
-        .bind(value)
-        .bind(seconds(ttl))
-        .execute(&mut *tx)
-        .await
-        .map_err(failure("store ceremony state"))?;
+        sqlx::query(put_sql(key))
+            .bind(namespace)
+            .bind(KeyParam(key))
+            .bind(value)
+            .bind(seconds(ttl))
+            .execute(&mut *tx)
+            .await
+            .map_err(failure("store ceremony state"))?;
         super::work::insert_owed_work_in_tx(&mut tx, std::slice::from_ref(owed)).await?;
         tx.commit().await.map_err(failure("store ceremony state"))?;
         Ok(())
@@ -203,7 +260,7 @@ impl CeremonyStateStore for PostgresBackend {
     async fn create_ceremony_state(
         &self,
         namespace: &str,
-        key: &str,
+        key: &CeremonyKey<'_>,
         value: &[u8],
         ttl: Duration,
         limit: &sid_plugin::WindowLimit<'_>,
@@ -215,48 +272,29 @@ impl CeremonyStateStore for PostgresBackend {
             .await
             .map_err(failure("create ceremony state"))?;
         // An expired state is no state: it is replaced; a live one stays.
-        let created = sqlx::query(
-            "INSERT INTO ceremony_states (namespace, state_key, value, expires_at)
-             VALUES ($1, $2, $3, clock_timestamp() + make_interval(secs => $4))
-             ON CONFLICT (namespace, state_key) DO UPDATE SET
-                 value = EXCLUDED.value,
-                 expires_at = clock_timestamp() + make_interval(secs => $4)
-             WHERE ceremony_states.expires_at <= clock_timestamp()",
-        )
-        .bind(namespace)
-        .bind(key)
-        .bind(value)
-        .bind(seconds(ttl))
-        .execute(&mut *tx)
-        .await
-        .map_err(failure("create ceremony state"))?
-        .rows_affected()
+        let created = sqlx::query(create_sql(key))
+            .bind(namespace)
+            .bind(KeyParam(key))
+            .bind(value)
+            .bind(seconds(ttl))
+            .execute(&mut *tx)
+            .await
+            .map_err(failure("create ceremony state"))?
+            .rows_affected()
             == 1;
         if !created {
             return Ok(sid_plugin::Creation::Held);
         }
         // Counted in the same transaction: a limited or failed creation
         // rolls its count back with it.
-        let count: i64 = sqlx::query_scalar(
-            "INSERT INTO ceremony_counts (namespace, count_key, count, window_ends)
-             VALUES ($1, $2, 1, clock_timestamp() + make_interval(secs => $3))
-             ON CONFLICT (namespace, count_key) DO UPDATE SET
-                 count = CASE WHEN ceremony_counts.window_ends <= clock_timestamp() THEN 1
-                              ELSE ceremony_counts.count + 1 END,
-                 window_ends = CASE WHEN ceremony_counts.window_ends <= clock_timestamp()
-                                    THEN clock_timestamp() + make_interval(secs => $3)
-                                    ELSE ceremony_counts.window_ends END
-             RETURNING count",
-        )
-        .bind(limit.namespace)
-        .bind(limit.key)
-        .bind(seconds(limit.window))
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(failure("count in window"))?;
-        if u64::try_from(count).map_err(|_| SidError::Storage(format!("count is {count}")))?
-            > limit.max
-        {
+        let count: i64 = sqlx::query_scalar(count_sql(limit.key))
+            .bind(limit.namespace)
+            .bind(KeyParam(limit.key))
+            .bind(seconds(limit.window))
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(failure("count in window"))?;
+        if count_of(limit.key, count)? > limit.max {
             return Ok(sid_plugin::Creation::Limited);
         }
         Self::audit_in_tx(&mut tx, &format!("ceremony:{namespace}:{key}"), ctx).await?;
@@ -269,7 +307,7 @@ impl CeremonyStateStore for PostgresBackend {
     async fn replace_ceremony_state_owing(
         &self,
         namespace: &str,
-        key: &str,
+        key: &CeremonyKey<'_>,
         expected: &[u8],
         value: &[u8],
         ttl: Duration,
@@ -278,20 +316,16 @@ impl CeremonyStateStore for PostgresBackend {
         let mut tx = self
             .lock_state(namespace, key, "replace ceremony state")
             .await?;
-        let replaced = sqlx::query(
-            "UPDATE ceremony_states
-             SET value = $4, expires_at = clock_timestamp() + make_interval(secs => $5)
-             WHERE namespace = $1 AND state_key = $2 AND value = $3 AND expires_at > clock_timestamp()",
-        )
-        .bind(namespace)
-        .bind(key)
-        .bind(expected)
-        .bind(value)
-        .bind(seconds(ttl))
-        .execute(&mut *tx)
-        .await
-        .map_err(failure("replace ceremony state"))?
-        .rows_affected();
+        let replaced = sqlx::query(replace_sql(key))
+            .bind(namespace)
+            .bind(KeyParam(key))
+            .bind(expected)
+            .bind(value)
+            .bind(seconds(ttl))
+            .execute(&mut *tx)
+            .await
+            .map_err(failure("replace ceremony state"))?
+            .rows_affected();
         if replaced != 1 {
             return Ok(false);
         }
@@ -302,19 +336,24 @@ impl CeremonyStateStore for PostgresBackend {
         Ok(true)
     }
 
-    async fn take_ceremony_state(&self, namespace: &str, key: &str) -> SidResult<Option<Vec<u8>>> {
+    async fn take_ceremony_state(
+        &self,
+        namespace: &str,
+        key: &CeremonyKey<'_>,
+    ) -> SidResult<Option<Vec<u8>>> {
         // A concurrent delete of the same row waits for this one and then
         // finds nothing, so one taker gets the value.
         let mut tx = self
             .lock_state(namespace, key, "take ceremony state")
             .await?;
-        let value = sqlx::query_scalar(
+        let value = sqlx::query_scalar(keyed!(
+            key,
             "DELETE FROM ceremony_states
-             WHERE namespace = $1 AND state_key = $2 AND expires_at > clock_timestamp()
-             RETURNING value",
-        )
+             WHERE namespace = $1 AND " KEY " = $2 AND expires_at > clock_timestamp()
+             RETURNING value"
+        ))
         .bind(namespace)
-        .bind(key)
+        .bind(KeyParam(key))
         .fetch_optional(&mut *tx)
         .await
         .map_err(failure("take ceremony state"))?;
@@ -322,13 +361,18 @@ impl CeremonyStateStore for PostgresBackend {
         Ok(value)
     }
 
-    async fn read_ceremony_state(&self, namespace: &str, key: &str) -> SidResult<Option<Vec<u8>>> {
-        sqlx::query_scalar(
+    async fn read_ceremony_state(
+        &self,
+        namespace: &str,
+        key: &CeremonyKey<'_>,
+    ) -> SidResult<Option<Vec<u8>>> {
+        sqlx::query_scalar(keyed!(
+            key,
             "SELECT value FROM ceremony_states
-             WHERE namespace = $1 AND state_key = $2 AND expires_at > clock_timestamp()",
-        )
+             WHERE namespace = $1 AND " KEY " = $2 AND expires_at > clock_timestamp()"
+        ))
         .bind(namespace)
-        .bind(key)
+        .bind(KeyParam(key))
         .fetch_optional(&self.pool)
         .await
         .map_err(failure("read ceremony state"))
@@ -337,7 +381,7 @@ impl CeremonyStateStore for PostgresBackend {
     async fn replace_ceremony_state(
         &self,
         namespace: &str,
-        key: &str,
+        key: &CeremonyKey<'_>,
         expected: &[u8],
         value: &[u8],
         ttl: Duration,
@@ -347,20 +391,16 @@ impl CeremonyStateStore for PostgresBackend {
         let mut tx = self
             .lock_state(namespace, key, "replace ceremony state")
             .await?;
-        let replaced = sqlx::query(
-            "UPDATE ceremony_states
-             SET value = $4, expires_at = clock_timestamp() + make_interval(secs => $5)
-             WHERE namespace = $1 AND state_key = $2 AND value = $3 AND expires_at > clock_timestamp()",
-        )
-        .bind(namespace)
-        .bind(key)
-        .bind(expected)
-        .bind(value)
-        .bind(seconds(ttl))
-        .execute(&mut *tx)
-        .await
-        .map_err(failure("replace ceremony state"))?
-        .rows_affected();
+        let replaced = sqlx::query(replace_sql(key))
+            .bind(namespace)
+            .bind(KeyParam(key))
+            .bind(expected)
+            .bind(value)
+            .bind(seconds(ttl))
+            .execute(&mut *tx)
+            .await
+            .map_err(failure("replace ceremony state"))?
+            .rows_affected();
         tx.commit()
             .await
             .map_err(failure("replace ceremony state"))?;
@@ -370,57 +410,50 @@ impl CeremonyStateStore for PostgresBackend {
     async fn count_in_window(
         &self,
         namespace: &str,
-        key: &str,
+        key: &CeremonyKey<'_>,
         window: Duration,
     ) -> SidResult<u64> {
         // Concurrent upserts of the key serialize on its row, so each event
         // adds exactly one.
-        let count: i64 = sqlx::query_scalar(
-            "INSERT INTO ceremony_counts (namespace, count_key, count, window_ends)
-             VALUES ($1, $2, 1, clock_timestamp() + make_interval(secs => $3))
-             ON CONFLICT (namespace, count_key) DO UPDATE SET
-                 count = CASE WHEN ceremony_counts.window_ends <= clock_timestamp() THEN 1
-                              ELSE ceremony_counts.count + 1 END,
-                 window_ends = CASE WHEN ceremony_counts.window_ends <= clock_timestamp()
-                                    THEN clock_timestamp() + make_interval(secs => $3)
-                                    ELSE ceremony_counts.window_ends END
-             RETURNING count",
-        )
-        .bind(namespace)
-        .bind(key)
-        .bind(seconds(window))
-        .fetch_one(&self.pool)
-        .await
-        .map_err(failure("count in window"))?;
-        u64::try_from(count).map_err(|_| SidError::Storage(format!("count of {key} is {count}")))
+        let count: i64 = sqlx::query_scalar(count_sql(key))
+            .bind(namespace)
+            .bind(KeyParam(key))
+            .bind(seconds(window))
+            .fetch_one(&self.pool)
+            .await
+            .map_err(failure("count in window"))?;
+        count_of(key, count)
     }
 
-    async fn read_count(&self, namespace: &str, key: &str) -> SidResult<u64> {
-        let count: Option<i64> = sqlx::query_scalar(
+    async fn read_count(&self, namespace: &str, key: &CeremonyKey<'_>) -> SidResult<u64> {
+        let count: Option<i64> = sqlx::query_scalar(keyed!(
+            key,
             "SELECT count FROM ceremony_counts
-             WHERE namespace = $1 AND count_key = $2 AND window_ends > clock_timestamp()",
-        )
+             WHERE namespace = $1 AND " KEY " = $2 AND window_ends > clock_timestamp()"
+        ))
         .bind(namespace)
-        .bind(key)
+        .bind(KeyParam(key))
         .fetch_optional(&self.pool)
         .await
         .map_err(failure("read count"))?;
-        let count = count.unwrap_or(0);
-        u64::try_from(count).map_err(|_| SidError::Storage(format!("count of {key} is {count}")))
+        count_of(key, count.unwrap_or(0))
     }
 
-    async fn clear_count(&self, namespace: &str, key: &str) -> SidResult<()> {
-        sqlx::query("DELETE FROM ceremony_counts WHERE namespace = $1 AND count_key = $2")
-            .bind(namespace)
-            .bind(key)
-            .execute(&self.pool)
-            .await
-            .map_err(failure("clear count"))?;
+    async fn clear_count(&self, namespace: &str, key: &CeremonyKey<'_>) -> SidResult<()> {
+        sqlx::query(keyed!(
+            key,
+            "DELETE FROM ceremony_counts WHERE namespace = $1 AND " KEY " = $2"
+        ))
+        .bind(namespace)
+        .bind(KeyParam(key))
+        .execute(&self.pool)
+        .await
+        .map_err(failure("clear count"))?;
         Ok(())
     }
 
-    // Use refuses expired rows already; the server's periodic task calls this
-    // to reclaim them (`background_tasks::purge_ceremony_state`).
+    // Use refuses expired rows already; the engine's maintenance calls this
+    // to reclaim them.
     async fn purge_expired_ceremony_state(&self) -> SidResult<u64> {
         let states =
             sqlx::query("DELETE FROM ceremony_states WHERE expires_at <= clock_timestamp()")
@@ -447,19 +480,39 @@ impl CeremonyStateStore for PostgresBackend {
             .execute(&mut *tx)
             .await
             .map_err(failure("export ceremony state"))?;
-        let states: Vec<(String, String, Vec<u8>, PgTime)> = sqlx::query_as(
+        type State = (
+            String,
+            Option<Uuid>,
+            Option<Vec<u8>>,
+            Option<String>,
+            Vec<u8>,
+            PgTime,
+        );
+        let states: Vec<State> = sqlx::query_as(
             // Milliseconds: the precision every store keeps a deadline at.
-            "SELECT namespace, state_key, value, date_trunc('milliseconds', expires_at)
+            "SELECT namespace, key_uuid, key_bytes, key_text, value,
+                    date_trunc('milliseconds', expires_at)
              FROM ceremony_states
-             WHERE expires_at > clock_timestamp() ORDER BY namespace, state_key",
+             WHERE expires_at > clock_timestamp()
+             ORDER BY namespace, key_uuid, key_bytes, key_text",
         )
         .fetch_all(&mut *tx)
         .await
         .map_err(failure("export ceremony state"))?;
-        let counts: Vec<(String, String, i64, PgTime)> = sqlx::query_as(
-            "SELECT namespace, count_key, count, date_trunc('milliseconds', window_ends)
+        type Count = (
+            String,
+            Option<Uuid>,
+            Option<Vec<u8>>,
+            Option<String>,
+            i64,
+            PgTime,
+        );
+        let counts: Vec<Count> = sqlx::query_as(
+            "SELECT namespace, key_uuid, key_bytes, key_text, count,
+                    date_trunc('milliseconds', window_ends)
              FROM ceremony_counts
-             WHERE window_ends > clock_timestamp() ORDER BY namespace, count_key",
+             WHERE window_ends > clock_timestamp()
+             ORDER BY namespace, key_uuid, key_bytes, key_text",
         )
         .fetch_all(&mut *tx)
         .await
@@ -470,20 +523,22 @@ impl CeremonyStateStore for PostgresBackend {
         Ok(CeremonyRecords {
             states: states
                 .into_iter()
-                .map(|(namespace, key, value, expires_at)| CeremonyEntry {
-                    namespace,
-                    key,
-                    value,
-                    expires_at: expires_at.jiff(),
+                .map(|(namespace, id, bytes, text, value, expires_at)| {
+                    Ok(CeremonyEntry {
+                        namespace,
+                        key: key_of((id, bytes, text))?,
+                        value,
+                        expires_at: expires_at.jiff(),
+                    })
                 })
-                .collect(),
+                .collect::<SidResult<_>>()?,
             counts: counts
                 .into_iter()
-                .map(|(namespace, key, count, window_ends)| {
+                .map(|(namespace, id, bytes, text, count, window_ends)| {
+                    let key = key_of((id, bytes, text))?;
                     Ok(CeremonyCount {
                         namespace,
-                        count: u64::try_from(count)
-                            .map_err(|_| SidError::Storage(format!("count of {key} is {count}")))?,
+                        count: count_of(&key, count)?,
                         key,
                         window_ends: window_ends.jiff(),
                     })
@@ -501,13 +556,14 @@ impl CeremonyStateStore for PostgresBackend {
         let mut stored = 0;
         for entry in &records.states {
             // The row lock orders this with a concurrent writer of the key.
-            let held: Option<(Vec<u8>, PgTime)> = sqlx::query_as(
+            let held: Option<(Vec<u8>, PgTime)> = sqlx::query_as(keyed!(
+                &entry.key,
                 "SELECT value, date_trunc('milliseconds', expires_at) FROM ceremony_states
-                 WHERE namespace = $1 AND state_key = $2 AND expires_at > clock_timestamp()
-                 FOR UPDATE",
-            )
+                 WHERE namespace = $1 AND " KEY " = $2 AND expires_at > clock_timestamp()
+                 FOR UPDATE"
+            ))
             .bind(&entry.namespace)
-            .bind(&entry.key)
+            .bind(KeyParam(&entry.key))
             .fetch_optional(&mut *tx)
             .await
             .map_err(failure("import ceremony state"))?;
@@ -519,14 +575,15 @@ impl CeremonyStateStore for PostgresBackend {
                 )?;
                 continue;
             }
-            sqlx::query(
-                "INSERT INTO ceremony_states (namespace, state_key, value, expires_at)
+            sqlx::query(keyed!(
+                &entry.key,
+                "INSERT INTO ceremony_states (namespace, " KEY ", value, expires_at)
                  VALUES ($1, $2, $3, $4)
-                 ON CONFLICT (namespace, state_key) DO UPDATE SET
-                     value = EXCLUDED.value, expires_at = EXCLUDED.expires_at",
-            )
+                 ON CONFLICT (namespace, " KEY ") WHERE " KEY " IS NOT NULL DO UPDATE SET
+                     value = EXCLUDED.value, expires_at = EXCLUDED.expires_at"
+            ))
             .bind(&entry.namespace)
-            .bind(&entry.key)
+            .bind(KeyParam(&entry.key))
             .bind(&entry.value)
             .bind(entry.expires_at.pg())
             .execute(&mut *tx)
@@ -538,13 +595,14 @@ impl CeremonyStateStore for PostgresBackend {
             let value = i64::try_from(count.count).map_err(|_| {
                 SidError::Validation(format!("count of {} is too large", count.key))
             })?;
-            let held: Option<(i64, PgTime)> = sqlx::query_as(
+            let held: Option<(i64, PgTime)> = sqlx::query_as(keyed!(
+                &count.key,
                 "SELECT count, date_trunc('milliseconds', window_ends) FROM ceremony_counts
-                 WHERE namespace = $1 AND count_key = $2 AND window_ends > clock_timestamp()
-                 FOR UPDATE",
-            )
+                 WHERE namespace = $1 AND " KEY " = $2 AND window_ends > clock_timestamp()
+                 FOR UPDATE"
+            ))
             .bind(&count.namespace)
-            .bind(&count.key)
+            .bind(KeyParam(&count.key))
             .fetch_optional(&mut *tx)
             .await
             .map_err(failure("import ceremony count"))?;
@@ -556,14 +614,15 @@ impl CeremonyStateStore for PostgresBackend {
                 )?;
                 continue;
             }
-            sqlx::query(
-                "INSERT INTO ceremony_counts (namespace, count_key, count, window_ends)
+            sqlx::query(keyed!(
+                &count.key,
+                "INSERT INTO ceremony_counts (namespace, " KEY ", count, window_ends)
                  VALUES ($1, $2, $3, $4)
-                 ON CONFLICT (namespace, count_key) DO UPDATE SET
-                     count = EXCLUDED.count, window_ends = EXCLUDED.window_ends",
-            )
+                 ON CONFLICT (namespace, " KEY ") WHERE " KEY " IS NOT NULL DO UPDATE SET
+                     count = EXCLUDED.count, window_ends = EXCLUDED.window_ends"
+            ))
             .bind(&count.namespace)
-            .bind(&count.key)
+            .bind(KeyParam(&count.key))
             .bind(value)
             .bind(count.window_ends.pg())
             .execute(&mut *tx)

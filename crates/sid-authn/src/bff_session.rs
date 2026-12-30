@@ -25,6 +25,7 @@ use jiff::Timestamp;
 use rand::TryRng;
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
+use sid_core::models::CeremonyKey;
 use sid_plugin::CeremonyStateStore;
 
 use crate::jwt::AccessTokenClaims;
@@ -226,7 +227,7 @@ impl BffSessionStore {
         claims: SessionClaims,
         connection: &str,
     ) -> SessionResult<(String, String)> {
-        let session_id = generate_token();
+        let session_id = generate_id();
         let csrf_token = generate_token();
         let now = Timestamp::now();
         let session = BffSession {
@@ -240,7 +241,7 @@ impl BffSessionStore {
             token_refused: false,
         };
         self.write(&session_id, &session).await?;
-        Ok((session_id, csrf_token))
+        Ok((hex::encode(session_id), csrf_token))
     }
 
     /// The session `id` names, its idle window pushed out. `None` for a
@@ -250,10 +251,16 @@ impl BffSessionStore {
         // The id arrives in a cookie, so it is whatever the client sent. Only
         // the shape the store issues can name a session; anything else never
         // reaches the store.
-        if !is_issued_shape(id) {
+        let Some(id) = issued(id) else {
             return Ok(None);
-        }
-        let Some(raw) = self.store.read_ceremony_state(SESSIONS, id).await? else {
+        };
+        self.session(&id).await
+    }
+
+    /// [`Self::get_session`] of an id the store issued.
+    async fn session(&self, id: &IssuedId) -> SessionResult<Option<BffSession>> {
+        let key = session_key(id);
+        let Some(raw) = self.store.read_ceremony_state(SESSIONS, &key).await? else {
             return Ok(None);
         };
         let mut session: BffSession = serde_json::from_slice(&raw)?;
@@ -262,7 +269,7 @@ impl BffSessionStore {
         // not: every access pushes the lifetime out, so without this check an
         // active session would never reach max_age.
         if age(session.created_at) >= self.max_age {
-            self.store.take_ceremony_state(SESSIONS, id).await?;
+            self.store.take_ceremony_state(SESSIONS, &key).await?;
             return Ok(None);
         }
 
@@ -283,8 +290,12 @@ impl BffSessionStore {
 
     /// The session as it is now, read again after a write lost to another
     /// replica's, without pushing its window again: that replica just wrote it.
-    async fn read_current(&self, id: &str) -> SessionResult<Option<BffSession>> {
-        let Some(raw) = self.store.read_ceremony_state(SESSIONS, id).await? else {
+    async fn read_current(&self, id: &IssuedId) -> SessionResult<Option<BffSession>> {
+        let Some(raw) = self
+            .store
+            .read_ceremony_state(SESSIONS, &session_key(id))
+            .await?
+        else {
             return Ok(None);
         };
         let session: BffSession = serde_json::from_slice(&raw)?;
@@ -296,7 +307,11 @@ impl BffSessionStore {
 
     /// Destroy a session. No-op if it is not there.
     pub async fn destroy_session(&self, id: &str) -> SessionResult<()> {
-        self.store.take_ceremony_state(SESSIONS, id).await?;
+        if let Some(id) = issued(id) {
+            self.store
+                .take_ceremony_state(SESSIONS, &session_key(&id))
+                .await?;
+        }
         Ok(())
     }
 
@@ -321,12 +336,15 @@ impl BffSessionStore {
         hold: Duration,
         needs_refresh: impl Fn(&BffSession) -> bool,
     ) -> SessionResult<RefreshClaim> {
+        let Some(key) = issued(id) else {
+            return Ok(RefreshClaim::Ended);
+        };
         let mut from = read.clone();
         for _ in 0..REPLACE_ATTEMPTS {
-            let Some(held) = self.claim_version(id, &from, hold).await? else {
+            let Some(held) = self.claim_version(&key, &from, hold).await? else {
                 return Ok(RefreshClaim::HeldElsewhere);
             };
-            let Some(session) = self.get_session(id).await? else {
+            let Some(session) = self.session(&key).await? else {
                 return Ok(RefreshClaim::Ended);
             };
             match &session.refresh_token {
@@ -359,7 +377,7 @@ impl BffSessionStore {
     /// `hold` outlasts the whole refresh.
     async fn claim_version(
         &self,
-        id: &str,
+        id: &IssuedId,
         from: &SecretString,
         hold: Duration,
     ) -> SessionResult<Option<RefreshHold>> {
@@ -397,9 +415,12 @@ impl BffSessionStore {
 
     /// Whether the refresh of version `from` of session `id` is claimed.
     pub async fn refresh_is_claimed(&self, id: &str, from: &SecretString) -> SessionResult<bool> {
+        let Some(id) = issued(id) else {
+            return Ok(false);
+        };
         Ok(self
             .store
-            .read_ceremony_state(REFRESH, &refresh_key(id, from))
+            .read_ceremony_state(REFRESH, &refresh_key(&id, from))
             .await?
             .is_some())
     }
@@ -422,8 +443,12 @@ impl BffSessionStore {
         // Applied to the session as it is when written: a concurrent idle push
         // makes the write miss and it is applied again over that push; a
         // sign-out or a newer refresh ends the attempt.
+        let Some(issued) = issued(id) else {
+            return Ok(TokenReplacement::Ended);
+        };
+        let key = session_key(&issued);
         for _ in 0..REPLACE_ATTEMPTS {
-            let Some(raw) = self.store.read_ceremony_state(SESSIONS, id).await? else {
+            let Some(raw) = self.store.read_ceremony_state(SESSIONS, &key).await? else {
                 return Ok(TokenReplacement::Ended);
             };
             let mut session: BffSession = serde_json::from_slice(&raw)?;
@@ -434,7 +459,7 @@ impl BffSessionStore {
             session.refresh_token = refresh_token.clone();
             session.claims = claims.clone();
             session.token_refused = false;
-            if self.rewrite(id, &raw, &session).await? {
+            if self.rewrite(&issued, &raw, &session).await? {
                 return Ok(TokenReplacement::Replaced);
             }
         }
@@ -446,12 +471,17 @@ impl BffSessionStore {
     /// Replace the stored form `read` of session `id` with `session`, under
     /// its current idle window: `false` when it was destroyed or rewritten
     /// since `read`.
-    async fn rewrite(&self, id: &str, read: &[u8], session: &BffSession) -> SessionResult<bool> {
+    async fn rewrite(
+        &self,
+        id: &IssuedId,
+        read: &[u8],
+        session: &BffSession,
+    ) -> SessionResult<bool> {
         Ok(self
             .store
             .replace_ceremony_state(
                 SESSIONS,
-                id,
+                &session_key(id),
                 read,
                 &serde_json::to_vec(session)?,
                 self.idle_timeout,
@@ -468,7 +498,7 @@ impl BffSessionStore {
         redirect_url: String,
         connection: &str,
     ) -> SessionResult<String> {
-        let state = generate_token();
+        let state = generate_id();
         let pending = PendingSignIn {
             code_verifier,
             nonce,
@@ -483,7 +513,7 @@ impl BffSessionStore {
                 self.pending_ttl,
             )
             .await?;
-        Ok(state)
+        Ok(hex::encode(state))
     }
 
     /// Take a sign-in started under the sign-in binding `connection`,
@@ -499,12 +529,12 @@ impl BffSessionStore {
         state: &str,
         connection: &str,
     ) -> SessionResult<Option<PendingSignIn>> {
-        if !is_issued_shape(state) {
+        let Some(state) = issued(state) else {
             return Ok(None);
-        }
+        };
         let Some(raw) = self
             .store
-            .take_ceremony_state(PENDING, &pending_key(connection, state))
+            .take_ceremony_state(PENDING, &pending_key(connection, &state))
             .await?
         else {
             return Ok(None);
@@ -547,8 +577,12 @@ impl BffSessionStore {
     ) -> SessionResult<TokenRefusal> {
         // Applied to the session as it is when written: a concurrent idle push
         // makes the write miss and it is applied again over that push.
+        let Some(issued) = issued(id) else {
+            return Ok(TokenRefusal::Ended);
+        };
+        let key = session_key(&issued);
         for _ in 0..REPLACE_ATTEMPTS {
-            let Some(raw) = self.store.read_ceremony_state(SESSIONS, id).await? else {
+            let Some(raw) = self.store.read_ceremony_state(SESSIONS, &key).await? else {
                 return Ok(TokenRefusal::Ended);
             };
             let mut session: BffSession = serde_json::from_slice(&raw)?;
@@ -559,7 +593,7 @@ impl BffSessionStore {
                 return Ok(TokenRefusal::Marked);
             }
             session.token_refused = true;
-            if self.rewrite(id, &raw, &session).await? {
+            if self.rewrite(&issued, &raw, &session).await? {
                 return Ok(TokenRefusal::Marked);
             }
         }
@@ -569,11 +603,11 @@ impl BffSessionStore {
     }
 
     /// Write a session under its current idle window.
-    async fn write(&self, id: &str, session: &BffSession) -> SessionResult<()> {
+    async fn write(&self, id: &IssuedId, session: &BffSession) -> SessionResult<()> {
         self.store
             .put_ceremony_state(
                 SESSIONS,
-                id,
+                &session_key(id),
                 &serde_json::to_vec(session)?,
                 self.idle_timeout,
             )
@@ -627,37 +661,37 @@ mod secret_opt {
     }
 }
 
+/// The key of a session.
+fn session_key(id: &IssuedId) -> CeremonyKey<'_> {
+    CeremonyKey::from(&id[..])
+}
+
 /// The key of a pending sign-in: its sign-in binding's SHA-256, so the key
 /// stays short and carries no URL, then its state.
-fn pending_key(connection: &str, state: &str) -> String {
-    use base64::Engine as _;
+fn pending_key(connection: &str, state: &IssuedId) -> CeremonyKey<'static> {
     use sha2::Digest as _;
-    let digest = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .encode(sha2::Sha256::digest(connection.as_bytes()));
-    format!("{digest}:{state}")
+    let binding: IssuedId = sha2::Sha256::digest(connection.as_bytes()).into();
+    [binding, *state].concat().into()
 }
 
 /// The key of the claim on the refresh of version `token` of session `id`:
 /// the token's digest, so the key never holds the token itself.
-fn refresh_key(id: &str, token: &SecretString) -> String {
-    use base64::Engine as _;
+fn refresh_key(id: &IssuedId, token: &SecretString) -> CeremonyKey<'static> {
     use sha2::Digest as _;
-    let version = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .encode(sha2::Sha256::digest(token.expose_secret().as_bytes()));
-    format!("{id}:{version}")
+    let version: IssuedId = sha2::Sha256::digest(token.expose_secret().as_bytes()).into();
+    [*id, version].concat().into()
 }
 
 /// The key of an ended issuer session: a digest of the issuer and the
 /// session, each length prefixed, so no issuer's session names another's.
-fn ended_key(iss: &str, sid: &str) -> String {
-    use base64::Engine as _;
+fn ended_key(iss: &str, sid: &str) -> CeremonyKey<'static> {
     use sha2::Digest as _;
     let mut digest = sha2::Sha256::new();
     for part in [iss.as_bytes(), sid.as_bytes()] {
         digest.update((part.len() as u64).to_be_bytes());
         digest.update(part);
     }
-    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest.finalize())
+    digest.finalize().to_vec().into()
 }
 
 /// Elapsed time since `then`, zero for a clock that moved back: a timestamp
@@ -666,21 +700,29 @@ fn age(then: Timestamp) -> Duration {
     Duration::try_from(Timestamp::now().duration_since(then)).unwrap_or(Duration::ZERO)
 }
 
-/// Whether a value has the shape [`generate_token`] produces.
-fn is_issued_shape(value: &str) -> bool {
-    value.len() == TOKEN_HEX_LEN && value.bytes().all(|b| b.is_ascii_hexdigit())
+/// A 256-bit value: a session id or `state` as the store issues it, which a
+/// browser carries in hex.
+type IssuedId = [u8; 32];
+
+/// The id a browser's `value` carries; `None` for anything the store could
+/// not have issued.
+fn issued(value: &str) -> Option<IssuedId> {
+    let mut id = IssuedId::default();
+    hex::decode_to_slice(value, &mut id).ok().map(|()| id)
 }
 
-/// Length of the hex form of a 32-byte identifier.
-const TOKEN_HEX_LEN: usize = 64;
+/// A random 256-bit identifier.
+fn generate_id() -> IssuedId {
+    let mut id = IssuedId::default();
+    rand::rngs::SysRng
+        .try_fill_bytes(&mut id)
+        .expect("the operating system random source is available");
+    id
+}
 
 /// A random 256-bit identifier, as lowercase hex.
 fn generate_token() -> String {
-    let mut bytes = [0u8; 32];
-    rand::rngs::SysRng
-        .try_fill_bytes(&mut bytes)
-        .expect("the operating system random source is available");
-    hex::encode(bytes)
+    hex::encode(generate_id())
 }
 
 impl BffSession {
@@ -745,7 +787,7 @@ pub enum TokenRefusal {
 #[derive(Debug)]
 pub struct RefreshHold {
     /// The claimed version's key.
-    key: String,
+    key: CeremonyKey<'static>,
     /// Names this claim alone, so a later claim of the same version is not
     /// taken for it.
     holder: String,

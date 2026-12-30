@@ -264,21 +264,39 @@ CREATE TABLE bootstrap_policy (
     CONSTRAINT bootstrap_policy_pkey PRIMARY KEY (scope)
 );
 
+-- A key is kept as what it is: an identifier, bytes or text, in the column of
+-- its kind. Each kind is unique within its namespace.
 CREATE TABLE ceremony_counts (
     namespace text NOT NULL,
-    count_key text NOT NULL,
+    key_uuid uuid,
+    key_bytes bytea,
+    key_text text,
     count bigint NOT NULL,
     window_ends timestamp with time zone NOT NULL,
-    CONSTRAINT ceremony_counts_pkey PRIMARY KEY (namespace, count_key)
+    CONSTRAINT ceremony_counts_one_key CHECK ((num_nonnulls(key_uuid, key_bytes, key_text) = 1))
 );
+
+CREATE UNIQUE INDEX ceremony_counts_uuid ON ceremony_counts USING btree (namespace, key_uuid) WHERE (key_uuid IS NOT NULL);
+
+CREATE UNIQUE INDEX ceremony_counts_bytes ON ceremony_counts USING btree (namespace, key_bytes) WHERE (key_bytes IS NOT NULL);
+
+CREATE UNIQUE INDEX ceremony_counts_text ON ceremony_counts USING btree (namespace, key_text) WHERE (key_text IS NOT NULL);
 
 CREATE TABLE ceremony_states (
     namespace text NOT NULL,
-    state_key text NOT NULL,
+    key_uuid uuid,
+    key_bytes bytea,
+    key_text text,
     value bytea NOT NULL,
     expires_at timestamp with time zone NOT NULL,
-    CONSTRAINT ceremony_states_pkey PRIMARY KEY (namespace, state_key)
+    CONSTRAINT ceremony_states_one_key CHECK ((num_nonnulls(key_uuid, key_bytes, key_text) = 1))
 );
+
+CREATE UNIQUE INDEX ceremony_states_uuid ON ceremony_states USING btree (namespace, key_uuid) WHERE (key_uuid IS NOT NULL);
+
+CREATE UNIQUE INDEX ceremony_states_bytes ON ceremony_states USING btree (namespace, key_bytes) WHERE (key_bytes IS NOT NULL);
+
+CREATE UNIQUE INDEX ceremony_states_text ON ceremony_states USING btree (namespace, key_text) WHERE (key_text IS NOT NULL);
 
 CREATE TABLE device_attestations (
     id uuid NOT NULL,
@@ -1762,6 +1780,10 @@ CREATE TABLE authorization_operations (
 
 CREATE INDEX authorization_operations_expires_at_idx ON authorization_operations (expires_at);
 
+CREATE INDEX authorization_operations_session_id_idx ON authorization_operations (session_id);
+
+CREATE INDEX authorization_operations_profile_id_idx ON authorization_operations (profile_id);
+
 CREATE TABLE cedar_policies (
     id uuid NOT NULL,
     project_id uuid,
@@ -2071,6 +2093,12 @@ CREATE UNIQUE INDEX applications_system_integration ON applications USING btree 
 
 CREATE INDEX idx_audit_action ON audit_records USING btree (action);
 
+CREATE INDEX idx_authorization_codes_session ON authorization_codes USING btree (authorizing_session_id);
+
+CREATE INDEX idx_authorization_codes_profile ON authorization_codes USING btree (profile_id);
+
+CREATE INDEX idx_device_authorization_codes_session ON device_authorization_codes USING btree (redeemed_session_id) WHERE (redeemed_session_id IS NOT NULL);
+
 CREATE INDEX idx_ceremony_counts_window_ends ON ceremony_counts USING btree (window_ends);
 
 CREATE INDEX idx_ceremony_states_expires_at ON ceremony_states USING btree (expires_at);
@@ -2142,6 +2170,8 @@ CREATE INDEX idx_durable_work_failed ON durable_work USING btree (kind, updated_
 
 CREATE INDEX idx_durable_work_lease ON durable_work USING btree (kind, lease_until) WHERE (state = 'claimed'::text);
 
+CREATE INDEX idx_durable_work_settled ON durable_work USING btree (kind, updated_at) WHERE (state = ANY (ARRAY['completed'::text, 'expired'::text, 'cancelled'::text]));
+
 CREATE INDEX idx_entity_attributes_entity_id ON entity_attributes USING btree (entity_id);
 
 CREATE INDEX idx_export_jobs_profile_created ON export_jobs USING btree (profile_id, created_at DESC);
@@ -2159,6 +2189,8 @@ CREATE INDEX idx_impersonation_machine ON impersonation_grants USING btree (mach
 CREATE INDEX idx_initial_access_tokens_project ON initial_access_tokens USING btree (project_id);
 
 CREATE INDEX idx_invite_redemptions_order ON invite_redemptions USING btree (invite_id, redeemed_at, profile_id);
+
+CREATE INDEX idx_invite_redemptions_profile ON invite_redemptions USING btree (profile_id);
 
 CREATE INDEX idx_invites_active ON invites USING btree (active, created_at DESC);
 
@@ -2247,8 +2279,6 @@ CREATE INDEX idx_profiles_migration_pending ON profiles USING btree (migration_p
 
 CREATE INDEX idx_profiles_status ON profiles USING btree (status);
 
-CREATE INDEX idx_profiles_username ON profiles USING btree (username);
-
 CREATE INDEX idx_projects_owner ON projects USING btree (owner_id) WHERE (owner_id IS NOT NULL);
 
 CREATE UNIQUE INDEX idx_provisioning_connectors_client_id ON provisioning_connectors USING btree (client_id);
@@ -2268,8 +2298,6 @@ CREATE UNIQUE INDEX idx_native_generations_successor ON native_generations USING
 CREATE INDEX idx_native_credentials_generation ON native_credentials USING btree (generation_id);
 
 CREATE INDEX idx_refresh_tokens_family ON refresh_tokens USING btree (family_id);
-
-CREATE INDEX idx_refresh_tokens_hash ON refresh_tokens USING btree (token_hash);
 
 CREATE INDEX idx_refresh_tokens_profile ON refresh_tokens USING btree (profile_id);
 

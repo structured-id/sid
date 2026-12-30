@@ -616,7 +616,7 @@ impl FederatedEntry {
         let browser = BrowserSecret::generate();
         self.pending
             .insert_until(
-                &self.key(&state, &browser),
+                &self.key(&state, &browser).into(),
                 &Progress::Pending(Pending {
                     issuer: self.trusted.issuer.clone(),
                     client_id: self.trusted.client_id.clone(),
@@ -667,8 +667,9 @@ impl FederatedEntry {
         let key = self.key(state, &browser);
         let operation = {
             use sha2::{Digest, Sha256};
-            hex::encode(Sha256::digest(key.as_bytes()))
+            hex::encode(Sha256::digest(&key))
         };
+        let key = key.into();
         // Every step moves the progress forward by one compare-and-set; a
         // step lost to a concurrent return reads the progress again. The
         // bound is the longest chain of steps, so a lost race never loops.
@@ -894,7 +895,7 @@ impl FederatedEntry {
             .correlation(state)
             .secret(cookies)
             .ok_or(EntryError::OtherBrowser)?;
-        let key = self.key(state, &browser);
+        let key = self.key(state, &browser).into();
         let Some(read) = self.pending.read_versioned(&key).await? else {
             return Err(EntryError::Unknown);
         };
@@ -999,17 +1000,21 @@ impl FederatedEntry {
     /// parties of other issuers sharing the store neither find nor consume
     /// its entries (the mix-up attack class, RFC 9207 §1), and by the
     /// browser's secret hash, so a return to another browser takes nothing.
-    fn key(&self, state: &str, browser: &BrowserSecret) -> String {
+    fn key(&self, state: &str, browser: &BrowserSecret) -> Vec<u8> {
         use sha2::{Digest, Sha256};
         let mut partition = Sha256::new();
         partition.update(self.trusted.issuer.as_bytes());
         partition.update([0]);
         partition.update(self.trusted.client_id.as_bytes());
-        format!(
-            "{}:{state}:{}",
-            hex::encode(partition.finalize()),
-            hex::encode(browser.hash().as_bytes())
-        )
+        // The two digests have a fixed length, so the state after them is
+        // unambiguous.
+        let partition = partition.finalize();
+        [
+            partition.as_slice(),
+            browser.hash().as_bytes(),
+            state.as_bytes(),
+        ]
+        .concat()
     }
 
     /// Redeem `code` at the issuer within [`EXCHANGE_TIMEOUT`], the entry's

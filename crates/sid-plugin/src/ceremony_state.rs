@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use sid_core::Result;
-use sid_core::models::{MutationContext, NewWork};
+use sid_core::models::{CeremonyKey, MutationContext, NewWork};
 
 /// The limit one more creation is counted against: at most `max` within the
 /// window of `window` under `key` in `namespace`, as
@@ -21,7 +21,7 @@ use sid_core::models::{MutationContext, NewWork};
 #[derive(Debug, Clone, Copy)]
 pub struct WindowLimit<'a> {
     pub namespace: &'a str,
-    pub key: &'a str,
+    pub key: &'a CeremonyKey<'a>,
     pub window: Duration,
     pub max: u64,
 }
@@ -45,7 +45,12 @@ pub trait SingleUseAdmissions: Send + Sync {
     /// Admit `key` once for `ttl` from now: `true` for the one caller that
     /// holds it, `false` while a live admission of it exists. An expired
     /// admission no longer holds the key.
-    async fn admit_once(&self, namespace: &str, key: &str, ttl: Duration) -> Result<bool>;
+    async fn admit_once(
+        &self,
+        namespace: &str,
+        key: &CeremonyKey<'_>,
+        ttl: Duration,
+    ) -> Result<bool>;
 
     /// Admit `key` for `holder` for `ttl` from now, or confirm that `holder`
     /// already holds it: `true` when `holder` holds the live admission after
@@ -55,7 +60,7 @@ pub trait SingleUseAdmissions: Send + Sync {
     async fn admit_for(
         &self,
         namespace: &str,
-        key: &str,
+        key: &CeremonyKey<'_>,
         holder: &[u8],
         ttl: Duration,
     ) -> Result<bool>;
@@ -68,7 +73,7 @@ pub trait CeremonyStateStore: SingleUseAdmissions {
     async fn put_ceremony_state(
         &self,
         namespace: &str,
-        key: &str,
+        key: &CeremonyKey<'_>,
         value: &[u8],
         ttl: Duration,
     ) -> Result<()>;
@@ -76,10 +81,18 @@ pub trait CeremonyStateStore: SingleUseAdmissions {
     /// Remove and return the live value under `key`: of any number of
     /// concurrent callers on any replica, exactly one gets it. Absent or
     /// expired state is `None`.
-    async fn take_ceremony_state(&self, namespace: &str, key: &str) -> Result<Option<Vec<u8>>>;
+    async fn take_ceremony_state(
+        &self,
+        namespace: &str,
+        key: &CeremonyKey<'_>,
+    ) -> Result<Option<Vec<u8>>>;
 
     /// The live value under `key`, left in place.
-    async fn read_ceremony_state(&self, namespace: &str, key: &str) -> Result<Option<Vec<u8>>>;
+    async fn read_ceremony_state(
+        &self,
+        namespace: &str,
+        key: &CeremonyKey<'_>,
+    ) -> Result<Option<Vec<u8>>>;
 
     /// Replace the value under `key` with `value` for `ttl` from now, only
     /// while it is live and exactly `expected`: `false`, changing nothing,
@@ -87,7 +100,7 @@ pub trait CeremonyStateStore: SingleUseAdmissions {
     async fn replace_ceremony_state(
         &self,
         namespace: &str,
-        key: &str,
+        key: &CeremonyKey<'_>,
         expected: &[u8],
         value: &[u8],
         ttl: Duration,
@@ -100,7 +113,7 @@ pub trait CeremonyStateStore: SingleUseAdmissions {
     async fn put_ceremony_state_owing(
         &self,
         _namespace: &str,
-        _key: &str,
+        _key: &CeremonyKey<'_>,
         _value: &[u8],
         _ttl: Duration,
         _owed: &NewWork,
@@ -120,7 +133,7 @@ pub trait CeremonyStateStore: SingleUseAdmissions {
     async fn create_ceremony_state(
         &self,
         _namespace: &str,
-        _key: &str,
+        _key: &CeremonyKey<'_>,
         _value: &[u8],
         _ttl: Duration,
         _limit: &WindowLimit<'_>,
@@ -137,7 +150,7 @@ pub trait CeremonyStateStore: SingleUseAdmissions {
     async fn replace_ceremony_state_owing(
         &self,
         _namespace: &str,
-        _key: &str,
+        _key: &CeremonyKey<'_>,
         _expected: &[u8],
         _value: &[u8],
         _ttl: Duration,
@@ -152,14 +165,19 @@ pub trait CeremonyStateStore: SingleUseAdmissions {
     /// the first event opens a window of `window` from now, events within it
     /// add to it, and the first event after it ends opens a new one at 1.
     /// Concurrent events on any replica are each counted exactly once.
-    async fn count_in_window(&self, namespace: &str, key: &str, window: Duration) -> Result<u64>;
+    async fn count_in_window(
+        &self,
+        namespace: &str,
+        key: &CeremonyKey<'_>,
+        window: Duration,
+    ) -> Result<u64>;
 
     /// The count under `key` in its current window, counting nothing: 0 when
     /// nothing was counted or its window has ended.
-    async fn read_count(&self, namespace: &str, key: &str) -> Result<u64>;
+    async fn read_count(&self, namespace: &str, key: &CeremonyKey<'_>) -> Result<u64>;
 
     /// Forget the count under `key`: the next event opens a new window at 1.
-    async fn clear_count(&self, namespace: &str, key: &str) -> Result<()>;
+    async fn clear_count(&self, namespace: &str, key: &CeremonyKey<'_>) -> Result<()>;
 
     /// Drop every state and admission expired by now. Returns how many.
     async fn purge_expired_ceremony_state(&self) -> Result<u64>;
@@ -204,7 +222,7 @@ impl CeremonyRecords {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CeremonyEntry {
     pub namespace: String,
-    pub key: String,
+    pub key: CeremonyKey<'static>,
     pub value: Vec<u8>,
     pub expires_at: jiff::Timestamp,
 }
@@ -213,16 +231,23 @@ pub struct CeremonyEntry {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CeremonyCount {
     pub namespace: String,
-    pub key: String,
+    pub key: CeremonyKey<'static>,
     pub count: u64,
     pub window_ends: jiff::Timestamp,
 }
 
 /// A state or admission by (namespace, key): its value and its deadline.
-type Entries = std::collections::HashMap<(String, String), (Vec<u8>, std::time::Instant)>;
+type Entries = std::collections::HashMap<Slot, (Vec<u8>, std::time::Instant)>;
 
 /// A count by (namespace, key): the count and its window's end.
-type Counts = std::collections::HashMap<(String, String), (u64, std::time::Instant)>;
+type Counts = std::collections::HashMap<Slot, (u64, std::time::Instant)>;
+
+/// The namespace and key a record is held under.
+type Slot = (String, CeremonyKey<'static>);
+
+fn slot(namespace: &str, key: &CeremonyKey<'_>) -> Slot {
+    (namespace.into(), key.clone().into_owned())
+}
 
 /// Ceremony state of one process: the authority only where that process is
 /// the only one finishing its ceremonies (a single-process embedded host,
@@ -255,12 +280,17 @@ fn deadline(ttl: Duration) -> Result<std::time::Instant> {
 
 #[async_trait]
 impl SingleUseAdmissions for InProcessCeremonyState {
-    async fn admit_once(&self, namespace: &str, key: &str, ttl: Duration) -> Result<bool> {
+    async fn admit_once(
+        &self,
+        namespace: &str,
+        key: &CeremonyKey<'_>,
+        ttl: Duration,
+    ) -> Result<bool> {
         let expires = deadline(ttl)?;
         let now = std::time::Instant::now();
         let mut entries = self.entries();
         let entry = entries
-            .entry((namespace.into(), key.into()))
+            .entry(slot(namespace, key))
             .or_insert((Vec::new(), now));
         if entry.1 > now {
             return Ok(false);
@@ -272,7 +302,7 @@ impl SingleUseAdmissions for InProcessCeremonyState {
     async fn admit_for(
         &self,
         namespace: &str,
-        key: &str,
+        key: &CeremonyKey<'_>,
         holder: &[u8],
         ttl: Duration,
     ) -> Result<bool> {
@@ -280,7 +310,7 @@ impl SingleUseAdmissions for InProcessCeremonyState {
         let now = std::time::Instant::now();
         let mut entries = self.entries();
         let entry = entries
-            .entry((namespace.into(), key.into()))
+            .entry(slot(namespace, key))
             .or_insert((Vec::new(), now));
         if entry.1 > now {
             return Ok(entry.0 == holder);
@@ -295,30 +325,38 @@ impl CeremonyStateStore for InProcessCeremonyState {
     async fn put_ceremony_state(
         &self,
         namespace: &str,
-        key: &str,
+        key: &CeremonyKey<'_>,
         value: &[u8],
         ttl: Duration,
     ) -> Result<()> {
         let expires = deadline(ttl)?;
         self.entries()
-            .insert((namespace.into(), key.into()), (value.to_vec(), expires));
+            .insert(slot(namespace, key), (value.to_vec(), expires));
         Ok(())
     }
 
-    async fn take_ceremony_state(&self, namespace: &str, key: &str) -> Result<Option<Vec<u8>>> {
+    async fn take_ceremony_state(
+        &self,
+        namespace: &str,
+        key: &CeremonyKey<'_>,
+    ) -> Result<Option<Vec<u8>>> {
         let now = std::time::Instant::now();
         Ok(self
             .entries()
-            .remove(&(namespace.into(), key.into()))
+            .remove(&slot(namespace, key))
             .filter(|(_, expires)| *expires > now)
             .map(|(value, _)| value))
     }
 
-    async fn read_ceremony_state(&self, namespace: &str, key: &str) -> Result<Option<Vec<u8>>> {
+    async fn read_ceremony_state(
+        &self,
+        namespace: &str,
+        key: &CeremonyKey<'_>,
+    ) -> Result<Option<Vec<u8>>> {
         let now = std::time::Instant::now();
         Ok(self
             .entries()
-            .get(&(namespace.into(), key.into()))
+            .get(&slot(namespace, key))
             .filter(|(_, expires)| *expires > now)
             .map(|(value, _)| value.clone()))
     }
@@ -326,7 +364,7 @@ impl CeremonyStateStore for InProcessCeremonyState {
     async fn replace_ceremony_state(
         &self,
         namespace: &str,
-        key: &str,
+        key: &CeremonyKey<'_>,
         expected: &[u8],
         value: &[u8],
         ttl: Duration,
@@ -334,7 +372,7 @@ impl CeremonyStateStore for InProcessCeremonyState {
         let expires = deadline(ttl)?;
         let now = std::time::Instant::now();
         let mut entries = self.entries();
-        match entries.get_mut(&(namespace.into(), key.into())) {
+        match entries.get_mut(&slot(namespace, key)) {
             Some(entry) if entry.1 > now && entry.0 == expected => {
                 *entry = (value.to_vec(), expires);
                 Ok(true)
@@ -343,13 +381,16 @@ impl CeremonyStateStore for InProcessCeremonyState {
         }
     }
 
-    async fn count_in_window(&self, namespace: &str, key: &str, window: Duration) -> Result<u64> {
+    async fn count_in_window(
+        &self,
+        namespace: &str,
+        key: &CeremonyKey<'_>,
+        window: Duration,
+    ) -> Result<u64> {
         let ends = deadline(window)?;
         let now = std::time::Instant::now();
         let mut counts = self.counts.lock().unwrap_or_else(|p| p.into_inner());
-        let entry = counts
-            .entry((namespace.into(), key.into()))
-            .or_insert((0, now));
+        let entry = counts.entry(slot(namespace, key)).or_insert((0, now));
         if entry.1 <= now {
             *entry = (0, ends);
         }
@@ -360,20 +401,20 @@ impl CeremonyStateStore for InProcessCeremonyState {
         Ok(entry.0)
     }
 
-    async fn read_count(&self, namespace: &str, key: &str) -> Result<u64> {
+    async fn read_count(&self, namespace: &str, key: &CeremonyKey<'_>) -> Result<u64> {
         let now = std::time::Instant::now();
         let counts = self.counts.lock().unwrap_or_else(|p| p.into_inner());
         Ok(counts
-            .get(&(namespace.into(), key.into()))
+            .get(&slot(namespace, key))
             .filter(|(_, ends)| *ends > now)
             .map_or(0, |(count, _)| *count))
     }
 
-    async fn clear_count(&self, namespace: &str, key: &str) -> Result<()> {
+    async fn clear_count(&self, namespace: &str, key: &CeremonyKey<'_>) -> Result<()> {
         self.counts
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .remove(&(namespace.into(), key.into()));
+            .remove(&slot(namespace, key));
         Ok(())
     }
 

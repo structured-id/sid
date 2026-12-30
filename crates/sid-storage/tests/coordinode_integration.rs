@@ -640,6 +640,8 @@ mod ceremony_state {
         key_is_admitted_once,
         concurrent_admissions_succeed_once,
         records_move_with_their_deadlines,
+        keys_of_every_kind_stay_apart,
+        keys_of_every_kind_move,
         events_count_within_their_window,
         concurrent_events_are_counted_once,
         counts_are_read_and_cleared,

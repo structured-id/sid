@@ -1548,7 +1548,7 @@ async fn activity(source: &SqliteBackend, installation: &Installation, profile: 
     source
         .put_ceremony_state(
             "webauthn",
-            "challenge",
+            &"challenge".into(),
             b"pending",
             std::time::Duration::from_secs(300),
         )
@@ -1557,7 +1557,7 @@ async fn activity(source: &SqliteBackend, installation: &Installation, profile: 
     source
         .count_in_window(
             "login_attempts",
-            "coverage",
+            &"coverage".into(),
             std::time::Duration::from_secs(900),
         )
         .await

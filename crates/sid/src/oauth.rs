@@ -12,6 +12,8 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use secrecy::ExposeSecret;
 use sid_authn::caller::CallerError;
 use sid_authn::client_auth::{ClientAuthentication, ClientRefusal};
@@ -28,8 +30,8 @@ use sid_authn::target::{Requester, Target, TargetRefusal};
 use sid_core::Error as SidError;
 use sid_core::models::dpop::DPopBinding;
 use sid_core::models::{
-    DpopPolicy, MachineUser, OAuth2Client, OidcIssuer, OrgId, Profile, ProfileEmail, ProfileId,
-    ProfilePhone, ProfileType, ResourceId, RevocationReason, SessionId,
+    CeremonyKey, DpopPolicy, MachineUser, OAuth2Client, OidcIssuer, OrgId, Profile, ProfileEmail,
+    ProfileId, ProfilePhone, ProfileType, ResourceId, RevocationReason, SessionId,
 };
 use sid_plugin::cache::CacheBackend;
 use sid_plugin::storage::StorageBackend;
@@ -119,6 +121,14 @@ impl OAuthError {
 fn internal(operation: &'static str, cause: impl std::fmt::Display) -> OAuthError {
     tracing::error!(operation, error = %cause, "internal failure");
     OAuthError::Internal
+}
+
+/// The store key of a random reference a page or URL carries back: its 32
+/// bytes, which `reference` is the base64url text of. `None` for a text no
+/// reference of this installation has.
+fn reference_key(reference: &str) -> Option<CeremonyKey<'static>> {
+    let bytes = URL_SAFE_NO_PAD.decode(reference).ok()?;
+    (bytes.len() == 32).then(|| bytes.into())
 }
 
 /// This installation admits a federation site's client only while the

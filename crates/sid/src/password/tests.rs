@@ -182,7 +182,7 @@ async fn an_upgrade_of_another_setup_installs_nothing() {
     upgrades
         .upgrades
         .insert(
-            &upgrade.to_string(),
+            &upgrade.into_uuid().into(),
             &UpgradeState {
                 profile_id: alice,
                 credential_identifier: [3; 16],

@@ -111,7 +111,7 @@ impl Authority {
         self.counters
             .count_in_window(
                 crate::anomaly::IP_ATTEMPTS,
-                &ip.to_string(),
+                &crate::anomaly::ip_key(ip),
                 crate::anomaly::IP_WINDOW,
             )
             .await

@@ -26,6 +26,7 @@
 
 use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
+use sid_core::models::CeremonyKey;
 use sid_plugin::CeremonyStateStore;
 use sid_plugin::cache::{CacheBackend, CacheError};
 use std::sync::Arc;
@@ -257,7 +258,9 @@ impl RevocationCache {
     ) -> Result<(), CacheError> {
         match &self.record {
             Record::Store(store) => {
-                let committed = store.put_ceremony_state(namespace, id, &[], ttl).await;
+                let committed = store
+                    .put_ceremony_state(namespace, &record_key(id), &[], ttl)
+                    .await;
                 if committed.is_err() {
                     self.apply_now(namespace, id, ttl);
                 }
@@ -291,7 +294,12 @@ impl RevocationCache {
             // Every replica confirms its misses while this is live: no token
             // the lost message revoked outlives one token lifetime from now.
             store
-                .put_ceremony_state(DELIVERY_RECORD, DELIVERY_GAP, &[], self.max_token_lifetime)
+                .put_ceremony_state(
+                    DELIVERY_RECORD,
+                    &DELIVERY_GAP.into(),
+                    &[],
+                    self.max_token_lifetime,
+                )
                 .await
                 .map_err(|e| CacheError::Other(format!("revocation delivery record: {e}")))?;
             self.gap.store(true, Ordering::Release);
@@ -338,7 +346,7 @@ impl RevocationCache {
                     // confirmed in the store, which answers or refuses.
                     let gap = !matches!(
                         store
-                            .read_ceremony_state(DELIVERY_RECORD, DELIVERY_GAP)
+                            .read_ceremony_state(DELIVERY_RECORD, &DELIVERY_GAP.into())
                             .await,
                         Ok(None)
                     );
@@ -481,6 +489,17 @@ impl RevocationCache {
     }
 }
 
+/// The key `id`, a token's `jti` or `sid`, is recorded under. This issuer's
+/// are UUIDs; another string (RFC 7519 §4.1.7 allows any) is a key as it is.
+/// Only the canonical text reads as the UUID, so two strings never share one.
+fn record_key(id: &str) -> CeremonyKey<'_> {
+    let mut canonical = uuid::Uuid::encode_buffer();
+    match uuid::Uuid::try_parse(id) {
+        Ok(uuid) if uuid.hyphenated().encode_lower(&mut canonical) == id => uuid.into(),
+        _ => id.into(),
+    }
+}
+
 /// Whether `store` holds a live revocation of `id` in `namespace`.
 async fn recorded(
     store: &dyn CeremonyStateStore,
@@ -488,7 +507,7 @@ async fn recorded(
     id: &str,
 ) -> Result<bool, CacheError> {
     store
-        .read_ceremony_state(namespace, id)
+        .read_ceremony_state(namespace, &record_key(id))
         .await
         .map(|found| found.is_some())
         .map_err(|e| CacheError::Other(format!("revocation record: {e}")))

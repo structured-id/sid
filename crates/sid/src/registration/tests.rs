@@ -360,7 +360,7 @@ async fn context(
     backend: &sid_storage::sqlite::SqliteBackend,
 ) -> sid_core::models::CeremonyConsumption {
     use sid_plugin::CeremonyStateStore as _;
-    let key = uuid::Uuid::now_v7().to_string();
+    let key = uuid::Uuid::now_v7().into();
     backend
         .put_ceremony_state(
             CONTEXTS,

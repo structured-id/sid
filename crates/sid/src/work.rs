@@ -129,12 +129,13 @@ impl CeWork {
             handlers.extend(resets.map(|resets| resets as Arc<dyn WorkHandler>));
         }
         let mail_purge = {
-            // Ended authentication mail records. Idempotent, so no job lock.
+            // Ended authentication mail records. Idempotent, so no job lock;
+            // at the start too, as the relayed facts.
             let storage = storage.clone();
             Job::shared(
                 "authentication_mail_purge",
                 Duration::from_secs(3600),
-                FirstRun::AfterInterval,
+                FirstRun::AtStart,
                 Arc::new(move || {
                     let storage = storage.clone();
                     Box::pin(async move {

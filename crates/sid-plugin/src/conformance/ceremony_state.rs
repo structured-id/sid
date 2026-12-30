@@ -5,6 +5,7 @@
 
 use std::time::Duration;
 
+use sid_core::models::CeremonyKey;
 use uuid::Uuid;
 
 use crate::CeremonyStateStore;
@@ -16,8 +17,126 @@ fn namespace() -> String {
     format!("conformance:{}", Uuid::now_v7())
 }
 
-fn key() -> String {
-    Uuid::new_v4().to_string()
+fn key() -> CeremonyKey<'static> {
+    Uuid::now_v7().into()
+}
+
+/// Distinct keys of every kind, some sharing their characters or bytes: one
+/// identifier as itself, its bytes and its text; bytes outside UTF-8; the
+/// empty key as bytes and as text.
+fn kinds() -> [CeremonyKey<'static>; 6] {
+    let id = Uuid::now_v7();
+    [
+        id.into(),
+        id.as_bytes().to_vec().into(),
+        id.to_string().into(),
+        vec![0xff, 0x00, 0xc3, 0x28].into(),
+        Vec::new().into(),
+        String::new().into(),
+    ]
+}
+
+/// A key of any kind holds its own state, admission and count: none answers
+/// for a key of another kind with the same characters or bytes. Bug
+/// prevented: a store that folds the kinds together handing one ceremony
+/// another's state.
+pub async fn keys_of_every_kind_stay_apart(store: &dyn CeremonyStateStore) {
+    let (states, admissions) = (namespace(), namespace());
+    let keys = kinds();
+    for (n, key) in (1u8..).zip(&keys) {
+        store
+            .put_ceremony_state(&states, key, &[n], LONG)
+            .await
+            .unwrap();
+        assert!(store.admit_once(&admissions, key, LONG).await.unwrap());
+        assert!(!store.admit_once(&admissions, key, LONG).await.unwrap());
+        for _ in 0..n {
+            store.count_in_window(&states, key, LONG).await.unwrap();
+        }
+    }
+    for (n, key) in (1u8..).zip(&keys) {
+        let held = store.read_ceremony_state(&states, key).await.unwrap();
+        assert_eq!(held, Some(vec![n]), "{key:?}");
+        let count = store.read_count(&states, key).await.unwrap();
+        assert_eq!(count, u64::from(n), "{key:?}");
+    }
+    for (n, key) in (1u8..).zip(&keys) {
+        let taken = store.take_ceremony_state(&states, key).await.unwrap();
+        assert_eq!(taken, Some(vec![n]), "{key:?}");
+        store.clear_count(&states, key).await.unwrap();
+        assert_eq!(store.read_count(&states, key).await.unwrap(), 0);
+        for (later, other) in (1u8..).zip(&keys).skip(n.into()) {
+            let held = store.read_ceremony_state(&states, other).await.unwrap();
+            assert_eq!(held, Some(vec![later]), "{key:?} took {other:?}");
+            let count = store.read_count(&states, other).await.unwrap();
+            assert_eq!(count, u64::from(later), "{key:?} cleared {other:?}");
+        }
+    }
+}
+
+/// Keys of every kind are exported as the keys they are, hold where they are
+/// imported, and an import repeated changes no deadline and no count. Bug
+/// prevented: a store that rebuilds a key as text refusing or altering bytes.
+pub async fn keys_of_every_kind_move(store: &dyn CeremonyStateStore) {
+    keys_of_every_kind_move_within(store, jiff::SignedDuration::ZERO).await;
+}
+
+/// [`keys_of_every_kind_move`] for a store that keeps its deadlines on a
+/// monotonic clock and so reads them back as absolute times only up to
+/// `drift`. A store holding absolute deadlines has none.
+pub async fn keys_of_every_kind_move_within(
+    store: &dyn CeremonyStateStore,
+    drift: jiff::SignedDuration,
+) {
+    let (states, moved_ns) = (namespace(), namespace());
+    let keys = kinds();
+    for (n, key) in (1u8..).zip(&keys) {
+        store
+            .put_ceremony_state(&states, key, &[n], LONG)
+            .await
+            .unwrap();
+        for _ in 0..n {
+            store.count_in_window(&states, key, LONG).await.unwrap();
+        }
+    }
+
+    let mut ours = store.export_ceremony_state().await.unwrap();
+    ours.states.retain(|s| s.namespace == states);
+    ours.counts.retain(|c| c.namespace == states);
+    assert_eq!((ours.states.len(), ours.counts.len()), (6, 6));
+    for state in &mut ours.states {
+        state.namespace.clone_from(&moved_ns);
+    }
+    for count in &mut ours.counts {
+        count.namespace.clone_from(&moved_ns);
+    }
+    assert_eq!(store.import_ceremony_state(&ours).await.unwrap(), 12);
+    // Repeated, it stores nothing: deadlines and counts stay as they moved.
+    assert_eq!(store.import_ceremony_state(&ours).await.unwrap(), 0);
+    let mut again = store.export_ceremony_state().await.unwrap();
+    again.states.retain(|s| s.namespace == moved_ns);
+    again.counts.retain(|c| c.namespace == moved_ns);
+    let same = |a: jiff::Timestamp, b: jiff::Timestamp| a.duration_since(b).abs() <= drift;
+    assert_eq!((again.states.len(), again.counts.len()), (6, 6));
+    for state in &ours.states {
+        let kept = again.states.iter().any(|s| {
+            s.key == state.key && s.value == state.value && same(s.expires_at, state.expires_at)
+        });
+        assert!(kept, "{state:?}");
+    }
+    for count in &ours.counts {
+        let kept = again.counts.iter().any(|c| {
+            c.key == count.key && c.count == count.count && same(c.window_ends, count.window_ends)
+        });
+        assert!(kept, "{count:?}");
+    }
+
+    for (n, key) in (1u8..).zip(&keys) {
+        let taken = store.take_ceremony_state(&moved_ns, key).await.unwrap();
+        assert_eq!(taken, Some(vec![n]), "{key:?}");
+        let count = store.read_count(&moved_ns, key).await.unwrap();
+        assert_eq!(count, u64::from(n), "{key:?}");
+    }
 }
 
 /// Stored state reads back, is taken once, and is gone after the take; the

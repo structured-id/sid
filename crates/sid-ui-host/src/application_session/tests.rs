@@ -50,10 +50,21 @@ fn down() -> sid_core::Error {
 
 #[async_trait::async_trait]
 impl SingleUseAdmissions for Down {
-    async fn admit_once(&self, _: &str, _: &str, _: Duration) -> sid_core::Result<bool> {
+    async fn admit_once(
+        &self,
+        _: &str,
+        _: &sid_core::models::CeremonyKey<'_>,
+        _: Duration,
+    ) -> sid_core::Result<bool> {
         Err(down())
     }
-    async fn admit_for(&self, _: &str, _: &str, _: &[u8], _: Duration) -> sid_core::Result<bool> {
+    async fn admit_for(
+        &self,
+        _: &str,
+        _: &sid_core::models::CeremonyKey<'_>,
+        _: &[u8],
+        _: Duration,
+    ) -> sid_core::Result<bool> {
         Err(down())
     }
 }
@@ -63,35 +74,56 @@ impl CeremonyStateStore for Down {
     async fn put_ceremony_state(
         &self,
         _: &str,
-        _: &str,
+        _: &sid_core::models::CeremonyKey<'_>,
         _: &[u8],
         _: Duration,
     ) -> sid_core::Result<()> {
         Err(down())
     }
-    async fn take_ceremony_state(&self, _: &str, _: &str) -> sid_core::Result<Option<Vec<u8>>> {
+    async fn take_ceremony_state(
+        &self,
+        _: &str,
+        _: &sid_core::models::CeremonyKey<'_>,
+    ) -> sid_core::Result<Option<Vec<u8>>> {
         Err(down())
     }
-    async fn read_ceremony_state(&self, _: &str, _: &str) -> sid_core::Result<Option<Vec<u8>>> {
+    async fn read_ceremony_state(
+        &self,
+        _: &str,
+        _: &sid_core::models::CeremonyKey<'_>,
+    ) -> sid_core::Result<Option<Vec<u8>>> {
         Err(down())
     }
     async fn replace_ceremony_state(
         &self,
         _: &str,
-        _: &str,
+        _: &sid_core::models::CeremonyKey<'_>,
         _: &[u8],
         _: &[u8],
         _: Duration,
     ) -> sid_core::Result<bool> {
         Err(down())
     }
-    async fn count_in_window(&self, _: &str, _: &str, _: Duration) -> sid_core::Result<u64> {
+    async fn count_in_window(
+        &self,
+        _: &str,
+        _: &sid_core::models::CeremonyKey<'_>,
+        _: Duration,
+    ) -> sid_core::Result<u64> {
         Err(down())
     }
-    async fn read_count(&self, _: &str, _: &str) -> sid_core::Result<u64> {
+    async fn read_count(
+        &self,
+        _: &str,
+        _: &sid_core::models::CeremonyKey<'_>,
+    ) -> sid_core::Result<u64> {
         Err(down())
     }
-    async fn clear_count(&self, _: &str, _: &str) -> sid_core::Result<()> {
+    async fn clear_count(
+        &self,
+        _: &str,
+        _: &sid_core::models::CeremonyKey<'_>,
+    ) -> sid_core::Result<()> {
         Err(down())
     }
     async fn purge_expired_ceremony_state(&self) -> sid_core::Result<u64> {

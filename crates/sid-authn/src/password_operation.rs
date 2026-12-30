@@ -1016,7 +1016,7 @@ where
     ) -> Result<(), PasswordOperationError> {
         if self
             .ops
-            .insert_until(&op.id.to_string(), op, op.expires_at)
+            .insert_until(&op.id.into_uuid().into(), op, op.expires_at)
             .await?
         {
             Ok(())
@@ -1031,7 +1031,10 @@ where
         &self,
         id: &PasswordOperationId,
     ) -> Result<PendingOperation<S::Owner, P>, PasswordOperationError> {
-        self.ops.take(&id.to_string()).await?.ok_or_else(expired)
+        self.ops
+            .take(&id.into_uuid().into())
+            .await?
+            .ok_or_else(expired)
     }
 
     /// Prepare an operation for `owner` under `purpose`, charging its
@@ -1380,7 +1383,7 @@ where
     ) -> Result<Finish<S::Owner, P>, StepError<E>> {
         let taken = self
             .ops
-            .take(&id.to_string())
+            .take(&id.into_uuid().into())
             .await
             .map_err(PasswordOperationError::from)?;
         let Some(op) = taken else {
@@ -1729,7 +1732,7 @@ impl HistoryEvaluation {
         // step: past it a first enrollment's key may already be reclaimed.
         if self
             .ops
-            .insert_until(&id.to_string(), record, record.expires_at)
+            .insert_until(&id.into_uuid().into(), record, record.expires_at)
             .await?
         {
             Ok(())
@@ -1763,7 +1766,7 @@ impl HistoryEvaluation {
             return Err(invalid_field("charge_key", "1 to 128 bytes"));
         }
         let policy = self.epoch_policy().await?;
-        if let Some(record) = self.ops.take(&admission.id.to_string()).await? {
+        if let Some(record) = self.ops.take(&admission.id.into_uuid().into()).await? {
             let repeated = record.admits(admission);
             let epochs = record.epochs.clone();
             self.store(&admission.id, &record).await?;
@@ -1986,7 +1989,11 @@ impl HistoryEvaluation {
         blinded: &[u8],
     ) -> Result<Vec<PasswordHistoryEvaluation>, PasswordOperationError> {
         let blinded = array32(blinded, "blinded_input")?;
-        let mut record = self.ops.take(&id.to_string()).await?.ok_or_else(expired)?;
+        let mut record = self
+            .ops
+            .take(&id.into_uuid().into())
+            .await?
+            .ok_or_else(expired)?;
         if record.expires_at <= jiff::Timestamp::now() {
             return Err(expired());
         }
@@ -2050,7 +2057,7 @@ impl HistoryEvaluation {
             .ceremonies
             .count_in_window(
                 "password-history-evaluations",
-                &record.charge_key.to_string(),
+                &record.charge_key.as_str().into(),
                 EVALUATION_WINDOW,
             )
             .await

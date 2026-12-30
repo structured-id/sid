@@ -107,10 +107,10 @@ impl EndSessions {
     ) -> Result<EndSession, EndSessionError> {
         // The confirmation form ends the IdP session it was issued for, and
         // only while this browser still holds it.
-        if let Some(confirmation) = request.confirmation {
+        if let Some(confirmation) = request.confirmation.and_then(super::reference_key) {
             let confirmed = self
                 .confirmations
-                .take(confirmation)
+                .take(&confirmation)
                 .await?
                 .filter(|confirmed| browser.as_ref().is_some_and(|b| b.id == confirmed.session));
             if let (Some(confirmed), Some(browser)) = (confirmed, &browser) {
@@ -190,7 +190,7 @@ impl EndSessions {
         let confirmation = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
         self.confirmations
             .insert(
-                &confirmation,
+                &bytes.as_slice().into(),
                 &LogoutConfirmation {
                     session: browser.id,
                     return_to,

@@ -186,3 +186,59 @@ async fn the_maintenance_purges_ended_mail() {
     assert_eq!(names.last(), Some(&"authentication_mail_purge"));
     assert!(names.contains(&"principal_expiry"));
 }
+
+/// Ended records past their retention leave as soon as an installation
+/// starts, not one interval later.
+/// Bug prevented: a hosted site is released after ten idle minutes, so a
+/// purge first due an hour after the start never ran for a site nobody uses
+/// that long, and its relayed facts and sent mails stayed for good.
+#[tokio::test]
+async fn ended_records_leave_when_the_schedule_starts() {
+    use sid_core::models::*;
+    select_tls();
+    let storage: Arc<dyn StorageBackend> = storage().await;
+    let long_ago = jiff::Timestamp::now() - jiff::SignedDuration::from_hours(24 * 30);
+    let mut ended = Vec::new();
+    for kind in [event::EVENT_RELAY_KIND, sid_authn::otp::OTP_EMAIL_KIND] {
+        let record = WorkRecord {
+            id: WorkId::new(),
+            kind: WorkKind::new(kind).unwrap(),
+            state: WorkState::Completed,
+            attempts: 1,
+            max_attempts: 1,
+            generation: 1,
+            last_error: None,
+            ambiguous: false,
+            result: None,
+            not_before: long_ago,
+            expires_at: None,
+            created_at: long_ago,
+            updated_at: long_ago,
+        };
+        ended.push(record.id);
+        let payload = Vec::new();
+        assert!(
+            storage
+                .import_work(&WorkSnapshot { record, payload })
+                .await
+                .unwrap()
+        );
+    }
+
+    let work = CeWork::assemble(parts(storage.clone(), false)).unwrap();
+    let (drain, stop) = tokio::sync::watch::channel(false);
+    let jobs = work.maintenance.spawn(storage.clone(), &stop);
+    let left = tokio::time::timeout(Duration::from_secs(10), async {
+        for id in ended {
+            while storage.get_work(id).await.unwrap().is_some() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+    })
+    .await;
+    drain.send(true).unwrap();
+    for job in jobs {
+        job.await.unwrap();
+    }
+    assert!(left.is_ok(), "ended records stayed after the start");
+}

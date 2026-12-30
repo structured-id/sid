@@ -268,7 +268,7 @@ async fn an_unreadable_state_is_an_expired_sign_in() {
     let login = OpaqueLoginId::generate();
     earlier
         .insert(
-            &login.to_string(),
+            &login.into_uuid().into(),
             &serde_json::json!({ "Password": {
                 "state": LoginState(vec![1]),
                 "profile_id": owner,
@@ -624,7 +624,7 @@ async fn an_earlier_decoy_state_is_an_expired_sign_in() {
     let login = OpaqueLoginId::generate();
     earlier
         .insert(
-            &login.to_string(),
+            &login.into_uuid().into(),
             &serde_json::json!({ "Decoy": { "identity": "nobody" } }),
         )
         .await
