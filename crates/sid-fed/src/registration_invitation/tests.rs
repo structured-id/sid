@@ -83,10 +83,10 @@ fn a_sites_invitation_is_accepted_as_its_own() {
     let verified = verify(&signed_by(&invitation.payload(), SITE)).unwrap();
     assert_eq!(verified.invitation, invitation);
     assert_eq!(
-        verified.participant.participant.organization,
+        verified.participant.participant.organization.into_uuid(),
         organization()
     );
-    assert_eq!(verified.participant.participant.site, site());
+    assert_eq!(verified.participant.participant.site.into_uuid(), site());
     assert_eq!(Invitation::read(&invitation.payload()), Ok(invitation));
 }
 

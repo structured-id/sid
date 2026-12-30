@@ -703,7 +703,9 @@ impl<V: Verdict> Recipient<V> {
             .accept_participant(&site.certificate, &site.chain, policy, at)
             .await
         {
-            Ok(site) if site.participant.organization == organization => site.participant.mounts,
+            Ok(site) if site.participant.organization.into_uuid() == organization => {
+                site.participant.mounts
+            }
             Ok(site) => {
                 tracing::warn!(
                     %organization,

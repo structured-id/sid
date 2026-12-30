@@ -29,8 +29,8 @@ fn certificate() -> Vec<u8> {
 
 fn participant() -> Participant {
     Participant {
-        organization: organization(),
-        site: site(),
+        organization: sid_core::models::OrgId::from_uuid(organization()).unwrap(),
+        site: sid_core::models::SiteId::from_uuid(site()).unwrap(),
         mounts: vec![Mount::parse(MOUNT).unwrap()],
     }
 }

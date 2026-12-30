@@ -124,8 +124,8 @@ async fn a_site_is_enrolled_with_the_key_it_asked_for() {
         .hold(&i.admin, certificate.clone(), vec![])
         .await
         .unwrap();
-    assert_eq!(enrolled.organization, i.organization.into_uuid());
-    assert_eq!(enrolled.site, site_id());
+    assert_eq!(enrolled.organization, i.organization);
+    assert_eq!(enrolled.site.into_uuid(), site_id());
     assert_eq!(enrolled.mounts, request.mounts);
     assert_eq!(
         i.site.enrolled(&i.admin).await.unwrap(),
@@ -3182,7 +3182,7 @@ async fn the_provisioning_host_enrolls_the_site() {
         .hold_provisioned("tenant-runtime", certificate.clone(), vec![])
         .await
         .unwrap();
-    assert_eq!(enrolled.site, site_id());
+    assert_eq!(enrolled.site.into_uuid(), site_id());
     assert_eq!(enrolled.mounts, request.mounts);
     assert!(i.storage.site_enrollment().await.unwrap().is_some());
     assert_eq!(

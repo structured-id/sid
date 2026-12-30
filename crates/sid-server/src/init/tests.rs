@@ -1040,7 +1040,8 @@ async fn site_setup_reads_the_settings_of_the_chosen_way_only() {
     assert_eq!(
         pending.site,
         SetupSite::Registered {
-            site: uuid::Uuid::parse_str(&site).unwrap(),
+            site: sid_core::models::SiteId::from_uuid(uuid::Uuid::parse_str(&site).unwrap())
+                .unwrap(),
             admissions: None,
         }
     );
@@ -1086,7 +1087,9 @@ async fn site_setup_reads_the_settings_of_the_chosen_way_only() {
         organization: Some(sid_proto::sid::v1::ids::OrgId {
             value: org_uuid.as_bytes().to_vec(),
         }),
-        site: site.clone(),
+        site: Some(sid_proto::sid::v1::ids::SiteId {
+            value: uuid::Uuid::parse_str(&site).unwrap().as_bytes().to_vec(),
+        }),
         entries,
     };
     let record = dir.join("admissions.bin");

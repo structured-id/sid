@@ -6,14 +6,12 @@
 use coordinode_core::graph::types::Value;
 use jiff::Timestamp;
 use sid_core::models::notification::NotificationPreferences;
-use sid_core::models::{
-    AnomalyEventId, AnomalyEventRecord, IpReputation, MutationContext, ProfileId,
-};
+use sid_core::models::{AnomalyEventRecord, IpReputation, MutationContext, ProfileId};
 use sid_core::{Error as SidError, Result as SidResult};
 
 use super::{
-    CoordinodeBackend, Decision, Params, Row, Statements, finalize, get_bytes, get_int,
-    get_opt_bytes, get_text, get_time, get_uuid, time, uuid,
+    CoordinodeBackend, Decision, Params, Row, Statements, finalize, get_bytes, get_id, get_int,
+    get_opt_bytes, get_text, get_time, time, uuid,
 };
 
 const EVENT: &str = "a.id AS id, a.rule_id AS rule_id, a.profile_id AS profile_id,
@@ -23,9 +21,9 @@ const EVENT: &str = "a.id AS id, a.rule_id AS rule_id, a.profile_id AS profile_i
 fn event(row: &Row) -> SidResult<AnomalyEventRecord> {
     let risk_score = get_int(row, "risk_score")?;
     Ok(AnomalyEventRecord {
-        id: AnomalyEventId(get_uuid(row, "id")?),
+        id: get_id(row, "id")?,
         rule_id: get_text(row, "rule_id")?,
-        profile_id: get_text(row, "profile_id")?,
+        profile_id: get_id(row, "profile_id")?,
         ip_address: get_opt_bytes(row, "ip_address")?
             .map(|b| super::audit::ip_of(&b))
             .transpose()?,
@@ -141,9 +139,9 @@ impl CoordinodeBackend {
                     ip_address: $ip_address, description: $description, risk_score: $risk_score,
                     reaction: $reaction, occurred_at: $occurred_at})",
                 Params::default()
-                    .with("id", uuid(&e.id.0))
+                    .with("id", uuid(e.id.as_uuid()))
                     .with("rule_id", Value::String(e.rule_id.clone()))
-                    .with("profile_id", Value::String(e.profile_id.clone()))
+                    .with("profile_id", uuid(e.profile_id.as_uuid()))
                     .with(
                         "ip_address",
                         e.ip_address.map_or(Value::Null, super::audit::ip_value),
@@ -184,7 +182,7 @@ impl CoordinodeBackend {
             // Newest first.
             Ok(super::sorted_page(
                 all,
-                |e| (std::cmp::Reverse(e.timestamp), std::cmp::Reverse(e.id.0)),
+                |e| (std::cmp::Reverse(e.timestamp), std::cmp::Reverse(e.id)),
                 offset,
                 limit,
             ))
@@ -455,7 +453,7 @@ impl CoordinodeBackend {
         self.transaction(move |tx| {
             let held = tx.run(
                 &format!("MATCH (a:SidAnomalyEvent) WHERE a.id = $id RETURN {EVENT}"),
-                Params::default().with("id", uuid(&e.id.0)),
+                Params::default().with("id", uuid(e.id.as_uuid())),
             )?;
             if let Some(row) = held.first() {
                 return crate::transfer_repeat(&event(row)?, &e, "anomaly event")
@@ -466,9 +464,9 @@ impl CoordinodeBackend {
                     ip_address: $ip_address, description: $description, risk_score: $risk_score,
                     reaction: $reaction, occurred_at: $occurred_at})",
                 Params::default()
-                    .with("id", uuid(&e.id.0))
+                    .with("id", uuid(e.id.as_uuid()))
                     .with("rule_id", Value::String(e.rule_id.clone()))
-                    .with("profile_id", Value::String(e.profile_id.clone()))
+                    .with("profile_id", uuid(e.profile_id.as_uuid()))
                     .with(
                         "ip_address",
                         e.ip_address.map_or(Value::Null, super::audit::ip_value),

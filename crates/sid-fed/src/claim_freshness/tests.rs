@@ -312,7 +312,7 @@ async fn only_the_enrolled_site_asks() {
         .await
         .unwrap();
     assert_eq!(verified.request, request);
-    assert_eq!(verified.participant.site, site());
+    assert_eq!(verified.participant.site.into_uuid(), site());
     assert_eq!(verified.digest, request_digest(&jws));
 
     let refused = |jws: Vec<u8>, at: SystemTime| {

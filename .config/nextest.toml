@@ -84,6 +84,7 @@ filter = """
 binary_id(sid-storage::coordinode_integration) | binary_id(sid-storage::coordinode_host_registration)
 | binary_id(sid-authz::coordinode_decisions)
 | (binary_id(sid-storage::maintenance_barrier) & test(/^coordinode::/))
+| (binary_id(sid-server::sign_in) & test(/^reset_sign_in_race::.*_on_embedded_coordinode$/))
 """
 setup = "coordinode-template"
 

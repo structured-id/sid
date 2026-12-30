@@ -92,10 +92,10 @@ fn a_sites_statement_is_accepted_as_its_own() {
     let verified = verify(&signed_by(&admission.payload(), SITE)).unwrap();
     assert_eq!(verified.admission, admission);
     assert_eq!(
-        verified.participant.participant.organization,
+        verified.participant.participant.organization.into_uuid(),
         organization()
     );
-    assert_eq!(verified.participant.participant.site, site());
+    assert_eq!(verified.participant.participant.site.into_uuid(), site());
     assert!(verified.admission.admits_source(source(1)));
     assert!(verified.admission.admits_source(source(2)));
     assert!(!verified.admission.admits_source(source(3)));
@@ -189,7 +189,7 @@ fn a_site_speaks_only_for_its_own_entries() {
     // The neighbour's own certificate, which lists the neighbour's entry,
     // does speak for that entry, and only under the neighbour's key.
     let neighbour = Admission {
-        site: Uuid::from_u128(2),
+        site: Uuid::from_u128(0x0192_f3a4_0000_7000_8000_0000_0000_0002),
         mount: Mount::parse(NEIGHBOUR_MOUNT).unwrap(),
         certificate: fixture("admission/neighbour"),
         ..stated()

@@ -177,9 +177,9 @@ impl Security {
         let events = records
             .into_iter()
             .map(|r| pb::AnomalyEvent {
-                id: r.id.0.to_string(),
+                id: Some(r.id.into()),
                 rule_id: r.rule_id,
-                profile_id: r.profile_id,
+                profile_id: Some(r.profile_id.into()),
                 ip_address: r.ip_address.map(Into::into),
                 description: r.description,
                 risk_score: r.risk_score,

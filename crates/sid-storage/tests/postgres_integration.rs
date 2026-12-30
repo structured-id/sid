@@ -1069,9 +1069,11 @@ async fn test_address_columns_hold_one_host() {
     assert!(session.is_err(), "a network in sessions");
 
     let event = sqlx::query(
-        "INSERT INTO anomaly_events (id, rule_id, ip_address) VALUES ($1, 'r', '2001:db8::/32')",
+        "INSERT INTO anomaly_events (id, rule_id, profile_id, ip_address)
+         VALUES ($1, 'r', $2, '2001:db8::/32')",
     )
     .bind(uuid::Uuid::now_v7())
+    .bind(profile.id)
     .execute(backend.pool())
     .await;
     assert!(event.is_err(), "a network in anomaly_events");

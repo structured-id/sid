@@ -8,7 +8,8 @@
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
-pub use sid_ids::OrgId;
+/// Validated UUIDv7 identifiers of an organization and of one of its sites.
+pub use sid_ids::{OrgId, SiteId};
 
 /// Kind of organization.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
