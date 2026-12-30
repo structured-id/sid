@@ -112,7 +112,6 @@ async fn every_owed_kind_has_its_handler() {
     let always = [
         LOGOUT_DELIVERY_KIND,
         event::EVENT_RELAY_KIND,
-        event::EVENT_FANOUT_KIND,
         event::EVENT_DELIVERY_KIND,
         PRINCIPAL_CONTEST_CHECK_KIND,
         SESSION_REVOCATION_KIND,

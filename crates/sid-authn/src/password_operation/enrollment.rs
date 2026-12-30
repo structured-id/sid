@@ -17,9 +17,9 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use sid_core::models::event::event_types;
 use sid_core::models::{
-    AuditEntry, ClaimedWork, ENROLLMENT_ADMISSION_KIND, EnrollmentAdmission, EnrollmentCleanup,
-    Event, MutationContext, NewWork, OperationCompletion, OperationKey, RelayedCleanup, WorkId,
-    WorkKind, cleanup_successor,
+    AuditEntry, ClaimedWork, ENROLLMENT_ADMISSION_KIND, EndedWork, EnrollmentAdmission,
+    EnrollmentCleanup, Event, MutationContext, NewWork, OperationCompletion, OperationKey,
+    RelayedCleanup, WorkId, WorkKind, cleanup_successor,
 };
 use sid_plugin::{OperationResultStore, WorkStore};
 use tracing::{error, info};
@@ -60,7 +60,9 @@ pub async fn compact_enrollments(
         sid_core::models::OWNER_PURGE_KIND,
     ] {
         let kind = WorkKind::new(kind).expect("the history work kinds are valid");
-        dropped += storage.purge_ended_work(&kind, before).await?;
+        dropped += storage
+            .purge_ended_work(&kind, EndedWork::Any, before)
+            .await?;
     }
     dropped += storage
         .purge_operation_results(RESULT_NAMESPACE, ABORT_METHOD, before)

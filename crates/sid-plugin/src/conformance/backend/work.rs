@@ -122,6 +122,7 @@ pub async fn test_dead_delivery_replay_commits_once_per_command(backend: &dyn St
         retry_at: None,
         on_dead: None,
         cancelled: false,
+        progress: None,
     };
     let end = || async {
         let claim = backend

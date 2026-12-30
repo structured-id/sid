@@ -226,6 +226,23 @@ impl Maintenance {
                 })
             }),
         ));
+        // Facts every destination accepted. Idempotent, so no job lock.
+        jobs.push(Job::shared(
+            "relayed_fact_purge",
+            hour,
+            FirstRun::AfterInterval,
+            with(|s| {
+                Box::pin(async move {
+                    match sid_authn::event_relay::purge_relayed_facts(s.as_ref(), Timestamp::now())
+                        .await
+                    {
+                        Ok(0) => {}
+                        Ok(n) => info!("Dropped {n} relayed facts"),
+                        Err(e) => warn!("relayed fact purge failed: {e}"),
+                    }
+                })
+            }),
+        ));
         jobs.push(Job::exclusive(
             "pat_auto_revoke",
             hour,
@@ -771,6 +788,15 @@ pub async fn revoke_unused_pats(storage: &dyn StorageBackend) -> u64 {
 const CREDENTIAL_ALERT_NAMESPACE: uuid::Uuid =
     uuid::Uuid::from_u128(0x9b47_2c1e_65fa_4d38_a0c2_e81f_3d96_7b54);
 
+/// How long after a credential expired a scan still announces it: a scan that
+/// was down catches up, and the announcement's own item outlives this time,
+/// so it is never announced again.
+const EXPIRED_CREDENTIAL_ANNOUNCED_FOR: SignedDuration = SignedDuration::from_hours(6 * 24);
+const _: () = assert!(
+    EXPIRED_CREDENTIAL_ANNOUNCED_FOR.as_secs()
+        < sid_authn::event_relay::RELAYED_FACT_RETENTION.as_secs()
+);
+
 /// The id of a machine-credential alert: the same alert gets the same id, so
 /// a repeated scan relays it once.
 fn credential_alert_id(alert: &str) -> String {
@@ -805,6 +831,9 @@ pub async fn alert_credential_expiry(
                 machine_user_id = %cred.machine_user_id,
                 "Machine credential expired, should be revoked"
             );
+            if now.duration_since(exp) > EXPIRED_CREDENTIAL_ANNOUNCED_FOR {
+                continue;
+            }
             let mut event = Event::new(source, event_types::MACHINE_USER_CREDENTIAL_EXPIRED)
                 .with_subject(format!("machine_credential/{}", cred.kid))
                 .with_data(serde_json::json!({

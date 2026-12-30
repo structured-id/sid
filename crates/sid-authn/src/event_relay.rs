@@ -1,28 +1,30 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Relay of committed events to the event bus (transactional outbox).
 //!
-//! A mutation that produces a fact commits it as durable work
-//! ([`Event::relay`]) in its own transaction. [`EventRelayHandler`] fixes the
-//! receivers it is owed to: the ones the deployment requires for its type
-//! when the plan is first stored ([`Event::fanout`]); a later configuration
-//! never rewrites it. [`EventFanoutHandler`] owes the fact to each planned
-//! receiver as durable work of its own ([`Event::deliver`]) and then
-//! publishes it to the retained history. [`EventDeliveryHandler`] hands each
-//! delivery to the bus, which keeps it until its receiver settles it. Every
-//! handoff is recorded on its own and keeps its id across retries, so the bus
-//! stores a republication once.
+//! A mutation that produces a fact commits it as one item of durable work
+//! ([`Event::relay`]) in its own transaction. [`EventRelayHandler`] fixes
+//! where the fact goes, the receivers the deployment requires for its type
+//! and the retained history, and records that plan on the item before it
+//! sends anything; a later configuration never changes it. It then hands the
+//! fact to each destination on its own and records together how far each got,
+//! so a retry sends it only where it is not accepted yet. Every handoff keeps
+//! its id across retries, so the bus stores a republication once.
+//!
+//! Work a producer addresses to one receiver ([`Event::deliver`]) needs no
+//! plan: [`EventDeliveryHandler`] hands it on.
 
 use crate::work_runner::{RetrySchedule, WorkHandler, WorkOutcome};
 use async_trait::async_trait;
 use sid_core::models::{
-    ClaimedWork, EVENT_DELIVERY_KIND, EVENT_FANOUT_KIND, EVENT_RELAY_KIND, Event, EventDelivery,
-    EventFamily, EventFanout, EventRoute, NewWork, RequiredReceiver, WorkKind, WorkRecipient,
-    event_route,
+    ClaimedWork, EVENT_DELIVERY_KIND, EVENT_RELAY_KIND, EndedWork, Event, EventDelivery,
+    EventFamily, EventPlan, EventRelay, EventRoute, HandoffState, NewWork, RequiredReceiver,
+    WorkKind, addressed_events_mark, event_route,
 };
 use sid_plugin::WorkStore;
-use sid_plugin::event_bus::{EventBus, EventBusError};
+use sid_plugin::event_bus::{EventBus, EventBusError, EventBusResult};
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::OnceCell;
 
 /// Delays between publish attempts: quick at first, then hourly while the
 /// bus stays unavailable.
@@ -44,38 +46,65 @@ pub async fn relay_observed<S: WorkStore + ?Sized>(
     store.enqueue_work(&event.relay()).await.map(|_| ())
 }
 
-/// The outcome of a bus refusal: a type the bus does not carry never will,
-/// anything else may pass later.
-fn refused(what: &str, e: EventBusError) -> WorkOutcome {
-    match e {
+/// How long a fact every destination accepted keeps its item. Until then the
+/// item keeps the same fact, owed again by its source, from being announced
+/// twice: a source that repeats itself stops within this time.
+pub const RELAYED_FACT_RETENTION: jiff::SignedDuration = jiff::SignedDuration::from_hours(7 * 24);
+
+/// Drop the facts relayed more than [`RELAYED_FACT_RETENTION`] before `now`.
+/// A fact some destination has not accepted stays, failed or still owed.
+/// Returns how many were dropped. Idempotent, so replicas may run it at once.
+pub async fn purge_relayed_facts<S: WorkStore + ?Sized>(
+    store: &S,
+    now: jiff::Timestamp,
+) -> sid_core::Result<u64> {
+    let kind = WorkKind::new(EVENT_RELAY_KIND).expect("the relay kind is valid");
+    let before = now - RELAYED_FACT_RETENTION;
+    store
+        .purge_ended_work(&kind, EndedWork::AllButFailed, before)
+        .await
+}
+
+/// How far a handoff the bus answered with `error` got.
+fn state_after(error: &EventBusError) -> HandoffState {
+    match error {
         // Neither changes by retrying: the route is not carried, or this bus
         // keeps no addressed work at all (the in-process bus).
-        EventBusError::Unroutable(_) | EventBusError::DurableUnsupported => {
-            WorkOutcome::Permanent(format!("{what}: {e}"))
-        }
-        e => WorkOutcome::Retry(format!("{what}: {e}")),
+        EventBusError::Unroutable(_) | EventBusError::DurableUnsupported => HandoffState::Refused,
+        EventBusError::Unacknowledged(_) => HandoffState::Unconfirmed,
+        _ => HandoffState::Owed,
     }
 }
 
-/// Fixes the receivers each committed fact is owed to.
+/// Hands each committed fact to the receivers it is owed to and to the
+/// history.
 pub struct EventRelayHandler {
     kind: WorkKind,
+    bus: Arc<dyn EventBus>,
     work: Arc<dyn WorkStore>,
     receivers: Vec<RequiredReceiver>,
     /// The family of the facts this producer relays; its bus carries no
     /// other.
     family: EventFamily,
+    /// Set once this process knows the store records that it addressed facts.
+    marked: OnceCell<()>,
 }
 
 impl EventRelayHandler {
-    /// A relay owing identity facts to the `receivers` that require their
-    /// types, as a plan stored in `work`.
-    pub fn new(work: Arc<dyn WorkStore>, receivers: Vec<RequiredReceiver>) -> Self {
+    /// A relay of the identity facts in `work` onto `bus`, owing them to the
+    /// `receivers` that require their types.
+    pub fn new(
+        bus: Arc<dyn EventBus>,
+        work: Arc<dyn WorkStore>,
+        receivers: Vec<RequiredReceiver>,
+    ) -> Self {
         Self {
             kind: WorkKind::new(EVENT_RELAY_KIND).expect("the relay kind is valid"),
+            bus,
             work,
             receivers,
             family: EventFamily::Identity,
+            marked: OnceCell::new(),
         }
     }
 
@@ -84,6 +113,66 @@ impl EventRelayHandler {
     pub fn for_family(self, family: EventFamily) -> Self {
         Self { family, ..self }
     }
+
+    /// Fix where `event` goes and record it on its claimed `work`. Nothing
+    /// was sent before this, so an attempt cut short leaves no receiver
+    /// that a later configuration could drop or add.
+    async fn fix_plan(&self, work: &ClaimedWork, event: &Event) -> Result<EventPlan, WorkOutcome> {
+        let plan = EventPlan::owing(
+            self.receivers
+                .iter()
+                .filter(|r| r.requires(&event.event_type))
+                .map(|r| r.recipient.clone()),
+        );
+        // Stored before the first handoff it accounts for.
+        if !plan.receivers.is_empty() {
+            self.marked
+                .get_or_try_init(|| async {
+                    self.work
+                        .enqueue_work(&addressed_events_mark())
+                        .await
+                        .map(|_| ())
+                })
+                .await
+                .map_err(|e| WorkOutcome::Retry(format!("mark addressed events: {e}")))?;
+        }
+        match self
+            .work
+            .record_work_plan(work.id, work.generation, &payload(event, &plan))
+            .await
+        {
+            Ok(true) => Ok(plan),
+            // Another worker holds the item and follows its own plan; this
+            // outcome is refused with the claim.
+            Ok(false) => Err(WorkOutcome::Retry("the claim lapsed".into())),
+            Err(e) => Err(WorkOutcome::Retry(format!("plan: {e}"))),
+        }
+    }
+}
+
+/// The item's payload with `plan` as far as it got.
+fn payload(event: &Event, plan: &EventPlan) -> Vec<u8> {
+    serde_json::to_vec(&EventRelay {
+        event: event.clone(),
+        plan: Some(plan.clone()),
+    })
+    .expect("an event and its plan serialize")
+}
+
+/// Record on `state` how a handoff to `destination` ended.
+fn settle(
+    state: &mut HandoffState,
+    destination: &str,
+    answer: EventBusResult<()>,
+    errors: &mut Vec<String>,
+) {
+    *state = match answer {
+        Ok(()) => HandoffState::Accepted,
+        Err(e) => {
+            errors.push(format!("{destination}: {e}"));
+            state_after(&e)
+        }
+    };
 }
 
 #[async_trait]
@@ -103,8 +192,8 @@ impl WorkHandler for EventRelayHandler {
     }
 
     async fn handle(&self, work: &ClaimedWork) -> WorkOutcome {
-        let event: Event = match serde_json::from_slice(&work.payload) {
-            Ok(event) => event,
+        let EventRelay { event, plan } = match serde_json::from_slice(&work.payload) {
+            Ok(relay) => relay,
             Err(e) => return WorkOutcome::Permanent(format!("malformed relayed event: {e}")),
         };
         if event_route(&event.event_type) != Some(EventRoute::Fact(self.family)) {
@@ -114,77 +203,52 @@ impl WorkHandler for EventRelayHandler {
                 self.family.as_str()
             ));
         }
-        // The plan is stored whole, under an id of the event alone: the store
-        // keeps the first one, so the receivers are fixed when this first
-        // succeeds and a retry under another configuration owes the same.
-        let receivers: Vec<WorkRecipient> = self
-            .receivers
-            .iter()
-            .filter(|r| r.requires(&event.event_type))
-            .map(|r| r.recipient.clone())
-            .collect();
-        match self.work.enqueue_work(&event.fanout(&receivers)).await {
-            Ok(_) => WorkOutcome::Done(Some(format!("planned for {} receivers", receivers.len()))),
-            Err(e) => WorkOutcome::Retry(format!("plan: {e}")),
-        }
-    }
-}
-
-/// Carries out a fact's fixed plan: owes it to each planned receiver, then
-/// publishes it to the history.
-pub struct EventFanoutHandler {
-    kind: WorkKind,
-    bus: Arc<dyn EventBus>,
-    work: Arc<dyn WorkStore>,
-}
-
-impl EventFanoutHandler {
-    /// Fan-out onto `bus`, owing deliveries as work in `work`.
-    pub fn new(bus: Arc<dyn EventBus>, work: Arc<dyn WorkStore>) -> Self {
-        Self {
-            kind: WorkKind::new(EVENT_FANOUT_KIND).expect("the fan-out kind is valid"),
-            bus,
-            work,
-        }
-    }
-}
-
-#[async_trait]
-impl WorkHandler for EventFanoutHandler {
-    fn kind(&self) -> &WorkKind {
-        &self.kind
-    }
-
-    fn retry_schedule(&self) -> RetrySchedule {
-        RELAY_RETRY
-    }
-
-    /// The failed plan is the durable record of a fact not fully handed on.
-    fn on_dead(&self, _work: &ClaimedWork, _error: &str) -> Option<NewWork> {
-        None
-    }
-
-    async fn handle(&self, work: &ClaimedWork) -> WorkOutcome {
-        let plan: EventFanout = match serde_json::from_slice(&work.payload) {
-            Ok(plan) => plan,
-            Err(e) => return WorkOutcome::Permanent(format!("malformed plan: {e}")),
+        let mut plan = match plan {
+            Some(plan) => plan,
+            None => match self.fix_plan(work, &event).await {
+                Ok(plan) => plan,
+                Err(outcome) => return outcome,
+            },
         };
-        // The deliveries are owed before the history is published, each
-        // under its stable id: a retried plan stores none twice.
-        for recipient in &plan.receivers {
-            if let Err(e) = self.work.enqueue_work(&plan.event.deliver(recipient)).await {
-                return WorkOutcome::Retry(format!("owe to {recipient}: {e}"));
+
+        // A retry leaves a refusal as it is. The item is run with nothing
+        // open left in its plan only when its failure is replayed, which
+        // asks the destinations that refused again.
+        let replayed = !plan.states().any(HandoffState::is_open);
+        // Independent destinations: one that fails holds up no other.
+        let mut errors = Vec::new();
+        for handoff in &mut plan.receivers {
+            let to = handoff.recipient.as_str();
+            if handoff.state.is_open() || (replayed && handoff.state == HandoffState::Refused) {
+                let id = event.delivery_id(&handoff.recipient);
+                let answer = self.bus.deliver(&handoff.recipient, id, &event).await;
+                settle(&mut handoff.state, to, answer, &mut errors);
+            } else if handoff.state == HandoffState::Refused {
+                errors.push(format!("{to}: refused before"));
             }
         }
-        let owed = plan.receivers.len();
-        match self.bus.publish(plan.event).await {
-            Ok(()) => WorkOutcome::Done(Some(format!("published; owed to {owed} receivers"))),
-            Err(e) => refused("publish", e),
+        if plan.history.is_open() || (replayed && plan.history == HandoffState::Refused) {
+            let answer = self.bus.publish(event.clone()).await;
+            settle(&mut plan.history, "history", answer, &mut errors);
+        } else if plan.history == HandoffState::Refused {
+            errors.push("history: refused before".into());
+        }
+        if errors.is_empty() {
+            return WorkOutcome::Done(Some(format!(
+                "published; handed to {} receivers",
+                plan.receivers.len()
+            )));
+        }
+        WorkOutcome::Partial {
+            progress: payload(&event, &plan),
+            error: errors.join("; "),
+            ambiguous: plan.states().any(|s| s == HandoffState::Unconfirmed),
+            retry: plan.states().any(HandoffState::is_open),
         }
     }
 }
 
-/// Hands each owed event to its receiver.
+/// Hands each addressed event to its receiver.
 pub struct EventDeliveryHandler {
     kind: WorkKind,
     bus: Arc<dyn EventBus>,
@@ -222,13 +286,18 @@ impl WorkHandler for EventDeliveryHandler {
         };
         // The work id is the delivery's identity, so the bus keeps one copy
         // however often this attempt is repeated.
-        match self
+        let Err(e) = self
             .bus
             .deliver(&delivery.recipient, work.id, &delivery.event)
             .await
-        {
-            Ok(()) => WorkOutcome::Done(None),
-            Err(e) => refused("deliver", e),
+        else {
+            return WorkOutcome::Done(None);
+        };
+        let error = format!("deliver: {e}");
+        match state_after(&e) {
+            HandoffState::Refused => WorkOutcome::Permanent(error),
+            HandoffState::Unconfirmed => WorkOutcome::Ambiguous(error),
+            _ => WorkOutcome::Retry(error),
         }
     }
 }

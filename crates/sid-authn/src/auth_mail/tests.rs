@@ -284,6 +284,7 @@ fn delivery_failures_map_to_their_outcomes() {
             WorkOutcome::Retry(_) => "retry",
             WorkOutcome::Done(_) | WorkOutcome::DoneWith { .. } => "done",
             WorkOutcome::Cancelled(_) => "cancelled",
+            WorkOutcome::Partial { .. } => "partial",
         };
         assert_eq!(got, expected);
     }

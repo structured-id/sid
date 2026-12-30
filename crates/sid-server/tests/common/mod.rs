@@ -2348,13 +2348,12 @@ impl TestServices {
         let contest =
             sid_authn::principal_contest::PrincipalContestHandler::new(self.storage.clone());
         // No required receivers: the tests observe the published history.
-        let relay =
-            sid_authn::event_relay::EventRelayHandler::new(self.storage.clone(), Vec::new());
-        let fanout = sid_authn::event_relay::EventFanoutHandler::new(
+        let relay = sid_authn::event_relay::EventRelayHandler::new(
             self.event_bus.clone(),
             self.storage.clone(),
+            Vec::new(),
         );
-        let handlers: [&dyn WorkHandler; 3] = [&contest, &relay, &fanout];
+        let handlers: [&dyn WorkHandler; 2] = [&contest, &relay];
         for handler in handlers {
             self.run_owed(handler).await;
         }

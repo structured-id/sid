@@ -13,22 +13,37 @@ use super::durable_work::{NewWork, WorkId, WorkKind};
 /// CloudEvents 1.0 spec version constant.
 pub const CLOUDEVENTS_SPEC_VERSION: &str = "1.0";
 
-/// Work kind relaying a committed fact: it owes the fact to each required
-/// receiver of its type and publishes it to the retained history.
+/// Work kind relaying a committed fact: one item hands the fact to each
+/// required receiver of its type and publishes it to the retained history.
 pub const EVENT_RELAY_KIND: &str = "event.relay";
 
-/// Work kind handing an event to one addressed receiver.
+/// Work kind handing an event to the one receiver its producer addresses.
 pub const EVENT_DELIVERY_KIND: &str = "event.deliver";
 
-/// Work kind carrying a relayed fact's fixed plan: the receivers it is owed
-/// to, then its history publication.
-pub const EVENT_FANOUT_KIND: &str = "event.fanout";
+/// Work kind of [`addressed_events_mark`].
+pub const EVENT_ADDRESSED_KIND: &str = "event.addressed";
 
-/// Namespace of fan-out plan ids, one per relayed fact.
-const EVENT_FANOUT_NAMESPACE: uuid::Uuid =
+const ADDRESSED_EVENTS_MARK: uuid::Uuid =
     uuid::Uuid::from_u128(0x5e81_c3a0_2d74_4b9f_86e1_0af2_93c7_4d58);
 
-/// Attempts at handing a committed fact on (relay, plan, delivery): as many
+/// The one record that this store has addressed facts to receivers, so some
+/// may still wait in the durable bus after their own items are gone. It is
+/// open work that is never due: no worker takes it, no purge of ended work
+/// drops it, and it travels with the store's work. Only an owner of the
+/// transport that settled the bus's remaining work may end it.
+pub fn addressed_events_mark() -> NewWork {
+    let kind = WorkKind::new(EVENT_ADDRESSED_KIND).expect("the mark's kind is valid");
+    let mut mark = NewWork::new(kind, Vec::new());
+    mark.id = WorkId(ADDRESSED_EVENTS_MARK);
+    mark.not_before = Some(
+        "9999-01-01T00:00:00Z"
+            .parse()
+            .expect("a representable instant"),
+    );
+    mark
+}
+
+/// Attempts at handing a committed event on (relay, delivery): as many
 /// as every store can count (a signed 32-bit column). A broker that is down
 /// or a work stream that is full leaves the handoff pending, not failed, so
 /// it goes on once the broker is back; a refusal no attempt can cure (an
@@ -210,12 +225,78 @@ impl RequiredReceiver {
     }
 }
 
-/// The input of [`EVENT_FANOUT_KIND`] work: a fact and the receivers it is
-/// owed to, fixed when the plan is first stored.
+/// The payload of [`EVENT_RELAY_KIND`] work: a fact, and once an attempt has
+/// fixed it, where the fact goes and how far each handoff got.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct EventFanout {
+pub struct EventRelay {
+    #[serde(flatten)]
     pub event: Event,
-    pub receivers: Vec<WorkRecipient>,
+    /// `None` until the plan is fixed, which is not a plan without receivers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<EventPlan>,
+}
+
+/// Where a fact goes, fixed once: a later configuration changes nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventPlan {
+    pub receivers: Vec<EventHandoff>,
+    /// The publication to the retained history.
+    pub history: HandoffState,
+}
+
+impl EventPlan {
+    /// A plan owing a fact to `receivers` and to the history.
+    pub fn owing(receivers: impl IntoIterator<Item = WorkRecipient>) -> Self {
+        Self {
+            receivers: receivers
+                .into_iter()
+                .map(|recipient| EventHandoff {
+                    recipient,
+                    state: HandoffState::Owed,
+                })
+                .collect(),
+            history: HandoffState::Owed,
+        }
+    }
+
+    /// Every destination's state.
+    pub fn states(&self) -> impl Iterator<Item = HandoffState> + '_ {
+        self.receivers
+            .iter()
+            .map(|handoff| handoff.state)
+            .chain(std::iter::once(self.history))
+    }
+}
+
+/// One planned receiver and how far the handoff to it got.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventHandoff {
+    pub recipient: WorkRecipient,
+    pub state: HandoffState,
+}
+
+/// How far one handoff got. Each destination has its own: one's acceptance
+/// says nothing of another's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HandoffState {
+    /// Not handed on yet.
+    Owed,
+    /// Sent, its acknowledgement lost: sent again under the same id, which
+    /// the bus and the receiver deduplicate.
+    Unconfirmed,
+    /// The bus holds it now; never sent again.
+    Accepted,
+    /// The bus can never carry it: not sent again unless the failed work is
+    /// replayed.
+    Refused,
+}
+
+impl HandoffState {
+    /// Whether a retry still sends it.
+    pub fn is_open(self) -> bool {
+        matches!(self, Self::Owed | Self::Unconfirmed)
+    }
 }
 
 /// The input of [`EVENT_DELIVERY_KIND`] work: one event for one receiver.
@@ -337,7 +418,8 @@ impl Event {
     /// The durable work that relays this fact once the mutation carrying it
     /// commits (transactional outbox). Its id follows from the event's
     /// `(source, id)`, so the same event is owed once however often the
-    /// mutation is retried, and two producers' events never share it.
+    /// mutation is retried, and two producers' events never share it. The
+    /// payload is an [`EventRelay`] whose plan is not fixed yet.
     pub fn relay(&self) -> NewWork {
         let kind = WorkKind::new(EVENT_RELAY_KIND).expect("the relay kind is valid");
         let payload = serde_json::to_vec(self).expect("an event serializes");
@@ -354,31 +436,6 @@ impl Event {
             &EVENT_RELAY_NAMESPACE,
             &identity_key(&[self.source.as_bytes(), self.id.as_bytes()]),
         ))
-    }
-
-    /// The fan-out plan owing this fact to `receivers`. Its id follows from
-    /// the event alone, not from the receivers, so the store keeps the plan
-    /// first written: a retry under another configuration changes nothing.
-    pub fn fanout(&self, receivers: &[WorkRecipient]) -> NewWork {
-        /// [`EventFanout`] as written, borrowing what it carries.
-        #[derive(Serialize)]
-        struct Written<'a> {
-            event: &'a Event,
-            receivers: &'a [WorkRecipient],
-        }
-        let kind = WorkKind::new(EVENT_FANOUT_KIND).expect("the fan-out kind is valid");
-        let payload = serde_json::to_vec(&Written {
-            event: self,
-            receivers,
-        })
-        .expect("a plan serializes");
-        let mut work = NewWork::new(kind, payload);
-        work.id = WorkId(uuid::Uuid::new_v5(
-            &EVENT_FANOUT_NAMESPACE,
-            self.relay_id().0.as_bytes(),
-        ));
-        work.max_attempts = EVENT_RELAY_ATTEMPTS;
-        work
     }
 
     /// The stable identity of this event's handoff to `recipient`: the same

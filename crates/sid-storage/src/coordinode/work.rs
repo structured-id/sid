@@ -7,8 +7,8 @@
 use async_trait::async_trait;
 use coordinode_core::graph::types::Value;
 use sid_core::models::{
-    ClaimedWork, FailedWorkCursor, NewWork, WorkCompletion, WorkFailure, WorkId, WorkKind,
-    WorkRecord, WorkReplay, WorkSnapshot, WorkState,
+    ClaimedWork, EndedWork, FailedWorkCursor, NewWork, WorkCompletion, WorkFailure, WorkId,
+    WorkKind, WorkRecord, WorkReplay, WorkSnapshot, WorkState,
 };
 use sid_core::{Error as SidError, Result as SidResult};
 use sid_plugin::WorkStore;
@@ -375,12 +375,16 @@ impl WorkStore for CoordinodeBackend {
             tx.run(
                 "MATCH (w:SidWork) WHERE w.id = $id
                  SET w.state = $state, w.not_before = coalesce($retry_at, w.not_before),
-                     w.last_error = $error, w.ambiguous = $ambiguous, w.lease_owner = null,
+                     w.payload = coalesce($progress, w.payload), w.last_error = $error, w.ambiguous = $ambiguous, w.lease_owner = null,
                      w.lease_until = null, w.updated_at = $now",
                 Params::default()
                     .with("id", id_value(id))
                     .with("state", Value::String(state.as_str().to_owned()))
                     .with("retry_at", opt_time(failure.retry_at))
+                    .with(
+                        "progress",
+                        failure.progress.clone().map_or(Value::Null, Value::Binary),
+                    )
                     .with("error", Value::String(failure.error.clone()))
                     .with("ambiguous", Value::Bool(failure.ambiguous))
                     .with("now", time(jiff::Timestamp::now())),
@@ -389,6 +393,33 @@ impl WorkStore for CoordinodeBackend {
                 // One alert per dead work: the failure it reports is already
                 // recorded.
                 insert(tx, alert)?;
+            }
+            Ok(Decision::Commit(true))
+        })
+        .await
+    }
+
+    async fn record_work_plan(
+        &self,
+        id: WorkId,
+        generation: i64,
+        payload: &[u8],
+    ) -> SidResult<bool> {
+        let payload = payload.to_vec();
+        self.transaction(move |tx| {
+            let recorded = tx.run(
+                "MATCH (w:SidWork) WHERE w.id = $id AND w.generation = $generation
+                   AND w.state = 'claimed'
+                 SET w.payload = $payload, w.updated_at = $now
+                 RETURN w.id AS id",
+                Params::default()
+                    .with("id", id_value(id))
+                    .with("generation", Value::Int(generation))
+                    .with("payload", Value::Binary(payload.clone()))
+                    .with("now", time(jiff::Timestamp::now())),
+            )?;
+            if recorded.is_empty() {
+                return Ok(Decision::Abandon(false));
             }
             Ok(Decision::Commit(true))
         })
@@ -487,13 +518,28 @@ impl WorkStore for CoordinodeBackend {
         .await
     }
 
-    async fn purge_ended_work(&self, kind: &WorkKind, before: jiff::Timestamp) -> SidResult<u64> {
+    async fn purge_ended_work(
+        &self,
+        kind: &WorkKind,
+        ended: EndedWork,
+        before: jiff::Timestamp,
+    ) -> SidResult<u64> {
         let kind = kind.as_str().to_owned();
         self.transaction(move |tx| {
             let rows = tx.run(
-                "MATCH (w:SidWork) WHERE w.kind = $kind
-                   AND NOT w.state IN ['pending', 'claimed'] AND w.updated_at < $before
-                 DETACH DELETE w RETURN count(*) AS n",
+                match ended {
+                    EndedWork::AllButFailed => {
+                        "MATCH (w:SidWork) WHERE w.kind = $kind
+                           AND w.state IN ['completed', 'expired', 'cancelled']
+                           AND w.updated_at < $before
+                         DETACH DELETE w RETURN count(*) AS n"
+                    }
+                    EndedWork::Any => {
+                        "MATCH (w:SidWork) WHERE w.kind = $kind
+                           AND NOT w.state IN ['pending', 'claimed'] AND w.updated_at < $before
+                         DETACH DELETE w RETURN count(*) AS n"
+                    }
+                },
                 Params::default()
                     .with("kind", Value::String(kind.clone()))
                     .with("before", time(before)),

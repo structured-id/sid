@@ -35,6 +35,17 @@ pub enum WorkOutcome {
     Ambiguous(String),
     /// Can never succeed (a rejected recipient): failed now, no retry.
     Permanent(String),
+    /// Some of the work's independent parts are done and others are not. The
+    /// next attempt, a replay included, is given `progress` as its payload.
+    Partial {
+        progress: Vec<u8>,
+        error: String,
+        /// Whether an unfinished part may have had its effect.
+        ambiguous: bool,
+        /// Whether an unfinished part can still succeed; otherwise the work
+        /// fails now.
+        retry: bool,
+    },
     /// No longer owed (its target was removed since): recorded cancelled
     /// with the reason, neither done nor a dead letter.
     Cancelled(String),
@@ -310,7 +321,7 @@ async fn attempt(
     if work.attempt > work.max_attempts {
         return abandoned(storage, handler, work).await;
     }
-    let (error, ambiguous, retry) = match handler.handle(work).await {
+    let (error, ambiguous, retry, progress) = match handler.handle(work).await {
         WorkOutcome::Done(result) => {
             let recorded = complete(completer, work, result, Vec::new()).await;
             return report(work, recorded, Settled::Completed);
@@ -326,6 +337,7 @@ async fn attempt(
                 ambiguous: false,
                 retry_at: None,
                 cancelled: true,
+                progress: None,
             };
             return report(
                 work,
@@ -333,9 +345,15 @@ async fn attempt(
                 Settled::Cancelled,
             );
         }
-        WorkOutcome::Retry(error) => (error, false, true),
-        WorkOutcome::Ambiguous(error) => (error, true, true),
-        WorkOutcome::Permanent(error) => (error, false, false),
+        WorkOutcome::Retry(error) => (error, false, true, None),
+        WorkOutcome::Ambiguous(error) => (error, true, true, None),
+        WorkOutcome::Permanent(error) => (error, false, false, None),
+        WorkOutcome::Partial {
+            progress,
+            error,
+            ambiguous,
+            retry,
+        } => (error, ambiguous, retry, Some(progress)),
     };
     let retry_at = retry.then(|| {
         let delay = handler.retry_schedule().after(work.attempt);
@@ -358,6 +376,7 @@ async fn attempt(
         ambiguous,
         retry_at,
         cancelled: false,
+        progress,
     };
     report(
         work,
@@ -386,6 +405,7 @@ async fn abandoned(
         ambiguous: true,
         retry_at: None,
         cancelled: false,
+        progress: None,
     };
     report(
         work,

@@ -167,8 +167,8 @@ pub use directory_query::{
 };
 pub use dpop::{DPopBinding, DPopProof, HttpMethod};
 pub use durable_work::{
-    ABANDONED_LAST_ATTEMPT, ClaimedWork, FailedWorkCursor, NewWork, WorkCompletion, WorkFailure,
-    WorkId, WorkKind, WorkRecord, WorkReplay, WorkSnapshot, WorkState,
+    ABANDONED_LAST_ATTEMPT, ClaimedWork, EndedWork, FailedWorkCursor, NewWork, WorkCompletion,
+    WorkFailure, WorkId, WorkKind, WorkRecord, WorkReplay, WorkSnapshot, WorkState,
 };
 pub use email_provider::{
     EmailProviderConfig, SmtpAuthMethod, SmtpEncryption, XOAuth2Config, XOAuth2Provider,
@@ -178,9 +178,9 @@ pub use entry_connection::{
     ClientCredential, ClientRegistration, ConnectionOwner, EntryConnection, EntryHandle,
 };
 pub use event::{
-    EVENT_DELIVERY_KIND, EVENT_FANOUT_KIND, EVENT_RELAY_ATTEMPTS, EVENT_RELAY_KIND, Event,
-    EventDelivery, EventFamily, EventFanout, EventFilter, EventRoute, RequiredReceiver,
-    WorkRecipient, event_route,
+    EVENT_ADDRESSED_KIND, EVENT_DELIVERY_KIND, EVENT_RELAY_ATTEMPTS, EVENT_RELAY_KIND, Event,
+    EventDelivery, EventFamily, EventFilter, EventHandoff, EventPlan, EventRelay, EventRoute,
+    HandoffState, RequiredReceiver, WorkRecipient, addressed_events_mark, event_route,
 };
 pub use instance_secret::InstanceSecret;
 pub use invite::{

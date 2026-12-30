@@ -6,8 +6,8 @@
 use super::{SqliteBackend, col, fmt_dt};
 use async_trait::async_trait;
 use sid_core::models::{
-    ClaimedWork, FailedWorkCursor, NewWork, WorkCompletion, WorkFailure, WorkId, WorkKind,
-    WorkRecord, WorkReplay, WorkSnapshot, WorkState,
+    ClaimedWork, EndedWork, FailedWorkCursor, NewWork, WorkCompletion, WorkFailure, WorkId,
+    WorkKind, WorkRecord, WorkReplay, WorkSnapshot, WorkState,
 };
 use sid_core::{Error as SidError, Result as SidResult};
 use sid_plugin::WorkStore;
@@ -366,14 +366,15 @@ impl WorkStore for SqliteBackend {
                 state = CASE WHEN ? THEN 'cancelled'
                              WHEN ? IS NULL OR attempts >= max_attempts
                              THEN 'failed' ELSE 'pending' END,
-                not_before = COALESCE(?, not_before), last_error = ?, ambiguous = ?,
-                lease_owner = NULL, lease_until = NULL, updated_at = ?
+                not_before = COALESCE(?, not_before), payload = COALESCE(?, payload),
+                last_error = ?, ambiguous = ?, lease_owner = NULL, lease_until = NULL, updated_at = ?
              WHERE id = ? AND generation = ? AND state = 'claimed'
              RETURNING state",
         )
         .bind(failure.cancelled)
         .bind(&retry_at)
         .bind(&retry_at)
+        .bind(&failure.progress)
         .bind(&failure.error)
         .bind(failure.ambiguous)
         .bind(fmt_dt(&jiff::Timestamp::now()))
@@ -394,6 +395,29 @@ impl WorkStore for SqliteBackend {
         }
         tx.commit().await.map_err(storage)?;
         Ok(true)
+    }
+
+    async fn record_work_plan(
+        &self,
+        id: WorkId,
+        generation: i64,
+        payload: &[u8],
+    ) -> SidResult<bool> {
+        // One statement, atomic on its own.
+        let mut conn = self.writer.acquire().await.map_err(storage)?;
+        let recorded = sqlx::query(
+            "UPDATE durable_work SET payload = ?, updated_at = ?
+             WHERE id = ? AND generation = ? AND state = 'claimed'",
+        )
+        .bind(payload)
+        .bind(fmt_dt(&jiff::Timestamp::now()))
+        .bind(id.0)
+        .bind(generation)
+        .execute(&mut *conn)
+        .await
+        .map_err(storage)?
+        .rows_affected();
+        Ok(recorded == 1)
     }
 
     async fn get_work(&self, id: WorkId) -> SidResult<Option<WorkRecord>> {
@@ -511,31 +535,55 @@ impl WorkStore for SqliteBackend {
             .map_err(storage)
     }
 
-    async fn purge_ended_work(&self, kind: &WorkKind, before: jiff::Timestamp) -> SidResult<u64> {
+    async fn purge_ended_work(
+        &self,
+        kind: &WorkKind,
+        ended: EndedWork,
+        before: jiff::Timestamp,
+    ) -> SidResult<u64> {
+        // Read before the write lock is taken, so a purge with nothing to
+        // drop holds up no writer.
+        let stored: Vec<(uuid::Uuid, String)> = sqlx::query_as(match ended {
+            EndedWork::AllButFailed => {
+                "SELECT id, updated_at FROM durable_work
+                 WHERE kind = ? AND state IN ('completed', 'expired', 'cancelled')"
+            }
+            EndedWork::Any => {
+                "SELECT id, updated_at FROM durable_work
+                 WHERE kind = ? AND state IN ('completed', 'expired', 'cancelled', 'failed')"
+            }
+        })
+        .bind(kind.as_str())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(storage)?;
+        let mut due = Vec::new();
+        for (id, updated_at) in stored {
+            // Compared as instants: stored timestamps do not all sort as text.
+            if time(&updated_at)? < before {
+                due.push((id, updated_at));
+            }
+        }
+        if due.is_empty() {
+            return Ok(0);
+        }
         let mut conn = self.writer.acquire().await.map_err(storage)?;
         let mut tx = sqlx::Connection::begin_with(&mut *conn, "BEGIN IMMEDIATE")
             .await
             .map_err(storage)?;
-        // Compared as instants: stored timestamps do not all sort as text.
-        let ended: Vec<(uuid::Uuid, String)> = sqlx::query_as(
-            "SELECT id, updated_at FROM durable_work
-             WHERE kind = ? AND state NOT IN ('pending', 'claimed')",
-        )
-        .bind(kind.as_str())
-        .fetch_all(&mut *tx)
-        .await
-        .map_err(storage)?;
         let mut dropped = 0;
-        for (id, updated_at) in ended {
-            let updated_at = time(&updated_at)?;
-            if updated_at < before {
-                sqlx::query("DELETE FROM durable_work WHERE id = ?")
-                    .bind(id)
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(storage)?;
-                dropped += 1;
-            }
+        for (id, updated_at) in due {
+            // Work replayed since the read has moved on and stays.
+            dropped += sqlx::query(
+                "DELETE FROM durable_work
+                 WHERE id = ? AND updated_at = ? AND state NOT IN ('pending', 'claimed')",
+            )
+            .bind(id)
+            .bind(updated_at)
+            .execute(&mut *tx)
+            .await
+            .map_err(storage)?
+            .rows_affected();
         }
         tx.commit().await.map_err(storage)?;
         Ok(dropped)

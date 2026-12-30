@@ -125,6 +125,55 @@ fn credential_alert_ids_follow_the_alert() {
     );
 }
 
+/// An expired credential nobody revokes is announced once for good: hourly
+/// scans repeat the same fact while its item is kept, and stop before that
+/// item is purged. Bug prevented: every retention period announcing the same
+/// expiry again.
+#[tokio::test]
+async fn an_expired_credential_is_announced_once() {
+    use sid_authn::event_relay::{RELAYED_FACT_RETENTION, purge_relayed_facts};
+    use sid_core::models::machine_user::{MachineCredentialType, MachineUserCredential};
+    use sid_core::models::{EVENT_RELAY_KIND, MachineOwner, MachineUser, ProjectId, WorkKind};
+    use sid_plugin::WorkStore;
+    let store = sid_storage::sqlite::SqliteBackend::new_in_memory()
+        .await
+        .unwrap();
+    let audit = || AuditEntry::system("test", "machine").into();
+    store.ensure_system_project(audit()).await.unwrap();
+    let user = MachineUser::new(ProjectId::SYSTEM, "ci", "ci", MachineOwner::System);
+    store.create_machine_user(&user, audit()).await.unwrap();
+    let mut credential =
+        MachineUserCredential::new(user.id, "kid", MachineCredentialType::ClientSecret, "hash");
+    let now = Timestamp::now();
+    credential.expires_at = Some(now - SignedDuration::from_mins(1));
+    store
+        .add_machine_credential(&credential, None, audit())
+        .await
+        .unwrap();
+
+    alert_credential_expiry(&store, "test", now).await;
+    alert_credential_expiry(&store, "test", now + days(1)).await;
+    assert_eq!(store.export_work().await.unwrap().len(), 1);
+
+    let kind = WorkKind::new(EVENT_RELAY_KIND).unwrap();
+    let relayed = store
+        .claim_work(&[kind], "w", 1, std::time::Duration::from_secs(60))
+        .await
+        .unwrap()
+        .remove(0);
+    store
+        .complete_work(relayed.id, relayed.generation, None)
+        .await
+        .unwrap();
+    let later = now + RELAYED_FACT_RETENTION + SignedDuration::from_mins(1);
+    assert_eq!(purge_relayed_facts(&store, later).await.unwrap(), 1);
+    alert_credential_expiry(&store, "test", later).await;
+    assert!(
+        store.export_work().await.unwrap().is_empty(),
+        "announced again after its item was purged"
+    );
+}
+
 /// A job lock records whether it was freed.
 struct Held(Arc<std::sync::atomic::AtomicBool>);
 

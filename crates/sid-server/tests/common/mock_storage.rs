@@ -8631,7 +8631,12 @@ impl sid_plugin::WorkStore for MockStorage {
     ) -> SidResult<bool> {
         let mut inner = self.inner.lock().unwrap();
         let dead = match inner.work.get_mut(&id) {
-            Some((r, _, until)) if r.generation == generation && r.state == WorkState::Claimed => {
+            Some((r, payload, until))
+                if r.generation == generation && r.state == WorkState::Claimed =>
+            {
+                if let Some(progress) = &failure.progress {
+                    payload.clone_from(progress);
+                }
                 let dead = !failure.cancelled
                     && (failure.retry_at.is_none() || r.attempts >= r.max_attempts);
                 r.state = if failure.cancelled {
@@ -8656,6 +8661,23 @@ impl sid_plugin::WorkStore for MockStorage {
             inner.enqueue(alert)?;
         }
         Ok(true)
+    }
+
+    async fn record_work_plan(
+        &self,
+        id: WorkId,
+        generation: i64,
+        payload: &[u8],
+    ) -> SidResult<bool> {
+        let mut inner = self.inner.lock().unwrap();
+        match inner.work.get_mut(&id) {
+            Some((r, stored, _)) if r.generation == generation && r.state == WorkState::Claimed => {
+                *stored = payload.to_vec();
+                r.updated_at = jiff::Timestamp::now();
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
     }
 
     async fn get_work(&self, id: WorkId) -> SidResult<Option<WorkRecord>> {
@@ -8744,12 +8766,19 @@ impl sid_plugin::WorkStore for MockStorage {
         Ok(true)
     }
 
-    async fn purge_ended_work(&self, kind: &WorkKind, before: jiff::Timestamp) -> SidResult<u64> {
+    async fn purge_ended_work(
+        &self,
+        kind: &WorkKind,
+        ended: sid_core::models::EndedWork,
+        before: jiff::Timestamp,
+    ) -> SidResult<u64> {
         let mut inner = self.inner.lock().unwrap();
         let held = inner.work.len();
         inner.work.retain(|_, (r, _, _)| {
             r.kind != *kind
                 || matches!(r.state, WorkState::Pending | WorkState::Claimed)
+                || (r.state == WorkState::Failed
+                    && ended == sid_core::models::EndedWork::AllButFailed)
                 || r.updated_at >= before
         });
         Ok((held - inner.work.len()) as u64)

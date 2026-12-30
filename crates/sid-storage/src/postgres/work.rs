@@ -7,8 +7,8 @@ use super::PostgresBackend;
 use crate::pg_time::{FromPg, PgTime, ToPg};
 use async_trait::async_trait;
 use sid_core::models::{
-    ClaimedWork, FailedWorkCursor, NewWork, WorkCompletion, WorkFailure, WorkId, WorkKind,
-    WorkRecord, WorkReplay, WorkSnapshot,
+    ClaimedWork, EndedWork, FailedWorkCursor, NewWork, WorkCompletion, WorkFailure, WorkId,
+    WorkKind, WorkRecord, WorkReplay, WorkSnapshot,
 };
 use sid_core::{Error as SidError, Result as SidResult};
 use sid_plugin::WorkStore;
@@ -389,6 +389,7 @@ const FAIL_SQL: &str = "WITH failed AS (
                           WHEN $10::timestamptz IS NULL OR attempts >= max_attempts
                           THEN 'failed' ELSE 'pending' END,
              not_before = COALESCE($10, not_before), last_error = $9, ambiguous = $11,
+             payload = COALESCE($13::bytea, payload),
              lease_owner = NULL, lease_until = NULL, updated_at = NOW()
          WHERE id = $7 AND generation = $8 AND state = 'claimed'
          RETURNING state),
@@ -416,10 +417,31 @@ async fn fail(
         .bind(failure.retry_at.pg())
         .bind(failure.ambiguous)
         .bind(failure.cancelled)
+        .bind(&failure.progress)
         .fetch_one(pool)
         .await
         .and_then(|row| row.try_get::<bool, _>(0))
         .map_err(|e| SidError::Storage(format!("fail work: {e}")))
+}
+
+async fn record_plan(
+    pool: &PgPool,
+    id: WorkId,
+    generation: i64,
+    payload: &[u8],
+) -> SidResult<bool> {
+    let recorded = sqlx::query(
+        "UPDATE durable_work SET payload = $3, updated_at = NOW()
+         WHERE id = $1 AND generation = $2 AND state = 'claimed'",
+    )
+    .bind(id.0)
+    .bind(generation)
+    .bind(payload)
+    .execute(pool)
+    .await
+    .map_err(|e| SidError::Storage(format!("record a work plan: {e}")))?
+    .rows_affected();
+    Ok(recorded == 1)
 }
 
 async fn get(pool: &PgPool, id: WorkId) -> SidResult<Option<WorkRecord>> {
@@ -662,6 +684,15 @@ macro_rules! work_store_over_pool {
                 fail(&self.pool, id, generation, failure).await
             }
 
+            async fn record_work_plan(
+                &self,
+                id: WorkId,
+                generation: i64,
+                payload: &[u8],
+            ) -> SidResult<bool> {
+                record_plan(&self.pool, id, generation, payload).await
+            }
+
             async fn get_work(&self, id: WorkId) -> SidResult<Option<WorkRecord>> {
                 get(&self.pool, id).await
             }
@@ -709,12 +740,21 @@ macro_rules! work_store_over_pool {
             async fn purge_ended_work(
                 &self,
                 kind: &WorkKind,
+                ended: EndedWork,
                 before: jiff::Timestamp,
             ) -> SidResult<u64> {
-                sqlx::query(
-                    "DELETE FROM durable_work
-                     WHERE kind = $1 AND state NOT IN ('pending', 'claimed') AND updated_at < $2",
-                )
+                sqlx::query(match ended {
+                    EndedWork::AllButFailed => {
+                        "DELETE FROM durable_work
+                         WHERE kind = $1 AND updated_at < $2
+                           AND state IN ('completed', 'expired', 'cancelled')"
+                    }
+                    EndedWork::Any => {
+                        "DELETE FROM durable_work
+                         WHERE kind = $1 AND updated_at < $2
+                           AND state NOT IN ('pending', 'claimed')"
+                    }
+                })
                 .bind(kind.as_str())
                 .bind(before.pg())
                 .execute(&self.pool)

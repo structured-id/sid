@@ -2315,17 +2315,21 @@ pub(crate) fn required_receivers(
 pub(crate) async fn refuse_addressed_history(
     work: &dyn sid_plugin::WorkStore,
 ) -> anyhow::Result<()> {
-    let delivery = sid_core::models::WorkKind::new(sid_core::models::event::EVENT_DELIVERY_KIND)
-        .expect("the delivery kind is valid");
-    if work
-        .has_work_of_kind(&delivery)
-        .await
-        .context("read the stored work before using the in-process bus")?
-    {
-        anyhow::bail!(
-            "this installation has addressed work to receivers, which only a durable bus hands \
-             over (some may still wait there): keep SID_NATS_URL `embedded` or a NATS URL"
-        );
+    use sid_core::models::event::{EVENT_ADDRESSED_KIND, EVENT_DELIVERY_KIND};
+    // Facts owed to receivers leave a mark; work a producer addressed itself
+    // is its own record.
+    for kind in [EVENT_ADDRESSED_KIND, EVENT_DELIVERY_KIND] {
+        let kind = sid_core::models::WorkKind::new(kind).expect("an event work kind is valid");
+        if work
+            .has_work_of_kind(&kind)
+            .await
+            .context("read the stored work before using the in-process bus")?
+        {
+            anyhow::bail!(
+                "this installation has addressed work to receivers, which only a durable bus \
+                 hands over (some may still wait there): keep SID_NATS_URL `embedded` or a NATS URL"
+            );
+        }
     }
     Ok(())
 }

@@ -1,57 +1,62 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use super::*;
+use crate::work_runner::{RunnerConfig, WorkRunner};
 use sid_core::models::event::event_types;
-use sid_core::models::{EventFilter, WorkId, WorkRecipient};
-use sid_plugin::event_bus::EventBusResult;
+use sid_core::models::{
+    EVENT_ADDRESSED_KIND, EndedWork, EventFilter, WorkFailure, WorkId, WorkRecipient, WorkRecord,
+    WorkReplay, WorkState,
+};
+use sid_storage::sqlite::SqliteBackend;
+use std::collections::HashMap;
 use std::sync::Mutex;
 use tokio::sync::mpsc;
-
-fn claimed(work: NewWork) -> ClaimedWork {
-    ClaimedWork {
-        id: work.id,
-        kind: work.kind,
-        payload: work.payload,
-        attempt: 1,
-        max_attempts: work.max_attempts,
-        generation: 1,
-        expires_at: None,
-        created_at: jiff::Timestamp::now(),
-        due_at: jiff::Timestamp::now(),
-    }
-}
 
 fn recipient(name: &str) -> WorkRecipient {
     WorkRecipient::new(name).unwrap()
 }
 
-/// What a bus was asked to carry, refusing with `refusal` when set.
+/// What a bus was sent, one entry per attempt: `history`, or the receiver
+/// with the delivery id. A destination in `answers` gives its errors in
+/// turn, then accepts.
 #[derive(Default)]
-struct RecordingBus {
-    published: Mutex<Vec<Event>>,
-    delivered: Mutex<Vec<(WorkRecipient, WorkId, Event)>>,
-    refusal: Option<fn() -> EventBusError>,
+struct ScriptedBus {
+    sent: Mutex<Vec<(String, WorkId, Event)>>,
+    answers: Mutex<HashMap<&'static str, Vec<EventBusError>>>,
 }
 
-impl RecordingBus {
-    fn refusing(refusal: fn() -> EventBusError) -> Self {
-        Self {
-            refusal: Some(refusal),
+impl ScriptedBus {
+    fn answering(
+        answers: impl IntoIterator<Item = (&'static str, Vec<EventBusError>)>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            answers: Mutex::new(answers.into_iter().collect()),
             ..Self::default()
+        })
+    }
+
+    fn take(&self, destination: &str, id: WorkId, event: &Event) -> EventBusResult<()> {
+        self.sent
+            .lock()
+            .unwrap()
+            .push((destination.to_owned(), id, event.clone()));
+        match self.answers.lock().unwrap().get_mut(destination) {
+            Some(errors) if !errors.is_empty() => Err(errors.remove(0)),
+            _ => Ok(()),
         }
     }
 
-    fn refused(&self) -> EventBusResult<()> {
-        self.refusal.map_or(Ok(()), |refusal| Err(refusal()))
+    /// The destinations sent to, in order.
+    fn destinations(&self) -> Vec<String> {
+        let sent = self.sent.lock().unwrap();
+        sent.iter().map(|(to, ..)| to.clone()).collect()
     }
 }
 
 #[async_trait]
-impl EventBus for RecordingBus {
+impl EventBus for ScriptedBus {
     async fn publish(&self, event: Event) -> EventBusResult<()> {
-        self.refused()?;
-        self.published.lock().unwrap().push(event);
-        Ok(())
+        self.take("history", event.relay_id(), &event)
     }
     async fn deliver(
         &self,
@@ -59,12 +64,7 @@ impl EventBus for RecordingBus {
         delivery: WorkId,
         event: &Event,
     ) -> EventBusResult<()> {
-        self.refused()?;
-        self.delivered
-            .lock()
-            .unwrap()
-            .push((recipient.clone(), delivery, event.clone()));
-        Ok(())
+        self.take(recipient.as_str(), delivery, event)
     }
     async fn subscribe(
         &self,
@@ -82,109 +82,24 @@ fn down() -> EventBusError {
     EventBusError::PublishFailed("broker unreachable".into())
 }
 
-/// Records what is enqueued, failing every write once `failing`.
-/// As a store keeps work: the first item under an id stays, a repeated
-/// enqueue keeps it unchanged, and an id in `refuse` fails once (a failure
-/// part way through owing several items).
-#[derive(Default)]
-struct RecordingStore {
-    enqueued: Mutex<Vec<NewWork>>,
-    failing: bool,
-    refuse: Mutex<std::collections::HashSet<WorkId>>,
+fn unacknowledged() -> EventBusError {
+    EventBusError::Unacknowledged("no reply".into())
 }
 
-impl RecordingStore {
-    fn ids(&self) -> Vec<WorkId> {
-        self.enqueued.lock().unwrap().iter().map(|w| w.id).collect()
-    }
-
-    fn get(&self, id: WorkId) -> Option<NewWork> {
-        self.enqueued
-            .lock()
-            .unwrap()
-            .iter()
-            .find(|w| w.id == id)
-            .cloned()
-    }
+async fn store() -> Arc<SqliteBackend> {
+    Arc::new(SqliteBackend::new_in_memory().await.unwrap())
 }
 
-#[async_trait]
-impl WorkStore for RecordingStore {
-    async fn enqueue_work(&self, work: &NewWork) -> sid_core::Result<bool> {
-        if self.failing || self.refuse.lock().unwrap().remove(&work.id) {
-            return Err(sid_core::Error::Storage("store unavailable".into()));
-        }
-        let mut enqueued = self.enqueued.lock().unwrap();
-        if enqueued.iter().any(|w| w.id == work.id) {
-            return Ok(false);
-        }
-        enqueued.push(work.clone());
-        Ok(true)
-    }
-    async fn claim_work(
-        &self,
-        _: &[WorkKind],
-        _: &str,
-        _: u32,
-        _: Duration,
-    ) -> sid_core::Result<Vec<ClaimedWork>> {
-        unimplemented!()
-    }
-    async fn complete_work(&self, _: WorkId, _: i64, _: Option<&str>) -> sid_core::Result<bool> {
-        unimplemented!()
-    }
-    async fn complete_work_owing(
-        &self,
-        _: WorkId,
-        _: i64,
-        _: Option<&str>,
-        _: &[NewWork],
-    ) -> sid_core::Result<bool> {
-        unimplemented!()
-    }
-    async fn fail_work(
-        &self,
-        _: WorkId,
-        _: i64,
-        _: &sid_core::models::WorkFailure,
-    ) -> sid_core::Result<bool> {
-        unimplemented!()
-    }
-    async fn get_work(&self, _: WorkId) -> sid_core::Result<Option<sid_core::models::WorkRecord>> {
-        unimplemented!()
-    }
-    async fn list_failed_work(
-        &self,
-        _: &WorkKind,
-        _: Option<sid_core::models::FailedWorkCursor>,
-        _: u32,
-    ) -> sid_core::Result<Vec<sid_core::models::WorkSnapshot>> {
-        unimplemented!()
-    }
-    async fn replay_failed_work(
-        &self,
-        _: WorkId,
-        _: &WorkKind,
-    ) -> sid_core::Result<sid_core::models::WorkReplay> {
-        unimplemented!()
-    }
-    async fn export_work(&self) -> sid_core::Result<Vec<sid_core::models::WorkSnapshot>> {
-        unimplemented!()
-    }
-    async fn import_work(&self, _: &sid_core::models::WorkSnapshot) -> sid_core::Result<bool> {
-        unimplemented!()
-    }
-    async fn purge_ended_work(&self, _: &WorkKind, _: jiff::Timestamp) -> sid_core::Result<u64> {
-        unimplemented!()
+fn every(name: &str) -> RequiredReceiver {
+    RequiredReceiver {
+        recipient: recipient(name),
+        event_types: Vec::new(),
     }
 }
 
 fn receivers() -> Vec<RequiredReceiver> {
     vec![
-        RequiredReceiver {
-            recipient: recipient("sid-notify"),
-            event_types: Vec::new(),
-        },
+        every("sid-notify"),
         RequiredReceiver {
             recipient: recipient("scim"),
             event_types: vec!["sid.scim.*".into()],
@@ -192,396 +107,511 @@ fn receivers() -> Vec<RequiredReceiver> {
     ]
 }
 
-fn relay(store: Arc<RecordingStore>) -> EventRelayHandler {
-    EventRelayHandler::new(store, receivers())
+fn relay(bus: &Arc<ScriptedBus>, store: &Arc<SqliteBackend>) -> EventRelayHandler {
+    EventRelayHandler::new(bus.clone(), store.clone(), receivers())
 }
 
-fn fanout(bus: Arc<RecordingBus>, store: Arc<RecordingStore>) -> EventFanoutHandler {
-    EventFanoutHandler::new(bus, store)
+const LEASE: Duration = Duration::from_secs(60);
+
+async fn claim(store: &SqliteBackend, handler: &dyn WorkHandler) -> ClaimedWork {
+    let mut claimed = store
+        .claim_work(std::slice::from_ref(handler.kind()), "w", 1, LEASE)
+        .await
+        .unwrap();
+    assert_eq!(claimed.len(), 1, "one item was due");
+    claimed.remove(0)
 }
 
-/// The plan stored for `event`, as the runner would claim it.
-fn plan_of(store: &RecordingStore, event: &Event) -> ClaimedWork {
-    claimed(
-        store
-            .get(event.fanout(&[]).id)
-            .expect("the plan was not stored"),
-    )
-}
-
-/// A relayed fact gets one plan naming every receiver that requires its
-/// type; carrying it out owes the fact to each, under its own stable
-/// delivery id, then publishes it unchanged.
-#[tokio::test]
-async fn test_relay_owes_required_receivers_then_publishes() {
-    let bus = Arc::new(RecordingBus::default());
-    let store = Arc::new(RecordingStore::default());
-    let event = Event::new("src", event_types::SCIM_USER_PROVISIONED).with_subject("profile/p");
-
-    let outcome = relay(store.clone()).handle(&claimed(event.relay())).await;
-    assert!(matches!(outcome, WorkOutcome::Done(_)), "{outcome:?}");
-    let plan = plan_of(&store, &event);
-    assert_eq!(plan.kind.as_str(), EVENT_FANOUT_KIND);
-    let planned: EventFanout = serde_json::from_slice(&plan.payload).unwrap();
-    assert_eq!(
-        planned.receivers,
-        [recipient("sid-notify"), recipient("scim")]
-    );
-    assert!(
-        bus.published.lock().unwrap().is_empty(),
-        "published before owed"
-    );
-
-    let outcome = fanout(bus.clone(), store.clone()).handle(&plan).await;
-    assert!(matches!(outcome, WorkOutcome::Done(_)), "{outcome:?}");
-    assert_eq!(
-        store.ids()[1..],
-        [
-            event.delivery_id(&recipient("sid-notify")),
-            event.delivery_id(&recipient("scim"))
-        ]
-    );
-    for work in store.enqueued.lock().unwrap().iter() {
-        if work.id != plan.id {
-            assert_eq!(work.kind.as_str(), EVENT_DELIVERY_KIND);
+/// Run the one due item of `handler`'s kind and record its outcome as the
+/// runner does, a retry being due at once.
+async fn attempt(store: &SqliteBackend, handler: &dyn WorkHandler) -> WorkOutcome {
+    let work = claim(store, handler).await;
+    let outcome = handler.handle(&work).await;
+    let past = jiff::Timestamp::now() - jiff::SignedDuration::from_secs(5);
+    let failed = |error: &str, ambiguous, retry: bool, progress| WorkFailure {
+        error: error.to_owned(),
+        ambiguous,
+        retry_at: retry.then_some(past),
+        on_dead: None,
+        cancelled: false,
+        progress,
+    };
+    let failure = match &outcome {
+        WorkOutcome::Done(result) => {
+            let done = store
+                .complete_work(work.id, work.generation, result.as_deref())
+                .await;
+            assert!(done.unwrap());
+            return outcome;
         }
-    }
-    let published = bus.published.lock().unwrap().clone();
-    assert_eq!(published.len(), 1);
-    assert_eq!(published[0].id, event.id);
-    assert_eq!(published[0].subject.as_deref(), Some("profile/p"));
-}
-
-/// A receiver whose patterns do not take the type is owed nothing; a retried
-/// relay and a repeated plan owe the same under the same ids, so the store
-/// keeps one each.
-#[tokio::test]
-async fn test_relay_owes_only_matching_receivers_with_stable_ids() {
-    let bus = Arc::new(RecordingBus::default());
-    let store = Arc::new(RecordingStore::default());
-    let event = Event::new("src", event_types::SESSION_REVOKED);
-    let handler = relay(store.clone());
-    handler.handle(&claimed(event.relay())).await;
-    handler.handle(&claimed(event.relay())).await;
-    let plan = plan_of(&store, &event);
-    fanout(bus.clone(), store.clone()).handle(&plan).await;
-    fanout(bus, store.clone()).handle(&plan).await;
-    let notify = event.delivery_id(&recipient("sid-notify"));
-    assert_eq!(store.ids(), [plan.id, notify]);
-}
-
-/// The receivers a fact is owed to are fixed once: when owing them failed
-/// part way (one delivery stored, the next refused) and the deployment's
-/// receivers changed before the retry, the retry still owes the original
-/// ones, the refused one included, and owes the old fact to no receiver the
-/// new configuration added.
-#[tokio::test]
-async fn test_a_retry_keeps_the_receivers_first_fixed() {
-    let bus = Arc::new(RecordingBus::default());
-    let store = Arc::new(RecordingStore::default());
-    let event = Event::new("src", event_types::SCIM_USER_PROVISIONED);
-    let scim = event.delivery_id(&recipient("scim"));
-    store.refuse.lock().unwrap().insert(scim);
-
-    relay(store.clone()).handle(&claimed(event.relay())).await;
-    let plan = plan_of(&store, &event);
-    let first = fanout(bus.clone(), store.clone()).handle(&plan).await;
-    assert!(matches!(first, WorkOutcome::Retry(_)), "{first:?}");
-
-    // The configuration changes; the relay is run again (a lost outcome).
-    let changed = EventRelayHandler::new(
-        store.clone(),
-        vec![RequiredReceiver {
-            recipient: recipient("audit-sink"),
-            event_types: Vec::new(),
-        }],
-    );
-    let retried = changed.handle(&claimed(event.relay())).await;
-    assert!(matches!(retried, WorkOutcome::Done(_)), "{retried:?}");
-    let plan = plan_of(&store, &event);
-    let done = fanout(bus.clone(), store.clone()).handle(&plan).await;
-    assert!(matches!(done, WorkOutcome::Done(_)), "{done:?}");
-
-    assert!(
-        store.get(scim).is_some(),
-        "the refused delivery was never owed"
-    );
+        WorkOutcome::Retry(e) => failed(e, false, true, None),
+        WorkOutcome::Permanent(e) => failed(e, false, false, None),
+        WorkOutcome::Partial {
+            progress,
+            error,
+            ambiguous,
+            retry,
+        } => failed(error, *ambiguous, *retry, Some(progress.clone())),
+        other => panic!("unexpected outcome {other:?}"),
+    };
     assert!(
         store
-            .get(event.delivery_id(&recipient("sid-notify")))
-            .is_some()
-    );
-    assert!(
-        store
-            .get(event.delivery_id(&recipient("audit-sink")))
-            .is_none(),
-        "a receiver added later was owed an earlier fact"
-    );
-}
-
-/// On a real store the plan first stored is the one carried out: a relay
-/// committed under one configuration and retried after `SID_EVENT_RECEIVERS`
-/// changed and SCIM targets were removed owes its fact to the receivers of
-/// the first plan, each kept as pending work, and to none added later.
-#[tokio::test]
-async fn test_owed_deliveries_survive_a_receiver_change() {
-    let store = Arc::new(
-        sid_storage::sqlite::SqliteBackend::new_in_memory()
+            .fail_work(work.id, work.generation, &failure)
             .await
-            .unwrap(),
+            .unwrap()
     );
-    let event = Event::new("src", event_types::SCIM_USER_PROVISIONED);
-    let work = claimed(event.relay());
-    let outcome = EventRelayHandler::new(store.clone(), receivers())
-        .handle(&work)
-        .await;
-    assert!(matches!(outcome, WorkOutcome::Done(_)), "{outcome:?}");
-    let outcome = EventRelayHandler::new(
-        store.clone(),
-        vec![RequiredReceiver {
-            recipient: recipient("audit-sink"),
-            event_types: Vec::new(),
-        }],
-    )
-    .handle(&work)
-    .await;
-    assert!(matches!(outcome, WorkOutcome::Done(_)), "{outcome:?}");
+    outcome
+}
 
-    let plan_id = event.fanout(&[]).id;
-    let plan = store.get_work(plan_id).await.unwrap().expect("plan stored");
-    assert_eq!(plan.state, sid_core::models::WorkState::Pending);
-    let payload = store
+async fn record(store: &SqliteBackend, id: WorkId) -> WorkRecord {
+    store.get_work(id).await.unwrap().expect("the item is kept")
+}
+
+/// The plan recorded on `event`'s item.
+async fn plan_of(store: &SqliteBackend, event: &Event) -> Option<EventPlan> {
+    let stored = store.export_work().await.unwrap();
+    let item = stored
+        .iter()
+        .find(|w| w.record.id == event.relay_id())
+        .expect("the item is kept");
+    serde_json::from_slice::<EventRelay>(&item.payload)
+        .unwrap()
+        .plan
+}
+
+/// The kinds of all stored work, sorted.
+async fn kinds(store: &SqliteBackend) -> Vec<String> {
+    let mut kinds: Vec<String> = store
         .export_work()
         .await
         .unwrap()
-        .into_iter()
-        .find(|w| w.record.id == plan_id)
-        .unwrap()
-        .payload;
-    let outcome = EventFanoutHandler::new(Arc::new(RecordingBus::default()), store.clone())
-        .handle(&ClaimedWork {
-            id: plan_id,
-            kind: plan.kind,
-            payload,
-            attempt: 1,
-            max_attempts: plan.max_attempts,
-            generation: 1,
-            expires_at: None,
-            created_at: jiff::Timestamp::now(),
-            due_at: jiff::Timestamp::now(),
-        })
-        .await;
-    assert!(matches!(outcome, WorkOutcome::Done(_)), "{outcome:?}");
+        .iter()
+        .map(|w| w.record.kind.as_str().to_owned())
+        .collect();
+    kinds.sort_unstable();
+    kinds
+}
 
-    for name in ["sid-notify", "scim"] {
-        let owed = store
-            .get_work(event.delivery_id(&recipient(name)))
-            .await
-            .unwrap()
-            .unwrap_or_else(|| panic!("the delivery to {name} was not owed"));
-        assert_eq!(owed.state, sid_core::models::WorkState::Pending, "{name}");
+/// One item carries a fact to every receiver that requires its type, each
+/// under its own delivery id, and to the history. A second fact adds one
+/// item, and the store's mark of addressed facts stays one.
+/// Bug prevented: a plan item and an item per receiver for every fact.
+#[tokio::test]
+async fn one_item_carries_a_fact_to_every_destination() {
+    let (bus, store) = (Arc::new(ScriptedBus::default()), store().await);
+    let event = Event::new("src", event_types::SCIM_USER_PROVISIONED).with_subject("profile/p");
+    store.enqueue_work(&event.relay()).await.unwrap();
+    let outcome = attempt(&store, &relay(&bus, &store)).await;
+    assert!(matches!(outcome, WorkOutcome::Done(_)), "{outcome:?}");
+    {
+        let sent = bus.sent.lock().unwrap();
+        let to: Vec<_> = sent.iter().map(|(to, id, _)| (to.as_str(), *id)).collect();
+        assert_eq!(
+            to,
+            [
+                ("sid-notify", event.delivery_id(&recipient("sid-notify"))),
+                ("scim", event.delivery_id(&recipient("scim"))),
+                ("history", event.relay_id()),
+            ]
+        );
+        for (_, _, carried) in sent.iter() {
+            assert_eq!(carried.id, event.id);
+            assert_eq!(carried.subject.as_deref(), Some("profile/p"));
+        }
     }
-    assert!(
-        store
-            .get_work(event.delivery_id(&recipient("audit-sink")))
-            .await
-            .unwrap()
-            .is_none(),
-        "a receiver added later was owed an earlier fact"
+    // Another process: it does not know the mark is there.
+    let other = Event::new("src", event_types::SESSION_REVOKED);
+    store.enqueue_work(&other.relay()).await.unwrap();
+    attempt(&store, &relay(&bus, &store)).await;
+    assert_eq!(
+        kinds(&store).await,
+        [EVENT_ADDRESSED_KIND, EVENT_RELAY_KIND, EVENT_RELAY_KIND]
+    );
+    assert_eq!(
+        bus.destinations()[3..],
+        ["sid-notify", "history"],
+        "a receiver got a type it does not require"
     );
 }
 
-/// While the bus refuses, the plan stays owed, and the deliveries it
-/// already stored stay owed as their own work.
+/// A fact no receiver requires is still published, and leaves no mark: such
+/// an installation may move to a bus without addressed work. Its plan
+/// without receivers is fixed all the same, not taken for an unfixed one.
 #[tokio::test]
-async fn test_fanout_retries_while_bus_is_down() {
-    let store = Arc::new(RecordingStore::default());
+async fn a_fact_without_receivers_is_published_and_marks_nothing() {
+    let (bus, store) = (Arc::new(ScriptedBus::default()), store().await);
     let event = Event::new("src", event_types::USER_CREATED);
-    relay(store.clone()).handle(&claimed(event.relay())).await;
-    let plan = plan_of(&store, &event);
-    let outcome = fanout(Arc::new(RecordingBus::refusing(down)), store.clone())
-        .handle(&plan)
-        .await;
-    assert!(matches!(outcome, WorkOutcome::Retry(_)), "{outcome:?}");
-    assert_eq!(store.ids().len(), 2, "plan and its delivery");
+    store.enqueue_work(&event.relay()).await.unwrap();
+    assert_eq!(plan_of(&store, &event).await, None);
+    let handler = EventRelayHandler::new(bus.clone(), store.clone(), Vec::new());
+    attempt(&store, &handler).await;
+    assert_eq!(bus.destinations(), ["history"]);
+    assert_eq!(kinds(&store).await, [EVENT_RELAY_KIND]);
+    let plan = plan_of(&store, &event).await.expect("the plan was fixed");
+    assert!(plan.receivers.is_empty());
 }
 
-/// A plan that cannot be stored (the store failing) leaves the relay owed; a
-/// delivery that cannot be stored leaves the plan owed and publishes nothing.
+/// The plan is stored before anything is sent. An attempt cut short after
+/// its first handoff is taken over under another configuration: the planned
+/// receivers get the fact, the one added later does not.
+/// Bug prevented: a receiver lost, or a later one served, because the plan
+/// was made again.
 #[tokio::test]
-async fn test_relay_retries_when_nothing_can_be_owed() {
-    let event = Event::new("src", event_types::USER_CREATED);
-    let failing = Arc::new(RecordingStore {
-        failing: true,
-        ..RecordingStore::default()
-    });
-    let outcome = relay(failing).handle(&claimed(event.relay())).await;
-    assert!(matches!(outcome, WorkOutcome::Retry(_)), "{outcome:?}");
-
-    let bus = Arc::new(RecordingBus::default());
-    let store = Arc::new(RecordingStore::default());
-    relay(store.clone()).handle(&claimed(event.relay())).await;
-    let plan = plan_of(&store, &event);
-    store
-        .refuse
-        .lock()
+async fn an_attempt_cut_short_leaves_the_plan_it_fixed() {
+    /// Hangs once the first receiver was served, telling so.
+    struct Cut(Arc<ScriptedBus>, tokio::sync::Notify);
+    #[async_trait]
+    impl EventBus for Cut {
+        async fn publish(&self, _: Event) -> EventBusResult<()> {
+            unreachable!("cut before the history")
+        }
+        async fn deliver(
+            &self,
+            to: &WorkRecipient,
+            id: WorkId,
+            event: &Event,
+        ) -> EventBusResult<()> {
+            self.0.take(to.as_str(), id, event)?;
+            self.1.notify_one();
+            std::future::pending().await
+        }
+        async fn subscribe(
+            &self,
+            _: EventFilter,
+            _: sid_plugin::event_bus::SubscriptionBudget,
+        ) -> EventBusResult<mpsc::Receiver<sid_plugin::event_bus::Observed>> {
+            unreachable!()
+        }
+        async fn health_check(&self) -> EventBusResult<()> {
+            Ok(())
+        }
+    }
+    let (bus, store) = (Arc::new(ScriptedBus::default()), store().await);
+    let event = Event::new("src", event_types::SCIM_USER_PROVISIONED);
+    store.enqueue_work(&event.relay()).await.unwrap();
+    let cut = Arc::new(Cut(bus.clone(), tokio::sync::Notify::new()));
+    let handler = EventRelayHandler::new(cut.clone(), store.clone(), receivers());
+    let lease = Duration::from_millis(200);
+    let work = store
+        .claim_work(std::slice::from_ref(handler.kind()), "w", 1, lease)
+        .await
         .unwrap()
-        .insert(event.delivery_id(&recipient("sid-notify")));
-    let outcome = fanout(bus.clone(), store).handle(&plan).await;
+        .remove(0);
+    tokio::select! {
+        outcome = handler.handle(&work) => panic!("ended with {outcome:?}"),
+        () = cut.1.notified() => {}
+    }
+    let planned = plan_of(&store, &event).await.expect("sent before planned");
+    assert_eq!(planned.receivers.len(), 2);
+
+    tokio::time::sleep(lease * 2).await;
+    let changed = EventRelayHandler::new(bus.clone(), store.clone(), vec![every("audit-sink")]);
+    let outcome = attempt(&store, &changed).await;
+    assert!(matches!(outcome, WorkOutcome::Done(_)), "{outcome:?}");
+    // The first handoff was not recorded, so it is repeated under its id.
+    assert_eq!(
+        bus.destinations(),
+        ["sid-notify", "sid-notify", "scim", "history"]
+    );
+}
+
+/// A worker whose claim lapsed before it recorded its plan sends nothing:
+/// the item belongs to another worker, whose plan stands.
+#[tokio::test]
+async fn a_lapsed_claim_fixes_no_plan_and_sends_nothing() {
+    let (bus, store) = (Arc::new(ScriptedBus::default()), store().await);
+    let event = Event::new("src", event_types::USER_CREATED);
+    store.enqueue_work(&event.relay()).await.unwrap();
+    let handler = relay(&bus, &store);
+    let mut stale = claim(&store, &handler).await;
+    stale.generation -= 1;
+    let outcome = handler.handle(&stale).await;
     assert!(matches!(outcome, WorkOutcome::Retry(_)), "{outcome:?}");
-    assert!(bus.published.lock().unwrap().is_empty());
+    assert!(bus.destinations().is_empty());
+    assert_eq!(plan_of(&store, &event).await, None);
+}
+
+/// Through the runner: a destination that fails holds up no other, and the
+/// next attempt goes to it alone, under the same id.
+/// Bug prevented: every retry sending the fact again to the receivers that
+/// had taken it.
+#[tokio::test]
+async fn a_retry_goes_only_where_the_fact_is_not_accepted() {
+    let bus = ScriptedBus::answering([("sid-notify", vec![unacknowledged()])]);
+    let store = store().await;
+    let event = Event::new("src", event_types::SCIM_USER_PROVISIONED);
+    store.enqueue_work(&event.relay()).await.unwrap();
+    let runner = WorkRunner::new(
+        store.clone(),
+        "w",
+        vec![Arc::new(relay(&bus, &store))],
+        RunnerConfig {
+            scan_interval: Duration::from_millis(20),
+            ..RunnerConfig::default()
+        },
+    )
+    .unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let running = tokio::spawn(runner.run(async move { stopped.await.unwrap_or(()) }));
+    let settled = |state: WorkState, attempts: u32| {
+        let (store, id) = (store.clone(), event.relay_id());
+        async move {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                let item = record(&store, id).await;
+                if item.state == state && item.attempts == attempts {
+                    return item;
+                }
+                assert!(tokio::time::Instant::now() < deadline, "{item:?}");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+    };
+    let first = settled(WorkState::Pending, 1).await;
+    assert!(first.ambiguous, "a lost acknowledgement read as a refusal");
+    let plan = plan_of(&store, &event).await.unwrap();
+    let states: Vec<HandoffState> = plan.states().collect();
+    assert_eq!(
+        states,
+        [
+            HandoffState::Unconfirmed,
+            HandoffState::Accepted,
+            HandoffState::Accepted
+        ]
+    );
+    settled(WorkState::Completed, 2).await;
+    stop.send(()).unwrap();
+    running.await.unwrap();
+    assert_eq!(
+        bus.destinations(),
+        ["sid-notify", "scim", "history", "sid-notify"]
+    );
+    let sent = bus.sent.lock().unwrap();
+    assert_eq!(
+        sent[0].1, sent[3].1,
+        "the repeated handoff has a new identity"
+    );
+}
+
+/// A destination the bus refused for good, a receiver or the history, is not
+/// asked again while another is still retried, and ends the item failed once
+/// nothing else is owed. Only a replay asks it again, and it alone.
+/// Bug prevented: the retry of an unreachable destination repeating a refused
+/// one, whose terminal refusal a later answer then erased.
+#[tokio::test]
+async fn a_refused_destination_is_asked_again_only_by_a_replay() {
+    for (refusing, unreachable) in [("scim", "history"), ("history", "scim")] {
+        // Refused once: asked again, it would accept.
+        let bus = ScriptedBus::answering([
+            (refusing, vec![EventBusError::Unroutable("t".into())]),
+            (unreachable, vec![down()]),
+        ]);
+        let store = store().await;
+        let event = Event::new("src", event_types::SCIM_USER_PROVISIONED);
+        store.enqueue_work(&event.relay()).await.unwrap();
+        let handler = relay(&bus, &store);
+
+        attempt(&store, &handler).await;
+        let item = record(&store, event.relay_id()).await;
+        assert_eq!(item.state, WorkState::Pending, "{unreachable} is owed");
+        let first = bus.destinations().len();
+        assert_eq!(first, 3);
+        attempt(&store, &handler).await;
+        assert_eq!(bus.destinations()[first..], [unreachable]);
+        let item = record(&store, event.relay_id()).await;
+        assert_eq!(item.state, WorkState::Failed);
+        let error = item.last_error.unwrap();
+        assert!(error.starts_with(refusing), "{error}");
+
+        assert_eq!(
+            store
+                .replay_failed_work(event.relay_id(), handler.kind())
+                .await
+                .unwrap(),
+            WorkReplay::Owed
+        );
+        let outcome = attempt(&store, &handler).await;
+        assert!(matches!(outcome, WorkOutcome::Done(_)), "{outcome:?}");
+        assert_eq!(bus.destinations()[first + 1..], [refusing]);
+    }
 }
 
 /// Only registered identity facts are relayed: addressed work, a platform
-/// fact and an unknown type fail visibly, owing and publishing nothing.
+/// fact and an unknown type fail visibly, planning and sending nothing.
 #[tokio::test]
-async fn test_relay_refuses_what_is_not_an_identity_fact() {
+async fn the_relay_refuses_what_is_not_an_identity_fact() {
+    let (bus, store) = (Arc::new(ScriptedBus::default()), store().await);
     for event_type in [
         event_types::PASSWORD_HISTORY_OWNER_PURGED,
         event_types::ORG_TRIAL_ACTIVATED,
         "sid.unknown.v1",
     ] {
-        let store = Arc::new(RecordingStore::default());
         let event = Event::new("src", event_type);
-        let outcome = relay(store.clone()).handle(&claimed(event.relay())).await;
+        store.enqueue_work(&event.relay()).await.unwrap();
+        let outcome = attempt(&store, &relay(&bus, &store)).await;
         assert!(
             matches!(outcome, WorkOutcome::Permanent(_)),
             "{event_type}: {outcome:?}"
         );
-        assert!(store.ids().is_empty(), "{event_type} was planned");
+        assert_eq!(plan_of(&store, &event).await, None, "{event_type}");
     }
+    assert!(bus.destinations().is_empty());
 }
 
-/// The fact a profile revocation owes is relayed as an identity fact: its
-/// relay plans the fan-out instead of failing. Bug prevented: an
-/// unregistered type, failed by the relay, so no revocation ever reached
-/// the event history or its receivers.
+/// The fact a profile revocation owes is relayed as an identity fact.
+/// Bug prevented: an unregistered type, failed by the relay, so no
+/// revocation ever reached the event history or its receivers.
 #[tokio::test]
-async fn test_a_revocation_fact_is_relayed() {
-    let store = Arc::new(RecordingStore::default());
+async fn a_revocation_fact_is_relayed() {
+    let (bus, store) = (Arc::new(ScriptedBus::default()), store().await);
     let event = Event::new("src", event_types::REVOCATION_EXECUTED);
-    let outcome = relay(store.clone()).handle(&claimed(event.relay())).await;
-    assert!(!matches!(outcome, WorkOutcome::Permanent(_)), "{outcome:?}");
-    let plan = plan_of(&store, &event);
-    assert!(store.ids().contains(&plan.id));
+    store.enqueue_work(&event.relay()).await.unwrap();
+    attempt(&store, &relay(&bus, &store)).await;
+    assert_eq!(bus.destinations(), ["sid-notify", "history"]);
 }
 
-/// A platform producer's relay plans platform facts to its required
+/// A platform producer's relay carries platform facts to its required
 /// receivers and refuses identity facts, as the identity relay refuses
 /// platform ones: each family's facts travel only on their own bus.
 #[tokio::test]
-async fn test_platform_relay_plans_platform_facts_only() {
-    let store = Arc::new(RecordingStore::default());
-    let platform = relay(store.clone()).for_family(EventFamily::Platform);
-
+async fn a_platform_relay_carries_platform_facts_only() {
+    let (bus, store) = (Arc::new(ScriptedBus::default()), store().await);
+    let platform = relay(&bus, &store).for_family(EventFamily::Platform);
     let trial = Event::new("sid-ee-saas", event_types::ORG_TRIAL_ACTIVATED);
-    let outcome = platform.handle(&claimed(trial.relay())).await;
-    assert!(matches!(outcome, WorkOutcome::Done(_)), "{outcome:?}");
-    let planned: EventFanout = serde_json::from_slice(&plan_of(&store, &trial).payload).unwrap();
-    assert_eq!(planned.receivers, [recipient("sid-notify")]);
+    store.enqueue_work(&trial.relay()).await.unwrap();
+    attempt(&store, &platform).await;
+    assert_eq!(bus.destinations(), ["sid-notify", "history"]);
 
     let identity = Event::new("src", event_types::SESSION_REVOKED);
-    let outcome = platform.handle(&claimed(identity.relay())).await;
-    assert!(matches!(outcome, WorkOutcome::Permanent(_)), "{outcome:?}");
-}
-
-/// A plan that is not one can never be carried out.
-#[tokio::test]
-async fn test_fanout_malformed_plan_is_permanent() {
-    let mut work = claimed(Event::new("src", event_types::USER_CREATED).fanout(&[]));
-    work.payload = b"{}".to_vec();
-    let outcome = fanout(
-        Arc::new(RecordingBus::default()),
-        Arc::new(RecordingStore::default()),
-    )
-    .handle(&work)
-    .await;
+    store.enqueue_work(&identity.relay()).await.unwrap();
+    let outcome = attempt(&store, &platform).await;
     assert!(matches!(outcome, WorkOutcome::Permanent(_)), "{outcome:?}");
 }
 
 /// A payload that is not an event can never be relayed.
 #[tokio::test]
-async fn test_relay_malformed_payload_is_permanent() {
-    let mut work = claimed(Event::new("src", event_types::USER_CREATED).relay());
+async fn a_malformed_relay_is_permanent() {
+    let (bus, store) = (Arc::new(ScriptedBus::default()), store().await);
+    let mut work = Event::new("src", event_types::USER_CREATED).relay();
     work.payload = b"not json".to_vec();
-    let outcome = relay(Arc::new(RecordingStore::default()))
-        .handle(&work)
-        .await;
+    store.enqueue_work(&work).await.unwrap();
+    let outcome = attempt(&store, &relay(&bus, &store)).await;
     assert!(matches!(outcome, WorkOutcome::Permanent(_)), "{outcome:?}");
 }
 
-/// A delivery hands its event to its receiver under the work's id, which is
-/// the delivery id, so a repeated attempt is held once by the bus.
+/// Addressed work goes to its one receiver under the work's id, which is the
+/// delivery id, so a repeated attempt is held once by the bus. An outage
+/// retries it, a lost acknowledgement retries it as ambiguous; a type the
+/// bus does not carry, a bus that keeps no addressed work and a payload that
+/// is no delivery end it visibly.
 #[tokio::test]
-async fn test_delivery_hands_the_event_under_its_id() {
-    let bus = Arc::new(RecordingBus::default());
+async fn addressed_work_outcomes() {
     let event = Event::new("src", event_types::PASSWORD_HISTORY_OWNER_PURGED);
     let evaluator = recipient("evaluator");
-    let outcome = EventDeliveryHandler::new(bus.clone())
-        .handle(&claimed(event.deliver(&evaluator)))
-        .await;
-    assert!(matches!(outcome, WorkOutcome::Done(None)), "{outcome:?}");
-    let delivered = bus.delivered.lock().unwrap().clone();
-    assert_eq!(delivered.len(), 1);
-    assert_eq!(delivered[0].0, evaluator);
-    assert_eq!(delivered[0].1, event.delivery_id(&evaluator));
-    assert_eq!(delivered[0].2.id, event.id);
-}
-
-/// A bus that keeps no addressed work (the in-process one) can never hand a
-/// delivery over, however often it is retried: the delivery ends failed and
-/// stays recorded instead of retrying forever.
-#[tokio::test]
-async fn test_delivery_on_a_bus_without_durable_work_ends_failed() {
-    let event = Event::new("src", event_types::USER_CREATED);
-    let outcome = EventDeliveryHandler::new(Arc::new(RecordingBus::refusing(|| {
-        EventBusError::DurableUnsupported
-    })))
-    .handle(&claimed(event.deliver(&recipient("r"))))
-    .await;
-    assert!(matches!(outcome, WorkOutcome::Permanent(_)), "{outcome:?}");
-}
-
-/// A bus outage retries a delivery; a type the bus does not carry, or a
-/// payload that is not a delivery, ends it visibly.
-#[tokio::test]
-async fn test_delivery_outcomes() {
-    let event = Event::new("src", event_types::USER_CREATED);
-    let work = claimed(event.deliver(&recipient("r")));
-    let handle = |bus: RecordingBus, work: ClaimedWork| async move {
-        EventDeliveryHandler::new(Arc::new(bus)).handle(&work).await
-    };
-    let outcome = handle(RecordingBus::refusing(down), work.clone()).await;
-    assert!(matches!(outcome, WorkOutcome::Retry(_)), "{outcome:?}");
-    let outcome = handle(
-        RecordingBus::refusing(|| EventBusError::Unroutable("t".into())),
-        work.clone(),
-    )
-    .await;
-    assert!(matches!(outcome, WorkOutcome::Permanent(_)), "{outcome:?}");
-    let mut malformed = work;
-    malformed.payload = b"{}".to_vec();
-    let outcome = handle(RecordingBus::default(), malformed).await;
+    let store = store().await;
+    store
+        .enqueue_work(&event.deliver(&evaluator))
+        .await
+        .unwrap();
+    let bus = ScriptedBus::answering([(
+        "evaluator",
+        vec![
+            down(),
+            unacknowledged(),
+            EventBusError::Unroutable("t".into()),
+            EventBusError::DurableUnsupported,
+        ],
+    )]);
+    let handler = EventDeliveryHandler::new(bus.clone());
+    let mut work = claim(&store, &handler).await;
+    assert!(matches!(handler.handle(&work).await, WorkOutcome::Retry(_)));
+    assert!(matches!(
+        handler.handle(&work).await,
+        WorkOutcome::Ambiguous(_)
+    ));
+    for _ in 0..2 {
+        let outcome = handler.handle(&work).await;
+        assert!(matches!(outcome, WorkOutcome::Permanent(_)), "{outcome:?}");
+    }
+    assert_eq!(handler.handle(&work).await, WorkOutcome::Done(None));
+    for (to, id, carried) in bus.sent.lock().unwrap().iter() {
+        assert_eq!((to.as_str(), *id), ("evaluator", work.id));
+        assert_eq!(*id, event.delivery_id(&evaluator));
+        assert_eq!(carried.id, event.id);
+    }
+    work.payload = b"{}".to_vec();
+    let outcome = handler.handle(&work).await;
     assert!(matches!(outcome, WorkOutcome::Permanent(_)), "{outcome:?}");
 }
 
 /// An observed event is stored as its own relay work, under the event's own
 /// relay id, so observing it again stores nothing new.
 #[tokio::test]
-async fn test_observed_event_is_stored_as_its_relay() {
-    let store = RecordingStore::default();
+async fn an_observed_event_is_stored_as_its_relay() {
+    let store = store().await;
     let event = Event::new("src", event_types::SECURITY_BRUTE_FORCE);
+    relay_observed(store.as_ref(), &event).await.unwrap();
+    relay_observed(store.as_ref(), &event).await.unwrap();
+    assert_eq!(kinds(&store).await, [EVENT_RELAY_KIND]);
+    record(&store, event.relay_id()).await;
+}
 
-    relay_observed(&store, &event).await.unwrap();
-    relay_observed(&store, &event).await.unwrap();
-    assert_eq!(store.ids(), [event.relay().id]);
+/// The mark of addressed facts is never claimable, not even by a worker that
+/// asks for its kind, and no purge of ended work drops it.
+#[tokio::test]
+async fn the_mark_of_addressed_facts_stays() {
+    let store = store().await;
+    let mark = addressed_events_mark();
+    assert!(store.enqueue_work(&mark).await.unwrap());
+    assert!(!store.enqueue_work(&addressed_events_mark()).await.unwrap());
+    let kind = std::slice::from_ref(&mark.kind);
+    assert!(
+        store
+            .claim_work(kind, "w", 1, LEASE)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(!store.has_due_work().await.unwrap());
+    let later = jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1);
+    let purged = store.purge_ended_work(&mark.kind, EndedWork::Any, later);
+    assert_eq!(purged.await.unwrap(), 0);
+    assert!(store.has_work_of_kind(&mark.kind).await.unwrap());
+}
+
+/// A fact that reached every destination goes after its retention. One still
+/// owed, one that failed and the mark stay.
+#[tokio::test]
+async fn relayed_facts_go_after_their_retention() {
+    let refused = vec![EventBusError::Unroutable("t".into())];
+    let (bus, store) = (ScriptedBus::answering([("scim", refused)]), store().await);
+    let handler = relay(&bus, &store);
+    let failed = Event::new("src", event_types::SCIM_USER_PROVISIONED);
+    let relayed = Event::new("src", event_types::USER_CREATED);
+    let owed = Event::new("src", event_types::USER_CREATED);
+    for event in [&failed, &relayed] {
+        store.enqueue_work(&event.relay()).await.unwrap();
+        attempt(&store, &handler).await;
+    }
+    store.enqueue_work(&owed.relay()).await.unwrap();
+
+    let now = jiff::Timestamp::now();
+    let purge = async |now| purge_relayed_facts(store.as_ref(), now).await.unwrap();
+    assert_eq!(purge(now).await, 0);
+    let later = now + RELAYED_FACT_RETENTION + jiff::SignedDuration::from_mins(1);
+    assert_eq!(purge(later).await, 1);
+    assert!(store.get_work(relayed.relay_id()).await.unwrap().is_none());
+    assert_eq!(
+        kinds(&store).await,
+        [EVENT_ADDRESSED_KIND, EVENT_RELAY_KIND, EVENT_RELAY_KIND]
+    );
 }
 
 /// A broker that stays down, or a work stream that stays full, never ends a
 /// required handoff: at the relay's slowest pace its attempts outlast a
 /// century, so it is still pending when the broker returns.
 #[test]
-fn test_relay_budget_outlasts_any_outage() {
+fn the_relay_budget_outlasts_any_outage() {
     let slowest = RELAY_RETRY.after(u32::MAX).as_secs();
     let lasts = u64::from(sid_core::models::EVENT_RELAY_ATTEMPTS) * slowest;
     assert!(

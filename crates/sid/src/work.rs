@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use sid_authn::account_closure::AccountClosureService;
 use sid_authn::backchannel_logout::BackChannelLogoutHandler;
-use sid_authn::event_relay::{EventDeliveryHandler, EventFanoutHandler, EventRelayHandler};
+use sid_authn::event_relay::{EventDeliveryHandler, EventRelayHandler};
 use sid_authn::issuer::IssuerRegistry;
 use sid_authn::password_operation::{
     EnrollmentHandler, EvaluatorDelivery, HistoryEvaluation, OwnerPurgeHandler,
@@ -104,8 +104,11 @@ impl CeWork {
         };
         let mut handlers: Vec<Arc<dyn WorkHandler>> = vec![
             Arc::new(BackChannelLogoutHandler::new(issuers, storage.clone())?),
-            Arc::new(EventRelayHandler::new(storage.clone(), required_receivers)),
-            Arc::new(EventFanoutHandler::new(event_bus.clone(), storage.clone())),
+            Arc::new(EventRelayHandler::new(
+                event_bus.clone(),
+                storage.clone(),
+                required_receivers,
+            )),
             Arc::new(EventDeliveryHandler::new(event_bus)),
             Arc::new(PrincipalContestHandler::new(storage.clone())),
             Arc::new(SessionRevocationHandler::new(revocation)),
