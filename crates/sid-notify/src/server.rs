@@ -18,7 +18,7 @@ use crate::template_store::TemplateStore;
 
 use prost::Message;
 use sid_auth::receiver::Receiver;
-use sid_authn::event_relay::{EventDeliveryHandler, EventFanoutHandler, EventRelayHandler};
+use sid_authn::event_relay::{EventDeliveryHandler, EventRelayHandler};
 use sid_authn::operation::{CommandError, Effect, KeyedCommand, OperationError};
 use sid_authn::work_runner::{RunnerConfig, WorkHandler, WorkRunner};
 use sid_infra::authn::operation::{OperationContextLayer, OperationPeriods, context};
@@ -220,12 +220,9 @@ impl NotifyServer {
             // of builds before any release, which no release carries, so no
             // installation has such work to drain.
             Arc::new(EventRelayHandler::new(
-                Arc::clone(&self.jobs),
-                self.config.event_receivers.clone(),
-            )),
-            Arc::new(EventFanoutHandler::new(
                 Arc::clone(&bus),
                 Arc::clone(&self.jobs),
+                self.config.event_receivers.clone(),
             )),
             Arc::new(EventDeliveryHandler::new(Arc::clone(&bus))),
         ];

@@ -8395,9 +8395,11 @@ impl StorageBackend for PostgresBackend {
                 .map_err(|e| SidError::Storage(format!("lock machine user: {e}")))?;
             let (usable,): (i64,) = sqlx::query_as(
                 "SELECT COUNT(*) FROM machine_user_credentials
-                 WHERE machine_user_id = $1 AND status IN ('active', 'grace_period')",
+                 WHERE machine_user_id = $1 AND status IN ('active', 'grace_period')
+                   AND (expires_at IS NULL OR expires_at > $2)",
             )
             .bind(cred.machine_user_id)
+            .bind(Timestamp::now().pg())
             .fetch_one(&mut *tx)
             .await
             .map_err(|e| SidError::Storage(format!("count machine credentials: {e}")))?;
@@ -8432,7 +8434,7 @@ impl StorageBackend for PostgresBackend {
         let moved = sqlx::query(
             "UPDATE machine_user_credentials
              SET status = 'grace_period', expires_at = LEAST(COALESCE(expires_at, $3), $3)
-             WHERE kid = $1 AND machine_user_id = $2 AND status = 'active'",
+             WHERE kid = $1 AND machine_user_id = $2 AND status IN ('active', 'expired')",
         )
         .bind(old_kid)
         .bind(machine_user_id)
@@ -8466,7 +8468,7 @@ impl StorageBackend for PostgresBackend {
             .map_err(|e| SidError::Storage(e.to_string()))?;
         let revoked = sqlx::query(
             "UPDATE machine_user_credentials SET status = 'revoked'
-             WHERE kid = $1 AND machine_user_id = $2 AND status IN ('active', 'grace_period')",
+             WHERE kid = $1 AND machine_user_id = $2 AND status <> 'revoked'",
         )
         .bind(kid)
         .bind(machine_user_id)
@@ -8476,6 +8478,38 @@ impl StorageBackend for PostgresBackend {
         .rows_affected()
             == 1;
         if !revoked {
+            return Ok(false);
+        }
+        Self::audit_in_tx(&mut tx, &format!("machine_credential:{kid}"), audit).await?;
+        tx.commit()
+            .await
+            .map_err(|e| SidError::Storage(e.to_string()))?;
+        Ok(true)
+    }
+
+    async fn expire_machine_credential(
+        &self,
+        kid: &str,
+        now: Timestamp,
+        audit: MutationContext,
+    ) -> SidResult<bool> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| SidError::Storage(e.to_string()))?;
+        let expired = sqlx::query(
+            "UPDATE machine_user_credentials SET status = 'expired'
+             WHERE kid = $1 AND status = 'active' AND expires_at <= $2",
+        )
+        .bind(kid)
+        .bind(now.pg())
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| SidError::Storage(format!("expire machine credential: {e}")))?
+        .rows_affected()
+            == 1;
+        if !expired {
             return Ok(false);
         }
         Self::audit_in_tx(&mut tx, &format!("machine_credential:{kid}"), audit).await?;

@@ -4,7 +4,9 @@
 //! database never see each other's work.
 
 use jiff::{SignedDuration as Duration, Timestamp};
-use sid_core::models::{NewWork, WorkCompletion, WorkFailure, WorkId, WorkKind, WorkState};
+use sid_core::models::{
+    EndedWork, NewWork, WorkCompletion, WorkFailure, WorkId, WorkKind, WorkState,
+};
 use std::collections::HashSet;
 use std::slice::from_ref;
 use std::time::Duration as StdDuration;
@@ -32,6 +34,7 @@ fn retry(error: &str, at: Timestamp) -> WorkFailure {
         retry_at: Some(at),
         on_dead: None,
         cancelled: false,
+        progress: None,
     }
 }
 
@@ -160,11 +163,38 @@ pub async fn ended_work_is_purged(store: &dyn WorkStore) {
     let theirs = work(&other);
     store.enqueue_work(&theirs).await.unwrap();
 
+    let dead = work(&kind);
+    store.enqueue_work(&dead).await.unwrap();
+    // Both open items are claimed; the one to stay open goes back.
+    let claimed_open = store
+        .claim_work(from_ref(&kind), "w", 2, LEASE)
+        .await
+        .unwrap();
+    for held in &claimed_open {
+        let failure = WorkFailure {
+            retry_at: (held.id == open.id).then(Timestamp::now),
+            ..retry("refused", Timestamp::now())
+        };
+        assert!(
+            store
+                .fail_work(held.id, held.generation, &failure)
+                .await
+                .unwrap()
+        );
+    }
+
+    let purge = async |ended, before| store.purge_ended_work(&kind, ended, before).await.unwrap();
     let earlier = Timestamp::now() - Duration::from_hours(1);
-    assert_eq!(store.purge_ended_work(&kind, earlier).await.unwrap(), 0);
+    assert_eq!(purge(EndedWork::Any, earlier).await, 0);
     let later = Timestamp::now() + Duration::from_secs(5);
-    assert_eq!(store.purge_ended_work(&kind, later).await.unwrap(), 1);
+    assert_eq!(purge(EndedWork::AllButFailed, later).await, 1);
     assert!(store.get_work(claimed[0].id).await.unwrap().is_none());
+    assert!(
+        store.get_work(dead.id).await.unwrap().is_some(),
+        "the record of an unmet obligation"
+    );
+    assert_eq!(purge(EndedWork::Any, later).await, 1);
+    assert!(store.get_work(dead.id).await.unwrap().is_none());
     assert!(
         store.get_work(open.id).await.unwrap().is_some(),
         "open work"
@@ -206,7 +236,10 @@ pub async fn work_of_a_kind_is_reported(store: &dyn WorkStore) {
     assert!(store.has_work_of_kind(&kind).await.unwrap(), "ended work");
 
     let later = Timestamp::now() + Duration::from_secs(5);
-    store.purge_ended_work(&kind, later).await.unwrap();
+    store
+        .purge_ended_work(&kind, EndedWork::Any, later)
+        .await
+        .unwrap();
     assert!(!store.has_work_of_kind(&kind).await.unwrap(), "purged");
 }
 
@@ -467,6 +500,7 @@ pub async fn dead_letter_alert_commits_with_failure(store: &dyn WorkStore) {
         retry_at: Some(Timestamp::now() - Duration::from_secs(5)),
         on_dead: Some(alert.clone()),
         cancelled: false,
+        progress: None,
     };
     assert!(
         store
@@ -496,6 +530,7 @@ pub async fn dead_letter_alert_commits_with_failure(store: &dyn WorkStore) {
         retry_at: None,
         on_dead: Some(alert.clone()),
         cancelled: false,
+        progress: None,
     };
     assert!(
         store
@@ -532,6 +567,7 @@ async fn kill(store: &dyn WorkStore, kind: &WorkKind, id: WorkId, error: &str) {
         retry_at: None,
         on_dead: None,
         cancelled: false,
+        progress: None,
     };
     assert!(
         store
@@ -723,6 +759,91 @@ pub async fn replayed_failed_work_is_owed_one_more_attempt(store: &dyn WorkStore
     assert_eq!((record.attempts, record.max_attempts), (2, 3));
 }
 
+/// The payload of `item`, claimed for one more attempt.
+async fn claim_one(store: &dyn WorkStore, kind: &WorkKind, id: WorkId) -> (i64, Vec<u8>) {
+    let mut claimed = store
+        .claim_work(from_ref(kind), "w", 10, LEASE)
+        .await
+        .unwrap();
+    assert_eq!(claimed.len(), 1);
+    let claim = claimed.remove(0);
+    assert_eq!(claim.id, id);
+    (claim.generation, claim.payload)
+}
+
+/// A plan recorded under a claim is what every later attempt gets, and so is
+/// the progress a failed attempt records, through the last attempt and a
+/// replay; the work keeps its identity throughout. Neither is written by a
+/// claim that is no longer current.
+/// Bug prevented: a retry that fixed its receivers anew, or handed work again
+/// to the receivers that had already taken it.
+pub async fn plan_and_progress_reach_every_later_attempt(store: &dyn WorkStore) {
+    let kind = unique_kind("progress");
+    let mut item = work(&kind);
+    item.max_attempts = 2;
+    store.enqueue_work(&item).await.unwrap();
+    let past = || Timestamp::now() - Duration::from_secs(5);
+
+    let (first, payload) = claim_one(store, &kind, item.id).await;
+    assert_eq!(payload, item.payload);
+    assert!(
+        store
+            .record_work_plan(item.id, first, b"plan")
+            .await
+            .unwrap()
+    );
+    let record = store.get_work(item.id).await.unwrap().unwrap();
+    assert_eq!(record.state, WorkState::Claimed, "the plan ended the claim");
+    assert_eq!(record.generation, first);
+    // A failure without progress leaves the plan.
+    assert!(
+        store
+            .fail_work(item.id, first, &retry("down", past()))
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .record_work_plan(item.id, first, b"stale")
+            .await
+            .unwrap(),
+        "a claim that ended recorded a plan"
+    );
+
+    let (second, payload) = claim_one(store, &kind, item.id).await;
+    assert_eq!(payload, b"plan");
+    let progress = |payload: &[u8]| WorkFailure {
+        progress: Some(payload.to_vec()),
+        ..retry("one refused", past())
+    };
+    assert!(
+        !store
+            .fail_work(item.id, first, &progress(b"stale"))
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .fail_work(item.id, second, &progress(b"one accepted"))
+            .await
+            .unwrap()
+    );
+    let failed = store.list_failed_work(&kind, None, 10).await.unwrap();
+    assert_eq!(failed.len(), 1, "the last attempt did not end the work");
+    assert_eq!(failed[0].payload, b"one accepted");
+
+    assert_eq!(
+        store.replay_failed_work(item.id, &kind).await.unwrap(),
+        sid_core::models::WorkReplay::Owed
+    );
+    let (_, payload) = claim_one(store, &kind, item.id).await;
+    assert_eq!(payload, b"one accepted", "a replay lost the progress");
+    assert!(
+        !store.enqueue_work(&item).await.unwrap(),
+        "a changed payload changed the work's identity"
+    );
+}
+
 /// Only failed work of the named kind within its validity is replayed:
 /// open, done and expired work, work of another kind and an unknown id are
 /// answered apart and left as they were.
@@ -825,6 +946,7 @@ pub async fn cancelled_work_ends_without_an_alert(store: &dyn WorkStore) {
         retry_at: Some(Timestamp::now() - Duration::from_secs(5)),
         on_dead: Some(alert.clone()),
         cancelled: true,
+        progress: None,
     };
     assert!(
         store
@@ -927,6 +1049,7 @@ pub async fn abandoned_last_attempt_fails(store: &dyn WorkStore) {
         retry_at: None,
         on_dead: Some(alert.clone()),
         cancelled: false,
+        progress: None,
     };
     assert!(
         store
@@ -1020,6 +1143,7 @@ pub async fn export_import_round_trip(store: &dyn WorkStore) {
         retry_at: None,
         on_dead: None,
         cancelled: false,
+        progress: None,
     };
     store
         .fail_work(items[1].id, generation(items[1].id), &permanent)

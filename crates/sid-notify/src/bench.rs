@@ -404,6 +404,18 @@ impl WorkStore for Timed {
         done
     }
 
+    async fn record_work_plan(
+        &self,
+        id: sid_core::models::WorkId,
+        generation: i64,
+        payload: &[u8],
+    ) -> sid_core::Result<bool> {
+        let started = Instant::now();
+        let done = self.inner.record_work_plan(id, generation, payload).await;
+        self.record("plan", started.elapsed());
+        done
+    }
+
     async fn get_work(
         &self,
         id: sid_core::models::WorkId,
@@ -414,9 +426,10 @@ impl WorkStore for Timed {
     async fn purge_ended_work(
         &self,
         kind: &sid_core::models::WorkKind,
+        ended: sid_core::models::EndedWork,
         before: jiff::Timestamp,
     ) -> sid_core::Result<u64> {
-        self.inner.purge_ended_work(kind, before).await
+        self.inner.purge_ended_work(kind, ended, before).await
     }
 
     async fn list_failed_work(

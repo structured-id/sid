@@ -7,8 +7,8 @@ use super::PostgresBackend;
 use crate::pg_time::{FromPg, PgTime, ToPg};
 use async_trait::async_trait;
 use sid_core::models::{
-    ClaimedWork, FailedWorkCursor, NewWork, WorkCompletion, WorkFailure, WorkId, WorkKind,
-    WorkRecord, WorkReplay, WorkSnapshot,
+    ClaimedWork, EndedWork, FailedWorkCursor, NewWork, WorkCompletion, WorkFailure, WorkId,
+    WorkKind, WorkRecord, WorkReplay, WorkSnapshot,
 };
 use sid_core::{Error as SidError, Result as SidResult};
 use sid_plugin::WorkStore;
@@ -151,12 +151,27 @@ const EXPIRE_SQL: &str = "UPDATE durable_work SET state = 'expired', lease_owner
      WHERE kind = ANY($1) AND state IN ('pending', 'claimed')
        AND expires_at IS NOT NULL AND expires_at <= NOW()";
 
-/// Whether a claim has anything to sweep: open work past its expiry, asked
-/// through the sweep's own index. One read in the usual case instead of an
-/// update finding nothing.
-const SWEEP_DUE_SQL: &str = "SELECT EXISTS (SELECT 1 FROM durable_work
-         WHERE kind = ANY($1) AND state IN ('pending', 'claimed')
-           AND expires_at IS NOT NULL AND expires_at <= NOW())";
+/// What a claim has to do: whether open work passed its expiry, and whether
+/// any can be claimed, each asked through the index its update uses. An idle
+/// scan is this one read, with no update finding nothing. Each kind's first
+/// item is read in index order, as the claim reads them: asked only whether
+/// one exists, the planner expecting many due reads the whole table instead,
+/// ended work included, whenever none is.
+const SCAN_SQL: &str = "SELECT EXISTS (SELECT 1 FROM unnest($1::text[]) k(kind)
+         CROSS JOIN LATERAL (SELECT id FROM durable_work
+             WHERE kind = k.kind AND state IN ('pending', 'claimed')
+               AND expires_at IS NOT NULL AND expires_at <= NOW()
+             ORDER BY expires_at LIMIT 1) expired),
+     EXISTS (SELECT 1 FROM unnest($1::text[]) k(kind)
+         CROSS JOIN LATERAL (SELECT id FROM durable_work
+             WHERE kind = k.kind AND state = 'pending' AND not_before <= NOW()
+               AND (expires_at IS NULL OR expires_at > NOW())
+             ORDER BY not_before LIMIT 1) due)
+     OR EXISTS (SELECT 1 FROM unnest($1::text[]) k(kind)
+         CROSS JOIN LATERAL (SELECT id FROM durable_work
+             WHERE kind = k.kind AND state = 'claimed' AND lease_until <= NOW()
+               AND (expires_at IS NULL OR expires_at > NOW())
+             ORDER BY lease_until LIMIT 1) lapsed)";
 
 /// The work a claim takes. Each kind gives its first `limit` unlocked items
 /// from the due and the lease indexes, locked as they are read, so the read
@@ -202,7 +217,7 @@ const HAS_DUE_SQL: &str = "SELECT EXISTS (SELECT 1 FROM durable_work
 /// Each statement commits on its own: a sweep only ends work that is already
 /// over, so it needs nothing in common with the claim that follows it.
 async fn claim(
-    pool: &PgPool,
+    conn: &mut PgConnection,
     kinds: &[WorkKind],
     worker: &str,
     limit: u32,
@@ -213,25 +228,28 @@ async fn claim(
     kinds.sort_unstable();
     kinds.dedup();
     let storage = |e: sqlx::Error| SidError::Storage(format!("claim work: {e}"));
-    let sweep: bool = sqlx::query_scalar(SWEEP_DUE_SQL)
+    let (sweep, claimable): (bool, bool) = sqlx::query_as(SCAN_SQL)
         .bind(&kinds)
-        .fetch_one(pool)
+        .fetch_one(&mut *conn)
         .await
         .map_err(storage)?;
     if sweep {
         // Past its validity: expired, never attempted again.
         sqlx::query(EXPIRE_SQL)
             .bind(&kinds)
-            .execute(pool)
+            .execute(&mut *conn)
             .await
             .map_err(storage)?;
+    }
+    if !claimable {
+        return Ok(Vec::new());
     }
     let rows = sqlx::query(CLAIM_SQL)
         .bind(&kinds)
         .bind(worker)
         .bind(lease.as_secs_f64())
         .bind(i64::from(limit))
-        .fetch_all(pool)
+        .fetch_all(&mut *conn)
         .await
         .map_err(storage)?;
     rows.iter()
@@ -371,6 +389,7 @@ const FAIL_SQL: &str = "WITH failed AS (
                           WHEN $10::timestamptz IS NULL OR attempts >= max_attempts
                           THEN 'failed' ELSE 'pending' END,
              not_before = COALESCE($10, not_before), last_error = $9, ambiguous = $11,
+             payload = COALESCE($13::bytea, payload),
              lease_owner = NULL, lease_until = NULL, updated_at = NOW()
          WHERE id = $7 AND generation = $8 AND state = 'claimed'
          RETURNING state),
@@ -398,10 +417,31 @@ async fn fail(
         .bind(failure.retry_at.pg())
         .bind(failure.ambiguous)
         .bind(failure.cancelled)
+        .bind(&failure.progress)
         .fetch_one(pool)
         .await
         .and_then(|row| row.try_get::<bool, _>(0))
         .map_err(|e| SidError::Storage(format!("fail work: {e}")))
+}
+
+async fn record_plan(
+    pool: &PgPool,
+    id: WorkId,
+    generation: i64,
+    payload: &[u8],
+) -> SidResult<bool> {
+    let recorded = sqlx::query(
+        "UPDATE durable_work SET payload = $3, updated_at = NOW()
+         WHERE id = $1 AND generation = $2 AND state = 'claimed'",
+    )
+    .bind(id.0)
+    .bind(generation)
+    .bind(payload)
+    .execute(pool)
+    .await
+    .map_err(|e| SidError::Storage(format!("record a work plan: {e}")))?
+    .rows_affected();
+    Ok(recorded == 1)
 }
 
 async fn get(pool: &PgPool, id: WorkId) -> SidResult<Option<WorkRecord>> {
@@ -604,7 +644,12 @@ macro_rules! work_store_over_pool {
                 limit: u32,
                 lease: std::time::Duration,
             ) -> SidResult<Vec<ClaimedWork>> {
-                claim(&self.pool, kinds, worker, limit, lease).await
+                let mut conn = self
+                    .pool
+                    .acquire()
+                    .await
+                    .map_err(|e| SidError::Storage(format!("claim work: {e}")))?;
+                claim(&mut conn, kinds, worker, limit, lease).await
             }
 
             async fn complete_work(
@@ -637,6 +682,15 @@ macro_rules! work_store_over_pool {
                 failure: &WorkFailure,
             ) -> SidResult<bool> {
                 fail(&self.pool, id, generation, failure).await
+            }
+
+            async fn record_work_plan(
+                &self,
+                id: WorkId,
+                generation: i64,
+                payload: &[u8],
+            ) -> SidResult<bool> {
+                record_plan(&self.pool, id, generation, payload).await
             }
 
             async fn get_work(&self, id: WorkId) -> SidResult<Option<WorkRecord>> {
@@ -686,12 +740,21 @@ macro_rules! work_store_over_pool {
             async fn purge_ended_work(
                 &self,
                 kind: &WorkKind,
+                ended: EndedWork,
                 before: jiff::Timestamp,
             ) -> SidResult<u64> {
-                sqlx::query(
-                    "DELETE FROM durable_work
-                     WHERE kind = $1 AND state NOT IN ('pending', 'claimed') AND updated_at < $2",
-                )
+                sqlx::query(match ended {
+                    EndedWork::AllButFailed => {
+                        "DELETE FROM durable_work
+                         WHERE kind = $1 AND updated_at < $2
+                           AND state IN ('completed', 'expired', 'cancelled')"
+                    }
+                    EndedWork::Any => {
+                        "DELETE FROM durable_work
+                         WHERE kind = $1 AND updated_at < $2
+                           AND state NOT IN ('pending', 'claimed')"
+                    }
+                })
                 .bind(kind.as_str())
                 .bind(before.pg())
                 .execute(&self.pool)

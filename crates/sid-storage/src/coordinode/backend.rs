@@ -2376,6 +2376,15 @@ impl StorageBackend for CoordinodeBackend {
         CoordinodeBackend::revoke_machine_credential(self, machine_user_id, kid, ctx).await
     }
 
+    async fn expire_machine_credential(
+        &self,
+        kid: &str,
+        now: Timestamp,
+        ctx: MutationContext,
+    ) -> Result<bool> {
+        CoordinodeBackend::expire_machine_credential(self, kid, now, ctx).await
+    }
+
     async fn list_machine_credentials_by_user(
         &self,
         id: MachineUserId,

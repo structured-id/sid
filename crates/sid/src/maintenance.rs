@@ -226,6 +226,23 @@ impl Maintenance {
                 })
             }),
         ));
+        // Facts every destination accepted. Idempotent, so no job lock.
+        jobs.push(Job::shared(
+            "relayed_fact_purge",
+            hour,
+            FirstRun::AfterInterval,
+            with(|s| {
+                Box::pin(async move {
+                    match sid_authn::event_relay::purge_relayed_facts(s.as_ref(), Timestamp::now())
+                        .await
+                    {
+                        Ok(0) => {}
+                        Ok(n) => info!("Dropped {n} relayed facts"),
+                        Err(e) => warn!("relayed fact purge failed: {e}"),
+                    }
+                })
+            }),
+        ));
         jobs.push(Job::exclusive(
             "pat_auto_revoke",
             hour,
@@ -778,9 +795,10 @@ fn credential_alert_id(alert: &str) -> String {
 }
 
 /// One scan of machine credentials expiring within the alert window at
-/// `now`. Each alert is relayed as durable work whose id follows from the
-/// credential (and the day count), so an expiry is announced once and each
-/// day's warning once. Returns how many credentials it alerted about.
+/// `now`. An expiry is recorded on the credential in the transaction that owes
+/// its event, so it is announced once however late the scan runs. A warning's
+/// id follows from the credential and the day count, so each day warns once.
+/// Returns how many credentials it alerted about.
 pub async fn alert_credential_expiry(
     storage: &dyn StorageBackend,
     source: &str,
@@ -799,7 +817,7 @@ pub async fn alert_credential_expiry(
         let Some(exp) = cred.expires_at else {
             continue;
         };
-        let event = if exp <= now {
+        let relayed = if exp <= now {
             warn!(
                 kid = %cred.kid,
                 machine_user_id = %cred.machine_user_id,
@@ -813,7 +831,15 @@ pub async fn alert_credential_expiry(
                     "expired_at": exp.to_string(),
                 }));
             event.id = credential_alert_id(&format!("expired:{}", cred.kid));
-            event
+            let ctx = sid_core::models::MutationContext::from(AuditEntry::system(
+                "machine_user.credential.expire",
+                format!("{}:{}", cred.machine_user_id, cred.kid),
+            ))
+            .with_work(event.relay());
+            storage
+                .expire_machine_credential(&cred.kid, now, ctx)
+                .await
+                .map(|_| ())
         } else {
             let days_left = exp.duration_since(now).as_secs() / 86_400;
             info!(
@@ -831,9 +857,9 @@ pub async fn alert_credential_expiry(
                     "days_left": days_left,
                 }));
             event.id = credential_alert_id(&format!("expiring:{}:{days_left}", cred.kid));
-            event
+            sid_authn::event_relay::relay_observed(storage, &event).await
         };
-        if let Err(e) = sid_authn::event_relay::relay_observed(storage, &event).await {
+        if let Err(e) = relayed {
             warn!("Failed to relay credential expiry event: {}", e);
         }
     }

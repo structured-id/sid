@@ -4,11 +4,11 @@ use crate::recipient_resolver::RecipientResolver;
 use crate::template::TemplateEngine;
 use crate::template_store::{StoredContent, TemplateCustomizations, TemplateStore};
 use jiff::Timestamp;
-use sid_authn::event_relay::{EventFanoutHandler, EventRelayHandler};
+use sid_authn::event_relay::EventRelayHandler;
 use sid_authn::work_runner::{RunnerConfig, WorkRunner};
-use sid_core::models::RequiredReceiver;
 use sid_core::models::WorkState;
 use sid_core::models::event::EventFilter;
+use sid_core::models::{EventHandoff, EventRelay, HandoffState, RequiredReceiver};
 use sid_plugin::InProcessEventBus;
 use sid_plugin::notification::{
     ChannelHealth, DeliveryReceipt, NotificationChannel, RenderedMessage,
@@ -146,6 +146,7 @@ async fn settle(
                     retry_at: Some(Timestamp::now()),
                     on_dead: None,
                     cancelled: false,
+                    progress: None,
                 },
             )
             .await
@@ -912,13 +913,13 @@ async fn test_runner_delivers_and_alerts_dead_letters() {
             standalone(),
         )),
         Arc::new(EventRelayHandler::new(
+            bus.clone(),
             Arc::clone(&store),
             vec![RequiredReceiver {
                 recipient: WorkRecipient::new("audit-sink").unwrap(),
                 event_types: Vec::new(),
             }],
         )),
-        Arc::new(EventFanoutHandler::new(bus.clone(), Arc::clone(&store))),
     ];
     let config = RunnerConfig {
         concurrency: 4,
@@ -947,12 +948,28 @@ async fn test_runner_delivers_and_alerts_dead_letters() {
     assert_eq!(dead_record.state, WorkState::Failed);
     assert_eq!(dead_record.attempts, 1, "a rejected delivery was retried");
     assert_eq!(alert.data["work_id"], dead_record.id.to_string());
-    let owed = store
-        .get_work(alert.delivery_id(&WorkRecipient::new("audit-sink").unwrap()))
+    // The in-process bus keeps no addressed work, so the handoff to the
+    // required receiver ends refused, on record, beside the published history.
+    let relayed = store
+        .export_work()
         .await
         .unwrap()
-        .expect("the alert was not owed to the required receiver");
-    assert_eq!(owed.state, WorkState::Pending);
+        .into_iter()
+        .find(|w| w.record.id == alert.relay_id())
+        .expect("the alert is relayed by its own item");
+    assert_eq!(relayed.record.state, WorkState::Failed);
+    let plan = serde_json::from_slice::<EventRelay>(&relayed.payload)
+        .unwrap()
+        .plan
+        .expect("the alert's destinations were fixed");
+    assert_eq!(plan.history, HandoffState::Accepted);
+    assert_eq!(
+        plan.receivers,
+        [EventHandoff {
+            recipient: WorkRecipient::new("audit-sink").unwrap(),
+            state: HandoffState::Refused,
+        }]
+    );
 
     let sent_record = store
         .get_work(delivery_job_id(&event, "security_alert", "email"))
@@ -1031,12 +1048,26 @@ impl WorkStore for SlowStore {
         self.inner.fail_work(id, generation, failure).await
     }
 
+    async fn record_work_plan(
+        &self,
+        id: WorkId,
+        generation: i64,
+        payload: &[u8],
+    ) -> sid_core::Result<bool> {
+        self.inner.record_work_plan(id, generation, payload).await
+    }
+
     async fn get_work(&self, id: WorkId) -> sid_core::Result<Option<sid_core::models::WorkRecord>> {
         self.inner.get_work(id).await
     }
 
-    async fn purge_ended_work(&self, kind: &WorkKind, before: Timestamp) -> sid_core::Result<u64> {
-        self.inner.purge_ended_work(kind, before).await
+    async fn purge_ended_work(
+        &self,
+        kind: &WorkKind,
+        ended: sid_core::models::EndedWork,
+        before: Timestamp,
+    ) -> sid_core::Result<u64> {
+        self.inner.purge_ended_work(kind, ended, before).await
     }
 
     async fn list_failed_work(

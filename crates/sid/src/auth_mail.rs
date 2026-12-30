@@ -23,8 +23,8 @@ use sid_authn::otp::OTP_EMAIL_KIND;
 use sid_authn::password_reset::{PasswordResetError, PasswordResetService};
 use sid_authn::work_runner::{RetrySchedule, WorkHandler, WorkOutcome};
 use sid_core::models::{
-    ClaimedWork, MAGIC_LINK_EMAIL_KIND, NewWork, PASSWORD_RESET_EMAIL_KIND, ResetSessionId,
-    WorkKind,
+    ClaimedWork, EndedWork, MAGIC_LINK_EMAIL_KIND, NewWork, PASSWORD_RESET_EMAIL_KIND,
+    ResetSessionId, WorkKind,
 };
 
 /// How long an ended authentication mail keeps its record (its outcome, a
@@ -47,7 +47,9 @@ pub async fn purge_ended_mail(
         PASSWORD_RESET_EMAIL_KIND,
     ] {
         let kind = WorkKind::new(kind).expect("the mail kinds are valid");
-        dropped += store.purge_ended_work(&kind, before).await?;
+        dropped += store
+            .purge_ended_work(&kind, EndedWork::Any, before)
+            .await?;
     }
     Ok(dropped)
 }

@@ -44,6 +44,7 @@ async fn fail_attempt(storage: &SqliteBackend, id: WorkId, error: String, ambigu
         retry_at: None,
         on_dead: None,
         cancelled: false,
+        progress: None,
     };
     assert!(
         storage
@@ -367,6 +368,7 @@ async fn test_only_a_failed_delivery_of_an_administered_kind_is_replayed() {
         retry_at: None,
         on_dead: None,
         cancelled: false,
+        progress: None,
     };
     assert!(
         storage

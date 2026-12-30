@@ -524,33 +524,29 @@ impl EventBus for CutBeforeHistory {
     }
 }
 
-/// The producer's relay, fan-out and delivery handlers over `store`, with
-/// the history published on `history` and the work handed to `work`.
+/// The producer's relay over `store` onto `bus`, owing each fact to
+/// `required`.
 fn producer_handlers(
     store: &Arc<PgWorkStore>,
-    history: Arc<dyn EventBus>,
-    work: Arc<dyn EventBus>,
+    bus: Arc<dyn EventBus>,
+    required: WorkRecipient,
 ) -> Vec<Arc<dyn sid_authn::work_runner::WorkHandler>> {
-    use sid_authn::event_relay::{EventDeliveryHandler, EventFanoutHandler, EventRelayHandler};
-    let owed: Arc<dyn WorkStore> = store.clone();
-    vec![
-        Arc::new(EventRelayHandler::new(
-            owed.clone(),
-            vec![sid_core::models::event::RequiredReceiver {
-                recipient: receiver(),
-                event_types: Vec::new(),
-            }],
-        )),
-        Arc::new(EventFanoutHandler::new(history, owed)),
-        Arc::new(EventDeliveryHandler::new(work)),
-    ]
+    vec![Arc::new(sid_authn::event_relay::EventRelayHandler::new(
+        bus,
+        store.clone(),
+        vec![sid_core::models::event::RequiredReceiver {
+            recipient: required,
+            event_types: Vec::new(),
+        }],
+    ))]
 }
 
 /// A producer cut between handing a fact's addressed work to the broker and
 /// publishing its history (the process gone, its claim left to lapse)
-/// resumes the same obligations from PostgreSQL after a restart: the
-/// history is published once, the addressed work is the one already handed
-/// over (not owed or delivered again), and notify accepts the fact once.
+/// resumes the same plan from PostgreSQL after a restart, whatever receivers
+/// it is configured with by then: the history is published once, the handoff
+/// it repeats is the one the broker already holds, and notify accepts the
+/// fact once.
 #[tokio::test]
 async fn test_a_producer_cut_before_history_resumes_the_same_obligations() {
     let (store, schema) = isolated_store().await;
@@ -558,23 +554,26 @@ async fn test_a_producer_cut_before_history_resumes_the_same_obligations() {
     let bus = Arc::new(bus);
     let event = Event::new("sid-test", event_types::SECURITY_BRUTE_FORCE);
     store.enqueue_work(&event.relay()).await.unwrap();
-    let fanout = event.fanout(&[receiver()]).id;
-    let delivery = event.delivery_id(&receiver());
 
     // The first producer hands the work over and hangs on the history.
     let cut = runner(
         &store,
         "producer-1",
-        producer_handlers(&store, Arc::new(CutBeforeHistory(bus.clone())), bus.clone()),
+        producer_handlers(&store, Arc::new(CutBeforeHistory(bus.clone())), receiver()),
     );
     let crashed = tokio::spawn(cut.run(std::future::pending()));
-    record_when(&store, delivery, Duration::from_secs(10), |r| {
-        r.state == WorkState::Completed
-    })
-    .await;
-    assert_eq!(stored(&t.work_stream()).await, 1);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while stored(&t.work_stream()).await == 0 {
+        assert!(tokio::time::Instant::now() < deadline, "never handed over");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     assert_eq!(
-        store.get_work(fanout).await.unwrap().unwrap().state,
+        store
+            .get_work(event.relay_id())
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
         WorkState::Claimed
     );
     // The process dies: its attempt and its claim are abandoned as they are.
@@ -582,48 +581,40 @@ async fn test_a_producer_cut_before_history_resumes_the_same_obligations() {
     let _ = crashed.await;
     assert_eq!(stored(&t.history_stream()).await, 0);
 
-    // A restarted producer takes the lapsed plan over.
+    // A producer restarted under another configuration takes it over.
     let resumed = runner(
         &store,
         "producer-2",
-        producer_handlers(&store, bus.clone(), bus.clone()),
+        producer_handlers(
+            &store,
+            bus.clone(),
+            WorkRecipient::new("added-later").unwrap(),
+        ),
     );
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let running = tokio::spawn(resumed.run(async move {
         let _ = stopped.await;
     }));
-    let plan = record_when(&store, fanout, Duration::from_secs(15), |r| {
+    let relayed = record_when(&store, event.relay_id(), Duration::from_secs(15), |r| {
         r.state == WorkState::Completed
     })
     .await;
     stop.send(()).unwrap();
     running.await.unwrap();
-    assert_eq!(plan.attempts, 2, "the plan ran other than once more");
+    assert_eq!(relayed.attempts, 2, "the relay ran other than once more");
     assert_eq!(
         stored(&t.history_stream()).await,
         1,
         "history not published once"
     );
-    let handed = store.get_work(delivery).await.unwrap().unwrap();
-    assert_eq!(handed.attempts, 1, "the handed-over work was handed again");
-    assert_eq!(
-        count_kind(&store, sid_core::models::EVENT_DELIVERY_KIND).await,
-        1
-    );
-    assert_eq!(
-        store
-            .get_work(event.relay_id())
-            .await
-            .unwrap()
-            .unwrap()
-            .attempts,
-        1,
-        "the relay ran again"
-    );
     assert_eq!(
         stored(&t.work_stream()).await,
         1,
-        "the work was handed twice"
+        "the work was handed twice, or to the receiver added later"
+    );
+    assert_eq!(
+        count_kind(&store, sid_core::models::EVENT_RELAY_KIND).await,
+        1
     );
 
     // Notify accepts the fact once and settles it.
@@ -763,6 +754,7 @@ async fn test_a_terminal_outcome_after_handoff_is_not_revived() {
                     retry_at: Some(jiff::Timestamp::now() - jiff::SignedDuration::from_mins(1)),
                     on_dead: None,
                     cancelled: false,
+                    progress: None,
                 },
             )
             .await

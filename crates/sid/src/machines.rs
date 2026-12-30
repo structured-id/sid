@@ -668,7 +668,10 @@ impl Machines {
                 .await?
                 .filter(|c| c.machine_user_id == mu_id)
                 .ok_or_else(|| MachineError::CredentialNotFound(req.kid.clone()))?;
-            if old_cred.status != DomainCredentialStatus::Active {
+            if !matches!(
+                old_cred.status,
+                DomainCredentialStatus::Active | DomainCredentialStatus::Expired
+            ) {
                 return Err(MachineError::CredentialState {
                     kid: req.kid.clone(),
                     state: old_cred.status.as_str(),
@@ -691,7 +694,7 @@ impl Machines {
             new_cred.expires_at = optional_timestamp(&req.expires_at)?;
 
             // The old credential enters its grace period and the new one is
-            // stored in one step, only if the old one is still active. The
+            // stored in one step, only if the old one can still rotate. The
             // grace ends, at the latest, ROTATION_GRACE_PERIOD_HOURS from now.
             let grace_until = jiff::Timestamp::now()
                 + jiff::SignedDuration::from_hours(i64::from(

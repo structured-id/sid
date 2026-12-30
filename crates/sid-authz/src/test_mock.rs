@@ -119,6 +119,9 @@ impl sid_plugin::WorkStore for MockStorage {
     async fn fail_work(&self, _: WorkId, _: i64, _: &WorkFailure) -> Result<bool> {
         unimplemented!()
     }
+    async fn record_work_plan(&self, _: WorkId, _: i64, _: &[u8]) -> Result<bool> {
+        unimplemented!()
+    }
     async fn get_work(&self, _: WorkId) -> Result<Option<WorkRecord>> {
         unimplemented!()
     }
@@ -143,7 +146,12 @@ impl sid_plugin::WorkStore for MockStorage {
     async fn import_work(&self, _: &WorkSnapshot) -> Result<bool> {
         unimplemented!()
     }
-    async fn purge_ended_work(&self, _: &WorkKind, _: jiff::Timestamp) -> Result<u64> {
+    async fn purge_ended_work(
+        &self,
+        _: &WorkKind,
+        _: sid_core::models::EndedWork,
+        _: jiff::Timestamp,
+    ) -> Result<u64> {
         unimplemented!()
     }
 }
@@ -2470,6 +2478,14 @@ impl sid_plugin::StorageBackend for MockStorage {
         &self,
         _: MachineUserId,
         _: &str,
+        _audit: MutationContext,
+    ) -> Result<bool> {
+        unimplemented!()
+    }
+    async fn expire_machine_credential(
+        &self,
+        _: &str,
+        _: jiff::Timestamp,
         _audit: MutationContext,
     ) -> Result<bool> {
         unimplemented!()

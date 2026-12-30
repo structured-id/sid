@@ -10,8 +10,8 @@
 use async_trait::async_trait;
 use sid_core::Result;
 use sid_core::models::{
-    ClaimedWork, FailedWorkCursor, NewWork, WorkCompletion, WorkFailure, WorkId, WorkKind,
-    WorkRecord, WorkReplay, WorkSnapshot, WorkState,
+    ClaimedWork, EndedWork, FailedWorkCursor, NewWork, WorkCompletion, WorkFailure, WorkId,
+    WorkKind, WorkRecord, WorkReplay, WorkSnapshot, WorkState,
 };
 
 #[async_trait]
@@ -88,9 +88,16 @@ pub trait WorkStore: Send + Sync {
     /// Record a failed attempt: the work is due again at `failure.retry_at`,
     /// or failed (dead-letter) when that is `None` or no attempts remain, in
     /// which case `failure.on_dead` is enqueued in the same transaction.
-    /// Returns `false`, writing nothing, when `generation` is no longer the
-    /// current claim.
+    /// `failure.progress`, when given, becomes the payload in the same write,
+    /// whatever state the work ends in. Returns `false`, writing nothing,
+    /// when `generation` is no longer the current claim.
     async fn fail_work(&self, id: WorkId, generation: i64, failure: &WorkFailure) -> Result<bool>;
+
+    /// Replace the payload of claimed work before its effect starts: a plan
+    /// the attempt fixed, which every later attempt must follow. The claim,
+    /// its lease and the work's identity stay. Returns `false`, writing
+    /// nothing, when `generation` is no longer the current claim.
+    async fn record_work_plan(&self, id: WorkId, generation: i64, payload: &[u8]) -> Result<bool>;
 
     /// The stored record of a piece of work.
     async fn get_work(&self, id: WorkId) -> Result<Option<WorkRecord>>;
@@ -112,11 +119,15 @@ pub trait WorkStore: Send + Sync {
     /// within its validity changes; the caller is the one authorized to ask.
     async fn replay_failed_work(&self, id: WorkId, kind: &WorkKind) -> Result<WorkReplay>;
 
-    /// Drop work of `kind` that ended (completed, failed, expired or
-    /// cancelled) before `before`; open work is never touched. Its kind's
-    /// owner decides when an ended item is no longer needed. Returns how
-    /// many were dropped.
-    async fn purge_ended_work(&self, kind: &WorkKind, before: jiff::Timestamp) -> Result<u64>;
+    /// Drop work of `kind` that ended, in an outcome `ended` covers, before
+    /// `before`; open work is never touched. Its kind's owner decides when an
+    /// ended item is no longer needed. Returns how many were dropped.
+    async fn purge_ended_work(
+        &self,
+        kind: &WorkKind,
+        ended: EndedWork,
+        before: jiff::Timestamp,
+    ) -> Result<u64>;
 
     /// Whether any work of `kind` is stored, in any state, until it is purged.
     /// The default reads every item; a backend that can ask for one answers

@@ -129,6 +129,7 @@ async fn the_hosts_answer_settles_the_work_like_the_servers() {
             WorkOutcome::Retry(_) => "retry",
             WorkOutcome::Done(_) | WorkOutcome::DoneWith { .. } => "done",
             WorkOutcome::Cancelled(_) => "cancelled",
+            WorkOutcome::Partial { .. } => "partial",
         };
         assert_eq!(got, expected);
     }

@@ -676,12 +676,9 @@ async fn test_a_dead_logout_owes_the_installation_its_dead_letter_fact() {
         vec![
             Arc::new(sender.handler) as Arc<dyn WorkHandler>,
             Arc::new(sid_authn::event_relay::EventRelayHandler::new(
-                storage.clone(),
-                Vec::new(),
-            )),
-            Arc::new(sid_authn::event_relay::EventFanoutHandler::new(
                 bus.clone(),
                 storage.clone(),
+                Vec::new(),
             )),
         ],
         RunnerConfig {

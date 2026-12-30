@@ -101,6 +101,16 @@ impl WorkState {
     }
 }
 
+/// Which ended work of a kind its owner lets go.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EndedWork {
+    /// Whatever its outcome: a failure is of no use to anyone by then.
+    Any,
+    /// Completed, expired or cancelled. Failed work stays: it is the only
+    /// record of an obligation nobody has met, and may be replayed.
+    AllButFailed,
+}
+
 /// Work to enqueue with a state change. Serializable so a change prepared
 /// now and committed later (a code's spend kept with its pending sign-in)
 /// owes the same work, under the same id, whenever it commits.
@@ -186,6 +196,10 @@ pub struct WorkFailure {
     /// cancelled with `error` as the reason, whatever `retry_at` says, and
     /// raises no dead-letter alert.
     pub cancelled: bool,
+    /// What the attempt achieved of work with several independent parts: the
+    /// payload the next attempt, a replay included, is given instead of the
+    /// one this attempt had. `None` leaves the payload as it is.
+    pub progress: Option<Vec<u8>>,
 }
 
 /// Stored record of a piece of work.

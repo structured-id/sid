@@ -158,6 +158,11 @@ pub enum EventBusError {
     #[error("publish failed: {0}")]
     PublishFailed(String),
 
+    /// The event was sent and its acknowledgement never came: the bus may
+    /// hold it. Sending it again under the same id is safe.
+    #[error("publish not acknowledged: {0}")]
+    Unacknowledged(String),
+
     #[error("subscribe failed: {0}")]
     SubscribeFailed(String),
 

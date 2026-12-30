@@ -229,6 +229,31 @@ async fn an_installation_that_addressed_work_keeps_its_durable_bus() {
     assert!(refused.contains("durable bus"), "{refused}");
 }
 
+/// A fact owed to a receiver is one item with the history publication, so
+/// what shows that facts were addressed is the store's mark: without it the
+/// switch would strand facts still waiting in the durable bus.
+#[tokio::test]
+async fn an_installation_that_owed_facts_keeps_its_durable_bus() {
+    use sid_core::models::event::{Event, addressed_events_mark, event_types};
+    use sid_plugin::WorkStore;
+    let store = sid_storage::sqlite::SqliteBackend::new_in_memory()
+        .await
+        .unwrap();
+    store
+        .enqueue_work(&Event::new("test", event_types::SESSION_REVOKED).relay())
+        .await
+        .unwrap();
+    refuse_addressed_history(&store)
+        .await
+        .expect("a fact owed to the history alone addresses nobody");
+    store.enqueue_work(&addressed_events_mark()).await.unwrap();
+    let refused = refuse_addressed_history(&store)
+        .await
+        .expect_err("facts were addressed to receivers")
+        .to_string();
+    assert!(refused.contains("durable bus"), "{refused}");
+}
+
 /// Every server over one SQLite file holds its bus lock: shared on a durable
 /// bus, so several may run together, exclusive with the in-process bus, so it
 /// runs beside no other process whatever bus that one uses (a rolling switch

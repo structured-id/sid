@@ -115,23 +115,24 @@ fn test_delivery_work_is_per_event_and_receiver() {
     assert_eq!(back.event.id, event.id);
 }
 
-/// A plan is one per fact whatever receivers it names, so the store keeps
-/// the first written; it carries the event and the receivers it was given.
+/// A relay as committed has no plan; one with a plan reads back whole, and a
+/// plan without receivers stays apart from no plan.
 #[test]
-fn test_fanout_plan_is_one_per_fact() {
+fn test_a_relay_keeps_its_plan_apart_from_none() {
     let event = Event::new("src", event_types::USER_CREATED);
-    let first = event.fanout(&[recipient("sid-notify")]);
-    let other = event.fanout(&[recipient("audit-sink")]);
-    assert_eq!(first.kind.as_str(), EVENT_FANOUT_KIND);
-    assert_eq!(first.id, other.id, "the plan id follows the receivers");
-    assert_ne!(first.id, event.relay().id);
-    assert_ne!(
-        first.id,
-        Event::new("src", event_types::USER_CREATED).fanout(&[]).id
-    );
-    let plan: EventFanout = serde_json::from_slice(&first.payload).unwrap();
-    assert_eq!(plan.event.id, event.id);
-    assert_eq!(plan.receivers, [recipient("sid-notify")]);
+    let committed: EventRelay = serde_json::from_slice(&event.relay().payload).unwrap();
+    assert_eq!(committed.plan, None);
+    for receivers in [vec![], vec![recipient("sid-notify")]] {
+        let planned = EventRelay {
+            event: event.clone(),
+            plan: Some(EventPlan::owing(receivers.clone())),
+        };
+        let back: EventRelay =
+            serde_json::from_slice(&serde_json::to_vec(&planned).unwrap()).unwrap();
+        assert_eq!(back.event.id, event.id);
+        assert_eq!(back.plan, planned.plan);
+        assert_eq!(back.plan.unwrap().states().count(), receivers.len() + 1);
+    }
 }
 
 /// A receiver name is a transport address token; anything that could widen

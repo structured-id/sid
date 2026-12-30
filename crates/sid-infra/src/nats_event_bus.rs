@@ -8,6 +8,7 @@
 //!
 //! Connects to an embedded or external NATS server.
 
+use async_nats::jetstream::context::PublishErrorKind;
 use async_nats::jetstream::{self, Context as JsContext};
 use async_trait::async_trait;
 use sid_core::models::WorkId;
@@ -188,7 +189,13 @@ impl NatsEventBus {
             .await
             .map_err(|e| EventBusError::PublishFailed(format!("publish: {e}")))?
             .await
-            .map_err(|e| EventBusError::PublishFailed(format!("ack: {e}")))?;
+            .map_err(|e| match e.kind() {
+                // No answer came: the stream may have stored the message.
+                PublishErrorKind::TimedOut | PublishErrorKind::BrokenPipe => {
+                    EventBusError::Unacknowledged(e.to_string())
+                }
+                _ => EventBusError::PublishFailed(format!("ack: {e}")),
+            })?;
         Ok(())
     }
 
