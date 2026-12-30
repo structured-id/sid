@@ -10,7 +10,7 @@ use sid_authn::caller::Caller;
 use sid_authn::challenge_store::ChallengeStore;
 use sid_authn::credential_enrollment::EnrollmentError;
 use sid_authn::login_policy::LoginPolicySource;
-use sid_authn::second_factor::pending::RegistrationCompletion;
+use sid_authn::second_factor::pending::{RegistrationCompletion, RegistrationStart};
 use sid_authn::sign_in_delivery::{CeremonyClient, SignedIn};
 use sid_authn::sign_in_security::SignInRefusal;
 use sid_authn::webauthn::{
@@ -332,23 +332,19 @@ impl Passkeys {
         pending: &Session,
     ) -> Result<WebAuthnRegistrationStartResponse, PasskeyError> {
         self.relying_party()?;
-        if !sign_in.may_register_passkey(login_policy, pending).await? {
-            // A proof that no longer holds (a kept factor revoked) is refused
-            // as such, not as a registration the sign-in does not owe.
-            sign_in.proofs_hold(pending).await?;
-            // Its own passkey is stored already and the answer was lost: the
-            // step that remains is named, as a repeated Finish names it.
-            if let Some(unmet) = sign_in
-                .owed_after_registration(login_policy, pending)
-                .await?
-            {
+        let step = sign_in.registration_start(login_policy, pending).await?;
+        // A password replaced since the first factor, or a factor kept for
+        // the context and revoked since, binds nothing, and is refused as
+        // such whatever the step.
+        sign_in.proofs_hold(pending).await?;
+        match step {
+            RegistrationStart::Register => {}
+            // Named as a repeated Finish names it.
+            RegistrationStart::StepUpOwed(unmet) => {
                 return Err(SignInError::Rules(SignInRefusal::StepUp(unmet)).into());
             }
-            return Err(PasskeyError::RegistrationNotOwed);
+            RegistrationStart::NotOwed => return Err(PasskeyError::RegistrationNotOwed),
         }
-        // A password replaced since the first factor, or a factor kept for
-        // the context and revoked since, binds nothing.
-        sign_in.proofs_hold(pending).await?;
         let result = self
             .creation_options(sign_in, pending.profile_id, MutationPurpose::SignIn)
             .await?;

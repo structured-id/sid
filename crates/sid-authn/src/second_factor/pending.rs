@@ -988,21 +988,49 @@ pub async fn may_register_passkey<H: PendingSignInHost>(
     host: &H,
     pending: &Session<H::Owner>,
 ) -> Result<bool, H::Error> {
+    Ok(matches!(
+        judge_registration(host, pending).await?,
+        JudgedRegistration::Owed
+    ))
+}
+
+/// What a pending context's proofs say of the passkey registration, under
+/// the requirements in force.
+enum JudgedRegistration {
+    /// It is the one step left.
+    Owed,
+    /// It is not the next step: the decision on the same reading.
+    NotNext(LoginDecision),
+    /// A kept factor no longer holds: it is verified again first.
+    FactorGone,
+}
+
+/// Judge `pending`'s registration on one reading of the requirements and of
+/// what the context proved.
+async fn judge_registration<H: PendingSignInHost>(
+    host: &H,
+    pending: &Session<H::Owner>,
+) -> Result<JudgedRegistration, H::Error> {
     match host
         .proofs()
         .kept_factor_holds(host.credentials(), pending)
         .await
     {
         Ok(()) => {}
-        Err(PendingError::Fenced) => return Ok(false),
+        Err(PendingError::Fenced) => return Ok(JudgedRegistration::FactorGone),
         Err(e) => return Err(e.into()),
     }
     let requirements = current_requirements(host, pending).await?;
     let (proved, _) = host.proofs().proved(pending).await?;
-    Ok(
-        only_registration_left(&requirements, &proved, Timestamp::now())
-            && owed_step_up_answered(host, pending, &proved).await?,
-    )
+    let now = Timestamp::now();
+    if only_registration_left(&requirements, &proved, now)
+        && owed_step_up_answered(host, pending, &proved).await?
+    {
+        return Ok(JudgedRegistration::Owed);
+    }
+    Ok(JudgedRegistration::NotNext(
+        requirements.decide(&proved, now),
+    ))
 }
 
 /// Whether `pending`'s own registration bound the passkey it named: a
@@ -1021,24 +1049,35 @@ where
         .await?)
 }
 
-/// The step-up `pending` still owes once its own registration bound its
-/// passkey, for a context that starts that registration again, its answer
-/// lost. `None` when it registered none itself, or what it proved suffices.
-pub async fn owed_after_registration<H: PendingSignInHost>(
+/// What a pending context that starts a passkey registration is answered.
+pub enum RegistrationStart {
+    /// The registration is owed: it starts.
+    Register,
+    /// Its own registration bound the passkey already, its answer lost: the
+    /// step-up still owed.
+    StepUpOwed(Unmet),
+    /// It owes no registration.
+    NotOwed,
+}
+
+/// Decide what starting a registration means for `pending` now.
+pub async fn registration_start<H: PendingSignInHost>(
     host: &H,
     pending: &Session<H::Owner>,
-) -> Result<Option<Unmet>, H::Error>
+) -> Result<RegistrationStart, H::Error>
 where
     H::Owner: PartialEq + Copy,
 {
-    if !registered_own_passkey(host, pending).await? {
-        return Ok(None);
-    }
-    let requirements = current_requirements(host, pending).await?;
-    let (proved, _) = host.proofs().proved(pending).await?;
-    Ok(match requirements.decide(&proved, Timestamp::now()) {
-        LoginDecision::StepUp(unmet) => Some(unmet),
-        _ => None,
+    Ok(match judge_registration(host, pending).await? {
+        JudgedRegistration::Owed => RegistrationStart::Register,
+        JudgedRegistration::NotNext(LoginDecision::StepUp(unmet))
+            if registered_own_passkey(host, pending).await? =>
+        {
+            RegistrationStart::StepUpOwed(unmet)
+        }
+        JudgedRegistration::NotNext(_) | JudgedRegistration::FactorGone => {
+            RegistrationStart::NotOwed
+        }
     })
 }
 

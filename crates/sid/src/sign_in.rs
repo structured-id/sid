@@ -1571,14 +1571,14 @@ impl SignIn {
         .await
     }
 
-    /// The step-up `pending` still owes once its own registration bound its
-    /// passkey, under the requirements `login_policy` states.
-    pub(crate) async fn owed_after_registration(
+    /// What starting a passkey registration means for `pending` now, under
+    /// the requirements `login_policy` states.
+    pub(crate) async fn registration_start(
         &self,
         login_policy: &dyn sid_authn::login_policy::LoginPolicySource,
         pending: &Session,
-    ) -> Result<Option<sid_authn::login_policy::Unmet>, SignInError> {
-        sid_authn::second_factor::pending::owed_after_registration(
+    ) -> Result<sid_authn::second_factor::pending::RegistrationStart, SignInError> {
+        sid_authn::second_factor::pending::registration_start(
             &self.pending_host(login_policy),
             pending,
         )
