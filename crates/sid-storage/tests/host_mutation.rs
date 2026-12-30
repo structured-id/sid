@@ -174,7 +174,7 @@ impl Holder {
             .unwrap();
         assert_eq!(approved, DisclosureCommit::Committed);
         let address = format!("holder-{tag}@sid.example.com");
-        let reset = PasswordResetSession::new(profile.id, address.clone(), address, tag);
+        let reset = PasswordResetSession::new(profile.id, address.clone(), address, [0xA7; 32]);
         storage
             .create_reset_session(&reset, audit("reset"))
             .await

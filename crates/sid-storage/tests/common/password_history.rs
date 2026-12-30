@@ -414,7 +414,7 @@ pub async fn test_reset_history_is_compare_and_swap(backend: &dyn StorageBackend
         owner,
         "h@sid.example.com".into(),
         "h@sid.example.com".into(),
-        "hash".into(),
+        [0xA7; 32],
     );
     backend
         .create_reset_session(&reset, test_audit())
@@ -517,7 +517,7 @@ pub async fn test_history_write_cutoff_fences_registration_and_reset(backend: &d
         reset_owner,
         "c@sid.example.com".into(),
         "c@sid.example.com".into(),
-        "hash".into(),
+        [0xA7; 32],
     );
     backend
         .create_reset_session(&reset, test_audit())

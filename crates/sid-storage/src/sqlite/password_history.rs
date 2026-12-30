@@ -24,7 +24,7 @@ fn storage(what: &str) -> impl FnOnce(sqlx::Error) -> SidError + '_ {
     move |e| SidError::Storage(format!("password history {what}: {e}"))
 }
 
-fn fixed32(row: &sqlx::sqlite::SqliteRow, column: &str) -> SidResult<[u8; 32]> {
+pub(super) fn fixed32(row: &sqlx::sqlite::SqliteRow, column: &str) -> SidResult<[u8; 32]> {
     col::<Vec<u8>>(row, column)?
         .try_into()
         .map_err(|_| SidError::Storage(format!("column {column}: not 32 bytes")))

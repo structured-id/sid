@@ -157,7 +157,7 @@ async fn requested_reset(
         profile,
         "issued@sid.example.com".into(),
         "issued@sid.example.com".into(),
-        Uuid::now_v7().to_string(),
+        [0xFC; 32],
     );
     reset.sealed_token = b"sealed".to_vec();
     backend

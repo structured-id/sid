@@ -13,7 +13,6 @@ use std::sync::Arc;
 use common::zkpp_client as client;
 use rand::rand_core::UnwrapErr;
 use rand::rngs::SysRng;
-use sha2::{Digest, Sha256};
 use sid_core::models::{AuditEntry, PasswordResetSession, Profile};
 use sid_opaque_ke::{ClientLogin, ClientLoginFinishParameters, CredentialResponse};
 use sid_pake_core::pallas_opaque::PallasCipherSuite;
@@ -139,10 +138,7 @@ async fn sign_in_started(
 /// verification, the replacement's OPAQUE and the completion.
 async fn reset(h: &Harness, profile: &Profile) {
     let token = format!("reset-{}", uuid::Uuid::now_v7().simple());
-    let token_hash: String = Sha256::digest(token.as_bytes())
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
+    let token_hash = sid_authn::password_reset::token_hash(&token);
     let session = PasswordResetSession::new(
         profile.id,
         "race@sid.example.com".into(),

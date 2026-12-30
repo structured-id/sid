@@ -541,7 +541,7 @@ pub async fn test_sign_in_records_move_as_stored(backend: &dyn StorageBackend) {
         profile.id,
         "records@sid.example.com".into(),
         "records@sid.example.com".into(),
-        format!("hash-{}", Uuid::now_v7()),
+        [0xEB; 32],
     );
     reset.status = ResetSessionStatus::Completed;
     reset.verified_at = Some(reset.created_at);

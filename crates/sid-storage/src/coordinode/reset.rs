@@ -11,6 +11,7 @@ use sid_core::models::{
 };
 use sid_core::{Error as SidError, Result as SidResult};
 
+use super::credential::fixed32;
 use super::{
     CoordinodeBackend, Decision, Params, Row, Statements, finalize, get_bytes, get_opt_time,
     get_parsed, get_text, get_time, get_uuid, opt_time, time, uuid,
@@ -28,7 +29,7 @@ fn reset(row: &Row) -> SidResult<PasswordResetSession> {
             .map_err(|e| SidError::Storage(format!("profile_id: {e}")))?,
         email: get_text(row, "email")?,
         destination: get_text(row, "destination")?,
-        token_hash: get_text(row, "token_hash")?,
+        token_hash: fixed32(row, "token_hash")?,
         sealed_token: get_bytes(row, "sealed_token")?,
         status: get_parsed(row, "status")?,
         created_at: get_time(row, "created_at")?,
@@ -106,7 +107,7 @@ impl CoordinodeBackend {
                     )
                     .with("email", Value::String(s.email.clone()))
                     .with("destination", Value::String(s.destination.clone()))
-                    .with("token_hash", Value::String(s.token_hash.clone()))
+                    .with("token_hash", Value::Binary(s.token_hash.to_vec()))
                     .with("sealed_token", Value::Binary(s.sealed_token.clone()))
                     .with("status", Value::String(s.status.as_str().into()))
                     .with("created_at", time(s.created_at))

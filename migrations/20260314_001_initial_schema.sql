@@ -958,15 +958,15 @@ CREATE TABLE password_reset_sessions (
     profile_id uuid NOT NULL,
     email character varying(255) NOT NULL,
     destination text NOT NULL,
-    token_hash character varying(255) NOT NULL,
+    token_hash bytea NOT NULL,
     sealed_token bytea NOT NULL,
     status character varying(20) DEFAULT 'pending'::character varying NOT NULL,
-    shard_downloaded boolean DEFAULT false NOT NULL,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     expires_at timestamp with time zone NOT NULL,
     verified_at timestamp with time zone,
     completed_at timestamp with time zone,
     CONSTRAINT password_reset_sessions_pkey PRIMARY KEY (id),
+    CONSTRAINT password_reset_sessions_token_hash_check CHECK ((octet_length(token_hash) = 32)),
     CONSTRAINT password_reset_sessions_profile_id_fkey FOREIGN KEY (profile_id) REFERENCES profiles(id) ON DELETE CASCADE
 );
 

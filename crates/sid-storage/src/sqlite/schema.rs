@@ -2057,7 +2057,7 @@ CREATE TABLE IF NOT EXISTS password_reset_sessions (
     profile_id      BLOB NOT NULL CHECK (length(profile_id) = 16) REFERENCES profiles(id) ON DELETE CASCADE,
     email           TEXT NOT NULL,
     destination     TEXT NOT NULL,
-    token_hash      TEXT NOT NULL,
+    token_hash      BLOB NOT NULL CHECK (length(token_hash) = 32),
     sealed_token    BLOB NOT NULL,
     status          TEXT NOT NULL CHECK (status IN ('pending', 'verified', 'completed', 'expired')),
     created_at      TEXT NOT NULL,

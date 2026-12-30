@@ -3436,7 +3436,7 @@ async fn test_reset_session_save_get_update() {
         profile.id,
         "reset@sid.example.com".into(),
         "reset@sid.example.com".into(),
-        "sha256hash123".into(),
+        [0xA7; 32],
     );
     backend
         .create_reset_session(&session, audit.clone())

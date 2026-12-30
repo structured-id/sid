@@ -100,7 +100,7 @@ pub struct PasswordResetSession {
     /// the account bound `email`, never another spelling of it.
     pub destination: String,
     /// SHA-256 of the link's token.
-    pub token_hash: String,
+    pub token_hash: [u8; 32],
     /// The token sealed to this session, kept only for its email delivery
     /// and its retries: emptied when the link is verified, gone with the
     /// session.
@@ -120,7 +120,7 @@ impl PasswordResetSession {
         profile_id: ProfileId,
         email: String,
         destination: String,
-        token_hash: String,
+        token_hash: [u8; 32],
     ) -> Self {
         let now = Timestamp::now()
             .round(

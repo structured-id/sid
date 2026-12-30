@@ -535,10 +535,7 @@ async fn password_lifecycle(adapter: &str) {
             profile_id,
             principal.clone(),
             principal.clone(),
-            Sha256::digest(&reset_secret)
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect(),
+            sid_authn::password_reset::token_hash(&reset_secret),
         );
         storage
             .create_reset_session(&reset, AuditEntry::system("test", "reset").into())
