@@ -338,6 +338,7 @@ macro_rules! __storage_conformance {
                 test_add_machine_credential_limit_under_concurrency
                 test_rotate_machine_credential
                 test_revoke_machine_credential_is_scoped
+                test_ended_machine_credential_leaves_its_place
                 test_machine_credential_expiry_is_recorded_once
                 test_machine_users_by_client_and_project
                 test_machine_credentials_listing_and_expiry

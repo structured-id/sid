@@ -281,18 +281,20 @@ impl SqliteBackend {
         // BEGIN IMMEDIATE: the count and the insert are one step.
         let mut tx = self.begin_write().await?;
         if let Some(limit) = active_limit {
-            let held: i64 = sqlx::query_scalar(
+            let usable: i64 = sqlx::query_scalar(
                 "SELECT COUNT(*) FROM machine_user_credentials
-                 WHERE machine_user_id = ? AND status <> 'revoked'",
+                 WHERE machine_user_id = ? AND status IN ('active', 'grace_period')
+                   AND (expires_at IS NULL OR expires_at > ?)",
             )
             .bind(cred.machine_user_id)
+            .bind(fmt_dt(&jiff::Timestamp::now()))
             .fetch_one(&mut *tx)
             .await
             .map_err(|e| SidError::Storage(e.to_string()))?;
             // COUNT(*) is never negative.
-            if held as u64 >= limit {
+            if usable as u64 >= limit {
                 return Err(SidError::ResourceExhausted(format!(
-                    "machine user already holds {limit} unrevoked credentials"
+                    "machine user already holds {limit} usable credentials"
                 )));
             }
         }

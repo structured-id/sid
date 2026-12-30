@@ -8393,18 +8393,20 @@ impl StorageBackend for PostgresBackend {
                 .fetch_optional(&mut *tx)
                 .await
                 .map_err(|e| SidError::Storage(format!("lock machine user: {e}")))?;
-            let (held,): (i64,) = sqlx::query_as(
+            let (usable,): (i64,) = sqlx::query_as(
                 "SELECT COUNT(*) FROM machine_user_credentials
-                 WHERE machine_user_id = $1 AND status <> 'revoked'",
+                 WHERE machine_user_id = $1 AND status IN ('active', 'grace_period')
+                   AND (expires_at IS NULL OR expires_at > $2)",
             )
             .bind(cred.machine_user_id)
+            .bind(Timestamp::now().pg())
             .fetch_one(&mut *tx)
             .await
             .map_err(|e| SidError::Storage(format!("count machine credentials: {e}")))?;
             // COUNT(*) is never negative.
-            if held as u64 >= limit {
+            if usable as u64 >= limit {
                 return Err(SidError::ResourceExhausted(format!(
-                    "machine user already holds {limit} unrevoked credentials"
+                    "machine user already holds {limit} usable credentials"
                 )));
             }
         }

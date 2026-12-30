@@ -2146,10 +2146,9 @@ pub trait StorageBackend:
 
     /// Store a new credential. An existing kid is refused with
     /// `Error::Conflict`. With `active_limit`, a machine user already holding
-    /// that many unrevoked credentials is refused with
-    /// `Error::ResourceExhausted`: an expired one keeps its place until it is
-    /// rotated or revoked. The count and the insert are one step for
-    /// concurrent adds.
+    /// that many credentials that still authenticate (active or in grace, and
+    /// not past their end) is refused with `Error::ResourceExhausted`. The
+    /// count and the insert are one step for concurrent adds.
     async fn add_machine_credential(
         &self,
         cred: &MachineUserCredential,

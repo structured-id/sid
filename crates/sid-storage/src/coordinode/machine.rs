@@ -535,17 +535,17 @@ impl CoordinodeBackend {
                 )));
             }
             if let Some(limit) = active_limit {
-                let held = machine_credentials_where(
+                let usable = machine_credentials_where(
                     tx,
                     "k.machine_user_id = $value",
                     bin(k.machine_user_id.as_bytes()),
                 )?
                 .iter()
-                .filter(|c| c.status != CredentialStatus::Revoked)
+                .filter(|c| c.status.is_usable() && !c.is_expired())
                 .count();
-                if u64::try_from(held).is_ok_and(|n| n >= limit) {
+                if u64::try_from(usable).is_ok_and(|n| n >= limit) {
                     return Err(SidError::ResourceExhausted(format!(
-                        "machine user already holds {limit} unrevoked credentials"
+                        "machine user already holds {limit} usable credentials"
                     )));
                 }
             }

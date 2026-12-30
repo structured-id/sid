@@ -369,9 +369,68 @@ pub async fn test_revoke_machine_credential_is_scoped(backend: &dyn StorageBacke
     );
 }
 
+/// The limit counts the credentials that still authenticate: one past its end
+/// leaves its place, whether or not a scan has recorded the expiry and whether
+/// it ended by itself or with its rotation's grace. Two live ones fill a limit
+/// of two. Bug prevented: an ended credential blocking its replacement.
+pub async fn test_ended_machine_credential_leaves_its_place(backend: &dyn StorageBackend) {
+    let now = Timestamp::now();
+    for ended_by in ["expiry", "recorded expiry", "rotation grace"] {
+        let mu = stored_machine_user(backend).await;
+        let live = secret(&mu);
+        let mut ended = secret(&mu);
+        if ended_by == "rotation grace" {
+            backend
+                .add_machine_credential(&ended, None, test_audit())
+                .await
+                .unwrap();
+            assert!(
+                backend
+                    .rotate_machine_credential(
+                        mu.id,
+                        &ended.kid,
+                        &live,
+                        now - days(1),
+                        test_audit()
+                    )
+                    .await
+                    .unwrap()
+            );
+        } else {
+            ended.expires_at = Some(now - days(1));
+            for c in [&ended, &live] {
+                backend
+                    .add_machine_credential(c, None, test_audit())
+                    .await
+                    .unwrap();
+            }
+        }
+        if ended_by == "recorded expiry" {
+            assert!(
+                backend
+                    .expire_machine_credential(&ended.kid, now, test_audit())
+                    .await
+                    .unwrap()
+            );
+        }
+
+        backend
+            .add_machine_credential(&secret(&mu), Some(2), test_audit())
+            .await
+            .unwrap_or_else(|e| panic!("ended by {ended_by}: {e}"));
+        let refused = backend
+            .add_machine_credential(&secret(&mu), Some(2), test_audit())
+            .await;
+        assert!(
+            matches!(refused, Err(Error::ResourceExhausted(_))),
+            "ended by {ended_by}: {refused:?}"
+        );
+    }
+}
+
 /// An expiry is recorded once, with the work it owes, and only on an active
 /// credential past its end; the scan then no longer lists it. An expired
-/// credential keeps its place under the limit and still rotates or is revoked.
+/// credential still rotates or is revoked.
 pub async fn test_machine_credential_expiry_is_recorded_once(backend: &dyn StorageBackend) {
     use sid_core::models::{AuditEntry, MutationContext, NewWork, WorkKind};
     let mu = stored_machine_user(backend).await;
@@ -435,13 +494,6 @@ pub async fn test_machine_credential_expiry_is_recorded_once(backend: &dyn Stora
         "a recorded expiry is still scanned"
     );
 
-    let refused = backend
-        .add_machine_credential(&secret(&mu), Some(3), test_audit())
-        .await;
-    assert!(
-        matches!(refused, Err(Error::ResourceExhausted(_))),
-        "{refused:?}"
-    );
     assert!(
         backend
             .rotate_machine_credential(

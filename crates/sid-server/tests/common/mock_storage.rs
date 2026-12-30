@@ -6966,15 +6966,14 @@ impl StorageBackend for MockStorage {
                 "machine credential already exists".into(),
             ));
         }
-        let held = inner
+        let usable = inner
             .machine_credentials
             .iter()
             .filter(|c| {
-                c.machine_user_id == cred.machine_user_id
-                    && c.status != sid_core::models::CredentialStatus::Revoked
+                c.machine_user_id == cred.machine_user_id && c.status.is_usable() && !c.is_expired()
             })
             .count() as u64;
-        if active_limit.is_some_and(|limit| held >= limit) {
+        if active_limit.is_some_and(|limit| usable >= limit) {
             return Err(sid_core::Error::ResourceExhausted(
                 "too many machine credentials".into(),
             ));
