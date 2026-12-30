@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.142](https://github.com/structured-id/sid/compare/v0.2.141...v0.2.142) - 2026-12-30
+
+### Fixed
+
+- *(ui)* ship pages that read typed event and site ids ([#1360](https://github.com/structured-id/sid/pull/1360))
+
+### Other
+
+- *(federation)* type site and anomaly event ids ([#1355](https://github.com/structured-id/sid/pull/1355))
+- update Cargo.lock dependencies
+- update Cargo.toml dependencies
+
 ## [0.2.141](https://github.com/structured-id/sid/compare/v0.2.140...v0.2.141) - 2026-12-30
 
 ### Fixed
