@@ -28,8 +28,18 @@ in_process!(
     concurrent_holders_admit_once,
     records_move_with_their_deadlines,
     keys_of_every_kind_stay_apart,
-    keys_of_every_kind_move,
 );
+
+/// This store keeps deadlines on the monotonic clock: each export converts
+/// them to absolute times anew, so only they may differ between two exports.
+#[tokio::test]
+async fn keys_of_every_kind_move() {
+    scenario::keys_of_every_kind_move_within(
+        &InProcessCeremonyState::new(),
+        jiff::SignedDuration::from_secs(1),
+    )
+    .await;
+}
 
 /// Records are kept only while their deadline is after the cutoff: one that
 /// ends at it or before is dropped from both collections.

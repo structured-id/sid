@@ -78,6 +78,16 @@ pub async fn keys_of_every_kind_stay_apart(store: &dyn CeremonyStateStore) {
 /// imported, and an import repeated changes no deadline and no count. Bug
 /// prevented: a store that rebuilds a key as text refusing or altering bytes.
 pub async fn keys_of_every_kind_move(store: &dyn CeremonyStateStore) {
+    keys_of_every_kind_move_within(store, jiff::SignedDuration::ZERO).await;
+}
+
+/// [`keys_of_every_kind_move`] for a store that keeps its deadlines on a
+/// monotonic clock and so reads them back as absolute times only up to
+/// `drift`. A store holding absolute deadlines has none.
+pub async fn keys_of_every_kind_move_within(
+    store: &dyn CeremonyStateStore,
+    drift: jiff::SignedDuration,
+) {
     let (states, moved_ns) = (namespace(), namespace());
     let keys = kinds();
     for (n, key) in (1u8..).zip(&keys) {
@@ -106,11 +116,7 @@ pub async fn keys_of_every_kind_move(store: &dyn CeremonyStateStore) {
     let mut again = store.export_ceremony_state().await.unwrap();
     again.states.retain(|s| s.namespace == moved_ns);
     again.counts.retain(|c| c.namespace == moved_ns);
-    // A store may keep a deadline on a monotonic clock, so the time it reads
-    // back is the same only up to the two clocks' readings.
-    let same = |a: jiff::Timestamp, b: jiff::Timestamp| {
-        a.duration_since(b).abs() < jiff::SignedDuration::from_secs(1)
-    };
+    let same = |a: jiff::Timestamp, b: jiff::Timestamp| a.duration_since(b).abs() <= drift;
     assert_eq!((again.states.len(), again.counts.len()), (6, 6));
     for state in &ours.states {
         let kept = again.states.iter().any(|s| {
