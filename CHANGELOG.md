@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.140](https://github.com/structured-id/sid/compare/v0.2.139...v0.2.140) - 2026-12-30
+
+### Fixed
+
+- *(auth)* name the owed step at passkey start ([#1343](https://github.com/structured-id/sid/pull/1343))
+- *(storage)* lock removed role assignments first ([#1340](https://github.com/structured-id/sid/pull/1340))
+
+### Other
+
+- *(storage)* key ceremony state by typed values ([#1347](https://github.com/structured-id/sid/pull/1347))
+- *(storage)* write durable work only when there is some ([#1345](https://github.com/structured-id/sid/pull/1345))
+
 ## [0.2.139](https://github.com/structured-id/sid/compare/v0.2.138...v0.2.139) - 2026-12-29
 
 ### Added
