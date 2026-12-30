@@ -10,7 +10,7 @@ use sid_authn::caller::Caller;
 use sid_authn::challenge_store::ChallengeStore;
 use sid_authn::credential_enrollment::EnrollmentError;
 use sid_authn::login_policy::LoginPolicySource;
-use sid_authn::second_factor::pending::RegistrationCompletion;
+use sid_authn::second_factor::pending::{RegistrationCompletion, RegistrationStart};
 use sid_authn::sign_in_delivery::{CeremonyClient, SignedIn};
 use sid_authn::sign_in_security::SignInRefusal;
 use sid_authn::webauthn::{
@@ -323,7 +323,8 @@ impl Passkeys {
     /// Start registering the passkey the pending sign-in `pending` owes:
     /// only while its authentication so far meets everything but that
     /// registration, under the requirements `login_policy` states. The
-    /// ceremony is bound to that pending context and its account.
+    /// ceremony is bound to that pending context and its account. Once that
+    /// registration stored its passkey, the step still owed is the answer.
     pub async fn pending_registration_start(
         &self,
         sign_in: &SignIn,
@@ -331,15 +332,19 @@ impl Passkeys {
         pending: &Session,
     ) -> Result<WebAuthnRegistrationStartResponse, PasskeyError> {
         self.relying_party()?;
-        if !sign_in.may_register_passkey(login_policy, pending).await? {
-            // A proof that no longer holds (a kept factor revoked) is refused
-            // as such, not as a registration the sign-in does not owe.
-            sign_in.proofs_hold(pending).await?;
-            return Err(PasskeyError::RegistrationNotOwed);
-        }
+        let step = sign_in.registration_start(login_policy, pending).await?;
         // A password replaced since the first factor, or a factor kept for
-        // the context and revoked since, binds nothing.
+        // the context and revoked since, binds nothing, and is refused as
+        // such whatever the step.
         sign_in.proofs_hold(pending).await?;
+        match step {
+            RegistrationStart::Register => {}
+            // Named as a repeated Finish names it.
+            RegistrationStart::StepUpOwed(unmet) => {
+                return Err(SignInError::Rules(SignInRefusal::StepUp(unmet)).into());
+            }
+            RegistrationStart::NotOwed => return Err(PasskeyError::RegistrationNotOwed),
+        }
         let result = self
             .creation_options(sign_in, pending.profile_id, MutationPurpose::SignIn)
             .await?;
