@@ -335,7 +335,7 @@ impl FederationSite {
         if accepted.public_key != self.key().await?.public_key()? {
             return Err(FederationSiteError::AnotherKey);
         }
-        if accepted.participant.organization != self.organization.into_uuid() {
+        if accepted.participant.organization != self.organization {
             return Err(FederationSiteError::AnotherOrganization);
         }
         let served = self.served().await?;
@@ -551,8 +551,8 @@ impl FederationSite {
                 .ok_or_else(|| FederationSiteError::Key("a time outside the epoch".into()))
         };
         let invitation = Invitation {
-            organization: accepted.participant.organization,
-            site: accepted.participant.site,
+            organization: accepted.participant.organization.into_uuid(),
+            site: accepted.participant.site.into_uuid(),
             mount: mount.clone(),
             request,
             not_before: second(now)?,
@@ -615,8 +615,8 @@ impl FederationSite {
             .collect();
         claims.sort_by(|a, b| a.name.cmp(&b.name));
         let mut statement = request::DisclosureRequest {
-            organization: accepted.participant.organization,
-            site: accepted.participant.site,
+            organization: accepted.participant.organization.into_uuid(),
+            site: accepted.participant.site.into_uuid(),
             issuer: entry.issuer.to_owned(),
             client_id: entry.client_id.to_owned(),
             redirect_uri: entry.redirect_uri.to_owned(),
@@ -639,7 +639,7 @@ impl FederationSite {
         {
             statement.held_disclosure = prepared.condition(&ConditionContext {
                 request: &statement,
-                recipient: accepted.participant.organization,
+                recipient: accepted.participant.organization.into_uuid(),
             });
         }
         let payload = statement.payload();
@@ -677,7 +677,7 @@ impl FederationSite {
         let accepted = self
             .accept(&enrollment.certificate, &enrollment.chain, now)
             .await?;
-        let recipient = accepted.participant.organization;
+        let recipient = accepted.participant.organization.into_uuid();
         let mut claims: Vec<sid_fed::disclosure_request::RequestedClaim> =
             claims.iter().map(Into::into).collect();
         claims.sort_by(|a, b| a.name.cmp(&b.name));
@@ -689,7 +689,7 @@ impl FederationSite {
             .ok_or_else(|| FederationSiteError::Key("a time outside the epoch".into()))?;
         let Some(request) = (FreshnessRequest {
             organization: recipient,
-            site: accepted.participant.site,
+            site: accepted.participant.site.into_uuid(),
             issuer: issuer.to_owned(),
             client_id: client_id.to_owned(),
             binding: held.binding,
@@ -822,8 +822,8 @@ impl FederationSite {
             .collect();
         admitted_sources.sort_unstable();
         let statement = Admission {
-            recipient_org: accepted.participant.organization,
-            site: accepted.participant.site,
+            recipient_org: accepted.participant.organization.into_uuid(),
+            site: accepted.participant.site.into_uuid(),
             mount: mount.clone(),
             revision: settings.revision,
             allow_personal_profiles: settings.allow_personal_profiles,

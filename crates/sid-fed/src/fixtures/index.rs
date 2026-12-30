@@ -425,6 +425,12 @@ pub(crate) fn find(name: &str) -> Option<&'static [u8]> {
                 "participant/0192f3a4-0000-7000-8000-000000000a0a/0192f3a4-0000-7000-8000-000000000c0c/8bd006f9f5e9e8c6/300e7a3e0e60eae0.der"
             )
         }
+        "participant/0192f3a4-0000-7000-8000-000000000b0b/0192f3a4-0000-4000-8000-000000000c0c/8bd006f9f5e9e8c6/300e7a3e0e60eae0" =>
+        {
+            include_bytes!(
+                "participant/0192f3a4-0000-7000-8000-000000000b0b/0192f3a4-0000-4000-8000-000000000c0c/8bd006f9f5e9e8c6/300e7a3e0e60eae0.der"
+            )
+        }
         "participant/0192f3a4-0000-7000-8000-000000000b0b/0192f3a4-0000-7000-8000-000000000001/8bd006f9f5e9e8c6/300e7a3e0e60eae0" =>
         {
             include_bytes!(
@@ -524,6 +530,7 @@ pub(crate) fn find(name: &str) -> Option<&'static [u8]> {
         "participant/case-9" => include_bytes!("participant/case-9.der"),
         "participant/subject-0" => include_bytes!("participant/subject-0.der"),
         "participant/subject-1" => include_bytes!("participant/subject-1.der"),
+        "participant/subject-10" => include_bytes!("participant/subject-10.der"),
         "participant/subject-2" => include_bytes!("participant/subject-2.der"),
         "participant/subject-3" => include_bytes!("participant/subject-3.der"),
         "participant/subject-4" => include_bytes!("participant/subject-4.der"),
@@ -531,6 +538,7 @@ pub(crate) fn find(name: &str) -> Option<&'static [u8]> {
         "participant/subject-6" => include_bytes!("participant/subject-6.der"),
         "participant/subject-7" => include_bytes!("participant/subject-7.der"),
         "participant/subject-8" => include_bytes!("participant/subject-8.der"),
+        "participant/subject-9" => include_bytes!("participant/subject-9.der"),
         "participant/two-mounts" => include_bytes!("participant/two-mounts.der"),
         "participant/well-formed" => include_bytes!("participant/well-formed.der"),
         "participant/written" => include_bytes!("participant/written.der"),

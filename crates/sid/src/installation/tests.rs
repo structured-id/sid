@@ -407,7 +407,7 @@ async fn a_pending_site_setup_provisions_nothing() {
     for site in [
         SetupSite::New,
         SetupSite::Registered {
-            site: uuid::Uuid::now_v7(),
+            site: sid_core::models::SiteId::generate(),
             admissions: None,
         },
     ] {
@@ -536,7 +536,7 @@ async fn a_certified_recovery_opens_as_the_registered_organization() {
                 participants: participants.clone(),
                 organization: sid_core::models::OrgId::from_uuid(ORGANIZATIONS[1]).unwrap(),
                 site: SetupSite::Registered {
-                    site,
+                    site: sid_core::models::SiteId::from_uuid(site).unwrap(),
                     admissions: None,
                 },
                 mounts: vec![sid_fed::participant::Mount::parse(ROOT).unwrap()],

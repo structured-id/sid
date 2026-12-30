@@ -53,17 +53,20 @@ async fn test_get_anomaly_event_log_with_events() {
     let token = issue_admin_token(&svc.jwt, ProfileId::generate());
 
     // Save some events.
+    let mut saved = Vec::new();
     for i in 0..3 {
         let event = AnomalyEventRecord::new(
             "brute_force",
-            format!("profile-{i}"),
+            ProfileId::generate(),
             Some("10.0.0.1".parse().unwrap()),
             format!("Test event {i}"),
             95,
             "block",
         );
         svc.storage.save_anomaly_event(&event).await.unwrap();
+        saved.push((event.id.as_bytes().to_vec(), event.profile_id));
     }
+    saved.sort();
 
     let req = admin_request(
         GetAnomalyEventLogRequest {
@@ -76,6 +79,17 @@ async fn test_get_anomaly_event_log_with_events() {
     let resp = svc.security.get_anomaly_event_log(req).await.unwrap();
     let log = resp.into_inner();
     assert_eq!(log.events.len(), 3);
+    // Each event keeps its identifier and the profile it names, as octets.
+    let mut read: Vec<_> = log
+        .events
+        .iter()
+        .map(|e| {
+            let profile: ProfileId = sid_ids_proto::required(e.profile_id.as_ref()).unwrap();
+            (e.id.as_ref().unwrap().value.clone(), profile)
+        })
+        .collect();
+    read.sort();
+    assert_eq!(read, saved);
     assert_eq!(log.events[0].rule_id, "brute_force");
     assert_eq!(log.events[0].risk_score, 95);
     // The address is its octets, never text.
@@ -92,7 +106,7 @@ async fn test_get_anomaly_event_log_filter_by_rule() {
     svc.storage
         .save_anomaly_event(&AnomalyEventRecord::new(
             "brute_force",
-            "p1",
+            ProfileId::generate(),
             Some("10.0.0.1".parse().unwrap()),
             "bf",
             95,
@@ -103,7 +117,7 @@ async fn test_get_anomaly_event_log_filter_by_rule() {
     svc.storage
         .save_anomaly_event(&AnomalyEventRecord::new(
             "credential_stuffing",
-            "p2",
+            ProfileId::generate(),
             Some("10.0.0.2".parse().unwrap()),
             "cs",
             90,
@@ -114,7 +128,7 @@ async fn test_get_anomaly_event_log_filter_by_rule() {
     svc.storage
         .save_anomaly_event(&AnomalyEventRecord::new(
             "brute_force",
-            "p3",
+            ProfileId::generate(),
             Some("10.0.0.3".parse().unwrap()),
             "bf2",
             95,
@@ -146,7 +160,7 @@ async fn test_get_anomaly_event_log_pagination() {
         svc.storage
             .save_anomaly_event(&AnomalyEventRecord::new(
                 "brute_force",
-                format!("p{i}"),
+                ProfileId::generate(),
                 Some("10.0.0.1".parse().unwrap()),
                 format!("event {i}"),
                 95,
@@ -222,7 +236,7 @@ async fn test_pg_anomaly_event_save_and_list() {
 
     let event = AnomalyEventRecord::new(
         "brute_force",
-        "pg-test-profile",
+        ProfileId::generate(),
         Some("192.168.1.1".parse().unwrap()),
         "5 failed attempts in 300s",
         95,
@@ -237,7 +251,7 @@ async fn test_pg_anomaly_event_save_and_list() {
     assert!(found.is_some(), "Saved event must be retrievable");
     let found = found.unwrap();
     assert_eq!(found.rule_id, "brute_force");
-    assert_eq!(found.profile_id, "pg-test-profile");
+    assert_eq!(found.profile_id, event.profile_id);
     assert_eq!(found.ip_address, Some("192.168.1.1".parse().unwrap()));
     assert_eq!(found.risk_score, 95);
     assert_eq!(found.reaction, "block");
@@ -253,7 +267,7 @@ async fn test_pg_anomaly_event_filter_by_rule() {
     storage
         .save_anomaly_event(&AnomalyEventRecord::new(
             &unique_rule,
-            "p1",
+            ProfileId::generate(),
             Some("10.0.0.1".parse().unwrap()),
             "test",
             50,
@@ -264,7 +278,7 @@ async fn test_pg_anomaly_event_filter_by_rule() {
     storage
         .save_anomaly_event(&AnomalyEventRecord::new(
             "other_rule",
-            "p2",
+            ProfileId::generate(),
             Some("10.0.0.2".parse().unwrap()),
             "test",
             30,

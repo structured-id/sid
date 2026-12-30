@@ -165,12 +165,45 @@ async fn an_administrator_enrolls_the_site_and_gets_its_statement() {
         .await
         .unwrap()
         .into_inner();
-    assert_eq!(held.site, site_id().to_string());
+    assert_eq!(
+        held.site.as_ref().map(|id| id.value.clone()),
+        Some(site_id().as_bytes().to_vec())
+    );
     assert_eq!(held.mounts, prepared.mounts);
     assert_eq!(
         held.organization.as_ref().map(|id| id.value.clone()),
         Some(i.organization.as_bytes().to_vec())
     );
+    let state = i
+        .svc
+        .get_federation_site(from(GetFederationSiteRequest {}, &token))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(state.site, Some(held.clone()));
+
+    // The platform's genuine certificate for the same organization, key and
+    // address, naming a UUIDv4 where the site identifier is a UUIDv7: it is
+    // no participant certificate, and the one held stays.
+    let of_no_site = enroll(
+        i.organization,
+        Uuid::from_u128(0x0192_f3a4_0000_4000_8000_0000_0000_0c0c),
+        &prepared.public_key,
+        &[mount],
+    );
+    let refused = i
+        .svc
+        .hold_site_certificate(from(
+            HoldSiteCertificateRequest {
+                certificate: of_no_site,
+                chain: vec![],
+                admission_reference: None,
+            },
+            &token,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), Code::FailedPrecondition, "{refused:?}");
     let state = i
         .svc
         .get_federation_site(from(GetFederationSiteRequest {}, &token))
@@ -232,7 +265,9 @@ async fn a_record_brought_with_the_certificate_is_checked_before_holding() {
         organization: Some(sid_proto::sid::v1::ids::OrgId {
             value: i.organization.as_bytes().to_vec(),
         }),
-        site: site_id().to_string(),
+        site: Some(sid_proto::sid::v1::ids::SiteId {
+            value: site_id().as_bytes().to_vec(),
+        }),
         entries: vec![EntryAdmissionReference {
             mount: mount.clone(),
             accepted,

@@ -460,10 +460,10 @@ impl DisclosureRequest {
         at: SystemTime,
     ) -> Result<(), DisclosureRequestError> {
         let context = DisclosureRequestError::Context;
-        if self.organization != participant.organization {
+        if self.organization != participant.organization.into_uuid() {
             return Err(context("organization"));
         }
-        if self.site != participant.site {
+        if self.site != participant.site.into_uuid() {
             return Err(context("site"));
         }
         for (stated, received, what) in [

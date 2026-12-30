@@ -379,10 +379,10 @@ impl Admission {
         participant: &crate::participant::Participant,
         at: SystemTime,
     ) -> Result<(), AdmissionError> {
-        if self.recipient_org != participant.organization {
+        if self.recipient_org != participant.organization.into_uuid() {
             return Err(AdmissionError::Scope("organization"));
         }
-        if self.site != participant.site {
+        if self.site != participant.site.into_uuid() {
             return Err(AdmissionError::Scope("site"));
         }
         // Exactly a listed entry: the same host with another port or path

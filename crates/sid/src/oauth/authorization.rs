@@ -22,8 +22,8 @@ use sid_core::models::own_use::{OwnUse, RequiredClaimMissing};
 use sid_core::models::session::AuthLevel;
 use sid_core::models::{
     AuditEntry, AuthorizationOperation, AuthorizationOperationId, AuthorizationStatus, ClaimLevel,
-    ClaimRequest, CompletionOutcome, MutationContext, OAuth2Client, OidcIssuer, ProfileId, Session,
-    SessionId,
+    ClaimRequest, CompletionOutcome, MutationContext, OAuth2Client, OidcIssuer, OrgId, ProfileId,
+    Session, SessionId, SiteId,
 };
 use sid_proto::sid::v1::{
     OAuth2AuthorizeRequest, OAuth2AuthorizeResponse, SignInContext, SignInEntry,
@@ -342,8 +342,8 @@ pub fn site_disclosure_request(
     let admission = site_admission(client)
         .ok_or_else(|| refused(&"the client's site admission is unreadable"))?;
     let participant = sid_fed::participant::Participant {
-        organization: admission.recipient_org,
-        site: admission.site,
+        organization: OrgId::from_uuid(admission.recipient_org).map_err(|e| refused(&e))?,
+        site: SiteId::from_uuid(admission.site).map_err(|e| refused(&e))?,
         mounts: vec![admission.mount.clone()],
     };
     let verified = signed::verify_disclosure_request(

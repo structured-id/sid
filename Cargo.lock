@@ -6299,9 +6299,9 @@ dependencies = [
 
 [[package]]
 name = "sid-ids"
-version = "0.9.1"
+version = "0.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "de4d215ee2df70b6bcb5628722b25e6dd7e44f2057ee68336e435f5a3c2c5d8a"
+checksum = "619e08910c52e304b2efa916104ba081c8baf7d8c4824d05e158746c4cfef46f"
 dependencies = [
  "serde",
  "sqlx",
@@ -6310,9 +6310,9 @@ dependencies = [
 
 [[package]]
 name = "sid-ids-proto"
-version = "0.1.11"
+version = "0.1.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d8b29efb42044878101844ca81234255942e310527f1380cb24423b55586588d"
+checksum = "49adb9cdb7f631a607441a5c25ba9d087c126735ef6479cd4d62c40de52fa98c"
 dependencies = [
  "prost",
  "prost-build",

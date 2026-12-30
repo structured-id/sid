@@ -225,8 +225,9 @@ async fn test_address_columns_hold_one_host() {
         sqlx::query(
             "INSERT INTO anomaly_events (id, rule_id, profile_id, ip_address, description,
                  risk_score, reaction, timestamp)
-             VALUES (?, 'r', '', ?, '', 0, '', '2026-01-01T00:00:00Z')",
+             VALUES (?, 'r', ?, ?, '', 0, '', '2026-01-01T00:00:00Z')",
         )
+        .bind(uuid::Uuid::now_v7())
         .bind(uuid::Uuid::now_v7())
         .bind(ip)
         .execute(backend.pool())

@@ -8,29 +8,11 @@
 use core::net::IpAddr;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
-use uuid::Uuid;
 
-/// Unique identifier for an anomaly event.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct AnomalyEventId(pub Uuid);
+use crate::models::ProfileId;
 
-impl core::fmt::Display for AnomalyEventId {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        self.0.fmt(f)
-    }
-}
-
-impl AnomalyEventId {
-    pub fn new() -> Self {
-        Self(Uuid::now_v7())
-    }
-}
-
-impl Default for AnomalyEventId {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+/// Validated UUIDv7 identifier of an anomaly event; construction and decoding go through `sid_ids`.
+pub use sid_ids::AnomalyEventId;
 
 /// Persistent anomaly event record.
 ///
@@ -41,8 +23,8 @@ pub struct AnomalyEventRecord {
     pub id: AnomalyEventId,
     /// Which anomaly rule triggered (e.g., "brute_force", "credential_stuffing").
     pub rule_id: String,
-    /// Profile that triggered the rule (may be empty for IP-only rules).
-    pub profile_id: String,
+    /// Profile whose sign-in attempt the rule reacted to.
+    pub profile_id: ProfileId,
     /// Client address; none when the transport reported no peer.
     pub ip_address: Option<IpAddr>,
     /// Human-readable description of what happened.
@@ -57,16 +39,16 @@ pub struct AnomalyEventRecord {
 impl AnomalyEventRecord {
     pub fn new(
         rule_id: impl Into<String>,
-        profile_id: impl Into<String>,
+        profile_id: ProfileId,
         ip_address: Option<IpAddr>,
         description: impl Into<String>,
         risk_score: i32,
         reaction: impl Into<String>,
     ) -> Self {
         Self {
-            id: AnomalyEventId::new(),
+            id: AnomalyEventId::generate(),
             rule_id: rule_id.into(),
-            profile_id: profile_id.into(),
+            profile_id,
             ip_address,
             description: description.into(),
             risk_score,

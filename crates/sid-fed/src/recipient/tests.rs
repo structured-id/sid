@@ -1871,8 +1871,11 @@ async fn an_enrolled_site_stands_by_its_generations_list() {
         .accept_participant(&enrolled(), &[], &RELAXED, now())
         .await
         .unwrap();
-    assert_eq!(offline.participant.organization, recipient_org());
-    assert_eq!(offline.participant.site, site());
+    assert_eq!(
+        offline.participant.organization.into_uuid(),
+        recipient_org()
+    );
+    assert_eq!(offline.participant.site.into_uuid(), site());
 
     hold(
         &recipient,
@@ -1888,7 +1891,7 @@ async fn an_enrolled_site_stands_by_its_generations_list() {
         .unwrap();
     assert!(verified.admission.admits_source(source()));
     assert!(!verified.admission.admits_source(recipient_org()));
-    assert_eq!(verified.participant.participant.site, site());
+    assert_eq!(verified.participant.participant.site.into_uuid(), site());
     let forged = recipient
         .accept_admission(&admission_by(HOLDER), &default, now())
         .await
@@ -1929,7 +1932,7 @@ async fn an_enrolled_site_stands_by_its_generations_list() {
         .await
         .unwrap();
     assert_eq!(recorded.admission.revision, 4);
-    assert_eq!(recorded.participant.participant.site, site());
+    assert_eq!(recorded.participant.participant.site.into_uuid(), site());
     let forged = recipient
         .read_recorded_admission(&admission_by(HOLDER))
         .await

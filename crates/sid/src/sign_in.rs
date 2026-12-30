@@ -845,7 +845,7 @@ impl SignIn {
     /// for the dashboard (best effort).
     async fn security_event(
         &self,
-        profile_id: &str,
+        profile_id: ProfileId,
         rule: &str,
         reaction: &str,
         reason: &str,
@@ -2067,14 +2067,14 @@ impl SignInSecurityHost for Rules<'_> {
 
     async fn security_event(
         &self,
-        account: &str,
+        account: &ProfileId,
         rule: &str,
         reaction: &str,
         reason: &str,
         client_ip: Option<IpAddr>,
     ) {
         self.0
-            .security_event(account, rule, reaction, reason, client_ip)
+            .security_event(*account, rule, reaction, reason, client_ip)
             .await;
     }
 

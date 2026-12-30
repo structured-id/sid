@@ -224,10 +224,10 @@ impl Invitation {
         participant: &crate::participant::Participant,
         at: SystemTime,
     ) -> Result<(), InvitationError> {
-        if self.organization != participant.organization {
+        if self.organization != participant.organization.into_uuid() {
             return Err(InvitationError::Scope("organization"));
         }
-        if self.site != participant.site {
+        if self.site != participant.site.into_uuid() {
             return Err(InvitationError::Scope("site"));
         }
         // Exactly a listed entry: the same host with another port or path

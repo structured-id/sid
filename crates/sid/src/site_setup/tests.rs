@@ -19,8 +19,16 @@ use crate::test_support::{keys, storage};
 /// The address the participant fixtures are entered at.
 const ROOT: &str = "https://b.sid.example.com";
 
-fn site_id() -> Uuid {
-    Uuid::from_u128(0x0192_f3a4_0000_7000_8000_0000_0000_0c0c)
+/// The site of the fixtures' numbering `n`.
+fn site_of(n: u128) -> SiteId {
+    SiteId::from_uuid(Uuid::from_u128(
+        0x0192_f3a4_0000_7000_8000_0000_0000_0000 | n,
+    ))
+    .unwrap()
+}
+
+fn site_id() -> SiteId {
+    site_of(0x0c0c)
 }
 
 /// An empty store, its keys and the platform's verifier.
@@ -186,7 +194,12 @@ fn selected() -> CertifiedSite {
 
 /// The platform's certificate of the fixture site for the key of `seed`.
 fn certificate(seed: u8) -> Vec<u8> {
-    enroll(ORGANIZATIONS[1], site_id(), &site_public_key(seed), &[ROOT])
+    enroll(
+        ORGANIZATIONS[1],
+        site_id().into_uuid(),
+        &site_public_key(seed),
+        &[ROOT],
+    )
 }
 
 // Without a certificate an empty store prepares one site key and shows the
@@ -313,7 +326,7 @@ async fn a_mismatched_or_revoked_certificate_recovers_nothing() {
 async fn a_certificate_of_another_site_than_selected_recovers_nothing() {
     let e = empty().await.prepared(SITE_KEY).await;
     let another_site = CertifiedSite {
-        site: Uuid::from_u128(0x0192_f3a4_0000_7000_8000_0000_0000_0d0d),
+        site: site_of(0x0d0d),
         ..selected()
     };
     let refused = e
@@ -467,7 +480,13 @@ async fn an_interrupted_new_site_resumes_from_the_held_certificate() {
 /// The lost installation's statement of `revision` at `mount`, signed with
 /// the key of `seed` under its certificate then: what the platform recorded.
 fn recorded_statement(seed: u8, mount: &str, revision: u64) -> Vec<u8> {
-    sid_fed::test_support::site_statement(seed, ORGANIZATIONS[1], site_id(), mount, revision)
+    sid_fed::test_support::site_statement(
+        seed,
+        ORGANIZATIONS[1],
+        site_id().into_uuid(),
+        mount,
+        revision,
+    )
 }
 
 fn record(entries: Vec<RecordedEntry>) -> RecordedAdmissions {
@@ -547,7 +566,7 @@ async fn a_record_that_is_not_the_selected_sites_recovers_nothing() {
     let cases = [
         (
             RecordedAdmissions {
-                site: Uuid::from_u128(0x0192_f3a4_0000_7000_8000_0000_0000_0d0d),
+                site: site_of(0x0d0d),
                 ..record(vec![])
             },
             "another site",
@@ -652,7 +671,7 @@ async fn a_site_with_two_served_entries_recovers_both() {
     let e = empty().await.prepared(SITE_KEY).await;
     let root_only = enroll(
         ORGANIZATIONS[1],
-        site_id(),
+        site_id().into_uuid(),
         &site_public_key(SITE_KEY),
         &[ROOT],
     );
@@ -665,7 +684,7 @@ async fn a_site_with_two_served_entries_recovers_both() {
 
     let both = enroll(
         ORGANIZATIONS[1],
-        site_id(),
+        site_id().into_uuid(),
         &site_public_key(SITE_KEY),
         &[ROOT, SECOND],
     );
@@ -880,7 +899,7 @@ async fn a_record_brought_after_recovery_is_kept() {
     assert_eq!(kept_revision(&e).await, None);
 
     let other = RecordedAdmissions {
-        site: Uuid::from_u128(0x0192_f3a4_0000_7000_8000_0000_0000_0d0d),
+        site: site_of(0x0d0d),
         ..recorded_at(2)
     };
     let refused = e.recover_with(ROOT, selected(), None, Some(other)).await;
@@ -902,7 +921,7 @@ async fn a_record_brought_after_recovery_is_kept() {
     // A selection of another site of the same organization at the same
     // address, with that site's record: the held certificate is not of it,
     // and the record kept stays.
-    let another = Uuid::from_u128(0x0192_f3a4_0000_7000_8000_0000_0000_0e0e);
+    let another = site_of(0x0e0e);
     let refused = e
         .recover_with(
             ROOT,

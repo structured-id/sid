@@ -28,7 +28,7 @@ use std::time::SystemTime;
 use sid_core::models::{
     AcceptedAdmission, AdmissionPublication, AuditEntry, ComparisonReason, EntryAdmission,
     InstanceSecret, LoginSettings, MutationContext, OrgId, OrgStatus, Organization,
-    PendingComparison, PlatformAdmissions, SiteEnrollment,
+    PendingComparison, PlatformAdmissions, SiteEnrollment, SiteId,
 };
 use sid_fed::participant::{Mount, Participant, key_record};
 use sid_fed::recipient::{PresentedIdentities, RecipientError};
@@ -72,7 +72,7 @@ pub enum SetupSite {
     /// A registered site whose installation lost its store, resumed under
     /// its identifier: the certificate must be this site's.
     Registered {
-        site: uuid::Uuid,
+        site: SiteId,
         /// What the platform last accepted at each entry of the site, as
         /// the manager read it from the platform; none while not brought.
         /// It is compared with the settings before the administrator
@@ -86,7 +86,7 @@ pub enum SetupSite {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecordedAdmissions {
     pub organization: OrgId,
-    pub site: uuid::Uuid,
+    pub site: SiteId,
     pub entries: Vec<RecordedEntry>,
 }
 
@@ -102,7 +102,7 @@ pub struct RecordedEntry {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct CertifiedSite {
     pub(crate) organization: OrgId,
-    pub(crate) site: uuid::Uuid,
+    pub(crate) site: SiteId,
 }
 
 /// A participant certificate as the platform issued it.
@@ -154,16 +154,10 @@ pub enum SiteSetupError {
     /// The certificate is of another site of the organization than the
     /// registered one chosen.
     #[error("site setup: the certificate is for site {certified}, not the selected {selected}")]
-    NotTheSelectedSite {
-        certified: uuid::Uuid,
-        selected: uuid::Uuid,
-    },
+    NotTheSelectedSite { certified: SiteId, selected: SiteId },
     /// The platform's record brought in setup is not the selected site's.
     #[error("site setup: {0}")]
     Record(#[from] RecordError),
-    /// The certificate names a value that is not an organization identifier.
-    #[error("site setup: the certificate names no organization")]
-    NoOrganization,
     /// The installation's root is no address a site can be entered at.
     #[error("site setup: {0} is not an address a site is entered at")]
     NotAMount(String),
@@ -209,8 +203,7 @@ fn certified_as_selected(
     participant: &Participant,
     setup: &SiteSetup,
 ) -> Result<CertifiedSite, SiteSetupError> {
-    let organization =
-        OrgId::from_uuid(participant.organization).map_err(|_| SiteSetupError::NoOrganization)?;
+    let organization = participant.organization;
     if organization != setup.organization {
         return Err(SiteSetupError::NotTheSelectedOrganization {
             certified: organization,
@@ -512,7 +505,7 @@ pub(crate) async fn platform_record(
                     .map_err(|e| refused(e.to_string()))?
                     .admission;
                 if read.recipient_org != site.organization.into_uuid()
-                    || read.site != site.site
+                    || read.site != site.site.into_uuid()
                     || read.mount.as_str() != entry.mount
                 {
                     return Err(refused("it is another site's or entry's".into()));

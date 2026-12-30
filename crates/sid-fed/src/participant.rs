@@ -17,6 +17,7 @@
 use std::str::FromStr;
 
 use der::asn1::Ia5String;
+use sid_core::models::{OrgId, SiteId};
 use x509_cert::Certificate;
 use x509_cert::ext::pkix::name::GeneralName;
 use x509_cert::ext::pkix::{BasicConstraints, KeyUsage, KeyUsages, SubjectAltName};
@@ -102,9 +103,9 @@ impl std::fmt::Display for Mount {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Participant {
     /// The registered organization.
-    pub organization: uuid::Uuid,
+    pub organization: OrgId,
     /// The registered site of that organization.
-    pub site: uuid::Uuid,
+    pub site: SiteId,
     /// The addresses this site may be entered at.
     pub mounts: Vec<Mount>,
 }
@@ -119,10 +120,7 @@ impl Participant {
 }
 
 /// The subject of site `site` of `organization`.
-pub fn participant_subject(
-    organization: uuid::Uuid,
-    site: uuid::Uuid,
-) -> Result<Name, ParticipantError> {
+pub fn participant_subject(organization: OrgId, site: SiteId) -> Result<Name, ParticipantError> {
     Name::from_str(&format!("CN={site},O={organization}"))
         .map_err(|e| ParticipantError::Encoding(e.to_string()))
 }
@@ -235,15 +233,17 @@ pub fn key_of_record(value: &str) -> Option<Vec<u8>> {
 
 /// The organization and site of a subject that is exactly what
 /// [`participant_subject`] writes.
-fn site_of(name: &Name) -> Result<(uuid::Uuid, uuid::Uuid), ParticipantError> {
+fn site_of(name: &Name) -> Result<(OrgId, SiteId), ParticipantError> {
     let text = name.to_string();
     let (site, organization) = text
         .strip_prefix("CN=")
         .and_then(|rest| rest.split_once(",O="))
         .ok_or(ParticipantError::Subject)?;
-    let site = uuid::Uuid::parse_str(site).map_err(|_| ParticipantError::Subject)?;
+    // A UUID of another version is neither identifier.
+    let uuid = |text: &str| uuid::Uuid::parse_str(text).map_err(|_| ParticipantError::Subject);
+    let site = SiteId::from_uuid(uuid(site)?).map_err(|_| ParticipantError::Subject)?;
     let organization =
-        uuid::Uuid::parse_str(organization).map_err(|_| ParticipantError::Subject)?;
+        OrgId::from_uuid(uuid(organization)?).map_err(|_| ParticipantError::Subject)?;
     // Only the canonical spelling is a participant subject: a name with
     // another attribute, order or identifier spelling is not one.
     if participant_subject(organization, site)? != *name {
