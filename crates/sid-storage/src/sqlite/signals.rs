@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Anomaly events, IP reputation and the IP allowlist for SQLite backend.
 
-use super::{SqliteBackend, col, fmt_dt, uuid_col};
+use super::{SqliteBackend, col, fmt_dt};
 use sid_core::{
     Error as SidError, Result as SidResult,
-    models::{AnomalyEventId, AnomalyEventRecord, IpReputation, MutationContext},
+    models::{AnomalyEventRecord, IpReputation, MutationContext},
 };
 
 fn row_to_anomaly_event(row: &sqlx::sqlite::SqliteRow) -> SidResult<AnomalyEventRecord> {
     Ok(AnomalyEventRecord {
-        id: AnomalyEventId(uuid_col(row, "id")?),
+        id: col(row, "id")?,
         rule_id: col(row, "rule_id")?,
         profile_id: col(row, "profile_id")?,
         ip_address: super::ip_col(row, "ip_address")?,
@@ -29,9 +29,9 @@ impl SqliteBackend {
             "INSERT INTO anomaly_events (id, rule_id, profile_id, ip_address, description, risk_score, reaction, timestamp) \
              VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         )
-        .bind(event.id.0)
+        .bind(event.id)
         .bind(&event.rule_id)
-        .bind(&event.profile_id)
+        .bind(event.profile_id)
         .bind(event.ip_address.map(super::ip_to_bytes))
         .bind(&event.description)
         .bind(event.risk_score)
@@ -227,7 +227,7 @@ impl SqliteBackend {
             "SELECT id, rule_id, profile_id, ip_address, description, risk_score, reaction, timestamp \
              FROM anomaly_events WHERE id = ?",
         )
-        .bind(event.id.0)
+        .bind(event.id)
         .fetch_optional(&mut *tx)
         .await
         .map_err(|e| SidError::Storage(format!("import_anomaly_event: {e}")))?;
@@ -238,9 +238,9 @@ impl SqliteBackend {
             "INSERT INTO anomaly_events (id, rule_id, profile_id, ip_address, description, risk_score, reaction, timestamp) \
              VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         )
-        .bind(event.id.0)
+        .bind(event.id)
         .bind(&event.rule_id)
-        .bind(&event.profile_id)
+        .bind(event.profile_id)
         .bind(event.ip_address.map(super::ip_to_bytes))
         .bind(&event.description)
         .bind(event.risk_score)

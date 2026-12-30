@@ -1145,7 +1145,7 @@ async fn activity(source: &SqliteBackend, installation: &Installation, profile: 
     source
         .save_anomaly_event(&AnomalyEventRecord::new(
             "brute_force",
-            profile.id.to_string(),
+            profile.id,
             Some("203.0.113.7".parse().unwrap()),
             "five failures",
             40,

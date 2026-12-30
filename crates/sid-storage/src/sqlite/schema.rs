@@ -2005,7 +2005,7 @@ CREATE INDEX IF NOT EXISTS idx_device_attestations_live_key
 CREATE TABLE IF NOT EXISTS anomaly_events (
     id          BLOB PRIMARY KEY CHECK (length(id) = 16),
     rule_id     TEXT NOT NULL,
-    profile_id  TEXT NOT NULL,
+    profile_id  BLOB NOT NULL CHECK (length(profile_id) = 16),
     ip_address  BLOB CHECK (length(ip_address) IN (4, 16)),
     description TEXT NOT NULL,
     risk_score  INTEGER NOT NULL,

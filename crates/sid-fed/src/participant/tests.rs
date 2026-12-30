@@ -31,8 +31,8 @@ fn a_participant_states_its_site_and_mounts() {
     let other = "https://sid.example.com:8443";
     let read = stated("two-mounts").unwrap();
     let (organization, site) = (
-        uuid::Uuid::parse_str(ORGANIZATION).unwrap(),
-        uuid::Uuid::parse_str(SITE).unwrap(),
+        OrgId::from_uuid(uuid::Uuid::parse_str(ORGANIZATION).unwrap()).unwrap(),
+        SiteId::from_uuid(uuid::Uuid::parse_str(SITE).unwrap()).unwrap(),
     );
     assert_eq!(read.organization, organization);
     assert_eq!(read.site, site);
@@ -119,13 +119,14 @@ fn a_mount_has_one_spelling() {
 // The subject is exactly the site and the organization, each once, in that
 // order and in canonical spelling. Bug prevented: a Binding Passport's
 // subject, an organization authority's, or an ambiguous name read as a site.
-// The fixtures `subject-0` to `subject-8` carry, in order: the organization
+// The fixtures `subject-0` to `subject-10` carry, in order: the organization
 // alone, the site alone, the two reversed, a unit between them, the
 // organization twice, a country after them, an upper-case organization, a
-// site that is no identifier and an organization that is none.
+// site that is no identifier, an organization that is none, and a UUIDv4 as
+// the site and as the organization, where both are UUIDv7.
 #[test]
 fn only_the_canonical_subject_is_a_site() {
-    for index in 0..9 {
+    for index in 0..11 {
         assert_eq!(
             stated(&format!("subject-{index}")),
             Err(ParticipantError::Subject),

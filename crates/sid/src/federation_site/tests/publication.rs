@@ -658,14 +658,14 @@ async fn a_refusal_marks_the_stated_revision_only() {
 #[tokio::test]
 async fn a_held_certificate_brings_the_platforms_record_for_comparison() {
     use crate::site_setup::{RecordError, RecordedAdmissions, RecordedEntry};
-    use sid_core::models::{AcceptedAdmission, EntryAdmission, PlatformAdmissions};
+    use sid_core::models::{AcceptedAdmission, EntryAdmission, PlatformAdmissions, SiteId};
     let i = installed().await;
     let certificate = i
         .certificate(i.organization.into_uuid(), &[i.mount.as_str()])
         .await;
     let record = |entries: Vec<RecordedEntry>| RecordedAdmissions {
         organization: i.organization,
-        site: site_id(),
+        site: SiteId::from_uuid(site_id()).unwrap(),
         entries,
     };
     let statement = sid_fed::test_support::site_statement(
@@ -710,7 +710,7 @@ async fn a_held_certificate_brings_the_platforms_record_for_comparison() {
     for (refused, case) in [
         (
             RecordedAdmissions {
-                site: Uuid::from_u128(0x0192_f3a4_0000_7000_8000_0000_0000_0d0d),
+                site: SiteId::generate(),
                 ..full.clone()
             },
             "another site",

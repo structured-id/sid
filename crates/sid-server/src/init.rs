@@ -697,9 +697,12 @@ fn site_setup(
         Some("recover") => {
             let site = site.context("SID_SITE_SETUP_SITE: the site to recover is required")?;
             SetupSite::Registered {
-                site: uuid::Uuid::parse_str(site).with_context(|| {
-                    format!("SID_SITE_SETUP_SITE {site:?}: not a site identifier")
-                })?,
+                site: uuid::Uuid::parse_str(site)
+                    .ok()
+                    .and_then(|uuid| sid_core::models::SiteId::from_uuid(uuid).ok())
+                    .with_context(|| {
+                        format!("SID_SITE_SETUP_SITE {site:?}: not a site identifier")
+                    })?,
                 admissions: admissions
                     .map(|path| {
                         let bytes = std::fs::read(path)

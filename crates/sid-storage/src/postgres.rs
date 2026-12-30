@@ -2106,9 +2106,9 @@ impl ClaimGrantRow {
 /// Row type for anomaly_events table.
 #[derive(sqlx::FromRow)]
 struct AnomalyEventRow {
-    id: uuid::Uuid,
+    id: sid_core::models::AnomalyEventId,
     rule_id: String,
-    profile_id: String,
+    profile_id: ProfileId,
     ip_address: Option<std::net::IpAddr>,
     description: String,
     risk_score: i32,
@@ -2119,7 +2119,7 @@ struct AnomalyEventRow {
 impl AnomalyEventRow {
     fn into_record(self) -> sid_core::models::AnomalyEventRecord {
         sid_core::models::AnomalyEventRecord {
-            id: sid_core::models::AnomalyEventId(self.id),
+            id: self.id,
             rule_id: self.rule_id,
             profile_id: self.profile_id,
             ip_address: self.ip_address,
@@ -8969,9 +8969,9 @@ impl StorageBackend for PostgresBackend {
         sqlx::query(
             "INSERT INTO anomaly_events (id, rule_id, profile_id, ip_address, description, risk_score, reaction, timestamp)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
-        ).bind(event.id.0)
+        ).bind(event.id)
         .bind(&event.rule_id)
-        .bind(&event.profile_id)
+        .bind(event.profile_id)
         .bind(event.ip_address)
         .bind(&event.description)
         .bind(event.risk_score)
@@ -9030,7 +9030,7 @@ impl StorageBackend for PostgresBackend {
             "SELECT id, rule_id, profile_id, ip_address, description, risk_score, reaction, timestamp
              FROM anomaly_events WHERE id = $1",
         )
-        .bind(event.id.0)
+        .bind(event.id)
         .fetch_optional(&mut *tx)
         .await
         .map_err(storage)?;
@@ -9041,9 +9041,9 @@ impl StorageBackend for PostgresBackend {
             "INSERT INTO anomaly_events (id, rule_id, profile_id, ip_address, description, risk_score, reaction, timestamp)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
         )
-        .bind(event.id.0)
+        .bind(event.id)
         .bind(&event.rule_id)
-        .bind(&event.profile_id)
+        .bind(event.profile_id)
         .bind(event.ip_address)
         .bind(&event.description)
         .bind(event.risk_score)

@@ -1680,21 +1680,23 @@ pub async fn test_security_signals_persist(backend: &dyn StorageBackend) {
     use sid_core::models::{AnomalyEventId, AnomalyEventRecord};
 
     let rule = format!("brute_force_{}", Uuid::now_v7().simple());
+    let profile_id = ProfileId::generate();
+    let mut saved = Vec::new();
     for (score, minutes_ago) in [(40, 2), (80, 1)] {
-        backend
-            .save_anomaly_event(&AnomalyEventRecord {
-                id: AnomalyEventId(Uuid::now_v7()),
-                rule_id: rule.clone(),
-                profile_id: String::new(),
-                ip_address: Some("2001:db8::7".parse().unwrap()),
-                description: "failed logins".into(),
-                risk_score: score,
-                reaction: "challenge".into(),
-                timestamp: Timestamp::now() - Duration::from_mins(minutes_ago),
-            })
-            .await
-            .unwrap();
+        let event = AnomalyEventRecord {
+            id: AnomalyEventId::generate(),
+            rule_id: rule.clone(),
+            profile_id,
+            ip_address: Some("2001:db8::7".parse().unwrap()),
+            description: "failed logins".into(),
+            risk_score: score,
+            reaction: "challenge".into(),
+            timestamp: Timestamp::now() - Duration::from_mins(minutes_ago),
+        };
+        backend.save_anomaly_event(&event).await.unwrap();
+        saved.push((event.id, event.profile_id));
     }
+    saved.reverse();
     let events = backend
         .list_anomaly_events(Some(&rule), 10, 0)
         .await
@@ -1702,6 +1704,13 @@ pub async fn test_security_signals_persist(backend: &dyn StorageBackend) {
     assert_eq!(
         events.iter().map(|e| e.risk_score).collect::<Vec<_>>(),
         [80, 40]
+    );
+    assert_eq!(
+        events
+            .iter()
+            .map(|e| (e.id, e.profile_id))
+            .collect::<Vec<_>>(),
+        saved
     );
     assert_eq!(events[0].ip_address, Some("2001:db8::7".parse().unwrap()));
 

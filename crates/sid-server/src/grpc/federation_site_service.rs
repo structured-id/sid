@@ -138,13 +138,10 @@ pub fn recorded_admissions(
     reference: sid_proto::sid::v1::federation::SiteAdmissionReference,
 ) -> Result<sid::site_setup::RecordedAdmissions, String> {
     use sid_proto::sid::v1::federation::entry_admission_reference::Accepted;
-    let organization = reference
-        .organization
-        .as_ref()
-        .and_then(|id| uuid::Uuid::from_slice(&id.value).ok())
-        .and_then(|uuid| sid_core::models::OrgId::from_uuid(uuid).ok())
-        .ok_or("the record names no organization")?;
-    let site = uuid::Uuid::parse_str(&reference.site).map_err(|_| "the record names no site")?;
+    let organization = sid_ids_proto::required(reference.organization.as_ref())
+        .map_err(|_| "the record names no organization")?;
+    let site =
+        sid_ids_proto::required(reference.site.as_ref()).map_err(|_| "the record names no site")?;
     let entries = reference
         .entries
         .into_iter()
@@ -175,12 +172,8 @@ pub fn recorded_admissions(
 /// The site as an administrator reads it.
 fn view(site: Participant) -> wire::FederationSite {
     wire::FederationSite {
-        organization: Some(
-            sid_core::models::OrgId::from_uuid(site.organization)
-                .map(Into::into)
-                .unwrap_or_default(),
-        ),
-        site: site.site.to_string(),
+        organization: Some(site.organization.into()),
+        site: Some(site.site.into()),
         mounts: site.mounts.iter().map(Mount::to_string).collect(),
     }
 }

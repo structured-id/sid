@@ -158,7 +158,7 @@ impl SignInSecurityHost for Host {
     }
     async fn security_event(
         &self,
-        _: &str,
+        _: &ProfileId,
         rule: &str,
         reaction: &str,
         _: &str,
@@ -210,7 +210,7 @@ impl SignInSecurityHost for Rules<'_> {
     }
     async fn security_event(
         &self,
-        account: &str,
+        account: &ProfileId,
         rule: &str,
         reaction: &str,
         reason: &str,

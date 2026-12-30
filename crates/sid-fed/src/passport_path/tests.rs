@@ -417,8 +417,8 @@ fn an_enrolled_site_is_accepted_to_the_platform_intermediate() {
     let anchor = intermediate();
     let certificate = path("participant");
     let accepted = accept_site(&certificate, &[&anchor, &root()], &[&anchor]).unwrap();
-    assert_eq!(accepted.participant.organization, recipient());
-    assert_eq!(accepted.participant.site, site());
+    assert_eq!(accepted.participant.organization.into_uuid(), recipient());
+    assert_eq!(accepted.participant.site.into_uuid(), site());
     assert_eq!(
         accepted.participant.mounts,
         [crate::participant::Mount::parse(MOUNT).unwrap()]

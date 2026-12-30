@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! A password reset against a sign-in in flight, through the served sign-in
-//! and reset calls on PostgreSQL (port 54399) and SQLite. The sign-in is held
-//! after its last credential check, before its session commit; a reset
-//! committed by other calls in that window is what the credential fence at
-//! the commit closes (session-management.md, credential reset and in-flight
-//! sign-in).
+//! and reset calls on PostgreSQL (port 54399), SQLite and CoordiNode, in this
+//! process and on a server of its own (port 7099). The sign-in is held after
+//! its last credential check, before its session commit; a reset committed by
+//! other calls in that window is what the credential fence at the commit
+//! closes.
 
 use crate::common;
 
@@ -58,6 +58,40 @@ async fn sqlite() -> Harness {
         sid_storage::sqlite::SqliteBackend::new_in_memory()
             .await
             .expect("in-memory SQLite"),
+    ))
+    .await
+}
+
+/// SID's records on the test CoordiNode server, in a namespace of this
+/// test's own that its operator provisioned.
+#[cfg(feature = "storage-coordinode")]
+async fn coordinode_server() -> Harness {
+    let endpoint =
+        std::env::var("SID_TEST_COORDINODE_URL").unwrap_or_else(|_| "http://localhost:7099".into());
+    let namespace = format!("sid_reset_{}", uuid::Uuid::now_v7().simple());
+    // Provisioning is one step at a time across the run's test processes.
+    let turn = tokio::task::spawn_blocking(|| {
+        let path = std::env::temp_dir().join("sid-coordinode-operator.lock");
+        let file = std::fs::File::create(path).expect("the operator's lock file");
+        file.lock().expect("the operator's turn");
+        file
+    })
+    .await
+    .unwrap();
+    let mut operator = coordinode_client::CoordinodeClient::builder(endpoint.clone())
+        .namespace("default")
+        .build()
+        .await
+        .expect("the test CoordiNode server");
+    operator
+        .execute_cypher(format!("CREATE NAMESPACE {namespace}").as_str())
+        .await
+        .expect("the installation's namespace");
+    drop(turn);
+    harness(Arc::new(
+        sid_storage::coordinode::CoordinodeBackend::connect(&endpoint, &namespace)
+            .await
+            .expect("SID's storage on the test CoordiNode server"),
     ))
     .await
 }
@@ -276,4 +310,17 @@ async fn a_sign_in_proved_before_a_reset_gets_no_session_on_postgres() {
 #[tokio::test]
 async fn a_sign_in_proved_before_a_reset_gets_no_session_on_sqlite() {
     a_sign_in_proved_before_a_reset_gets_no_session(sqlite().await).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sign_in_proved_before_a_reset_gets_no_session_on_embedded_coordinode() {
+    let store = sid_storage::testing::isolated_coordinode().await;
+    a_sign_in_proved_before_a_reset_gets_no_session(harness(Arc::new(store.backend.clone())).await)
+        .await;
+}
+
+#[cfg(feature = "storage-coordinode")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sign_in_proved_before_a_reset_gets_no_session_on_a_coordinode_server() {
+    a_sign_in_proved_before_a_reset_gets_no_session(coordinode_server().await).await;
 }

@@ -178,7 +178,7 @@ $$;
 CREATE TABLE anomaly_events (
     id uuid NOT NULL,
     rule_id text NOT NULL,
-    profile_id text DEFAULT ''::text NOT NULL,
+    profile_id uuid NOT NULL,
     ip_address inet,
     description text DEFAULT ''::text NOT NULL,
     risk_score integer DEFAULT 0 NOT NULL,
@@ -2112,8 +2112,6 @@ CREATE INDEX idx_audit_timestamp ON audit_records USING btree ("timestamp");
 CREATE INDEX idx_access_requests_requester ON access_requests USING btree (requester_id);
 
 CREATE INDEX idx_access_requests_status ON access_requests USING btree (status);
-
-CREATE INDEX idx_anomaly_events_profile_id ON anomaly_events USING btree (profile_id) WHERE (profile_id <> ''::text);
 
 CREATE INDEX idx_anomaly_events_rule_id ON anomaly_events USING btree (rule_id);
 

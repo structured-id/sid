@@ -11,9 +11,9 @@ use sid_core::models::{
     AccessRequest, AccessRequestStatus, ActionConfig, ActionOnError, ActionPoint, ActionType,
     AnomalyEventId, AnomalyEventRecord, ConnectorCredentialKind, ConnectorState, FlowAction,
     FlowType, Invite, InviteCreator, InviteId, InviteRedemption, IpReputation,
-    PasswordResetSession, PrincipalBindingId, PrincipalId, PrincipalType, ProvisioningConnector,
-    ProvisioningCredential, ProvisioningDirection, QuarantinedPrincipal, RegistrationSource,
-    ResetSessionStatus, StoredPrincipal, StoredUserHandle, WebAuthnUserHandle,
+    PasswordResetSession, PrincipalBindingId, PrincipalId, PrincipalType, ProfileId,
+    ProvisioningConnector, ProvisioningCredential, ProvisioningDirection, QuarantinedPrincipal,
+    RegistrationSource, ResetSessionStatus, StoredPrincipal, StoredUserHandle, WebAuthnUserHandle,
     generate_invite_code,
 };
 use sid_plugin::storage::StorageBackend;
@@ -384,7 +384,7 @@ pub async fn test_signals_move_as_stored(backend: &dyn StorageBackend) {
 
     let mut event = AnomalyEventRecord::new(
         "conformance",
-        Uuid::now_v7().to_string(),
+        ProfileId::generate(),
         Some("192.0.2.9".parse().unwrap()),
         "fired",
         10,
@@ -403,7 +403,7 @@ pub async fn test_signals_move_as_stored(backend: &dyn StorageBackend) {
     let refused = backend.import_anomaly_event(&differing, test_audit()).await;
     assert!(matches!(refused, Err(Error::Conflict(_))), "{refused:?}");
     let moved = AnomalyEventRecord {
-        id: AnomalyEventId::new(),
+        id: AnomalyEventId::generate(),
         ..event
     };
     assert!(

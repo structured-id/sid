@@ -352,10 +352,10 @@ impl FreshnessRequest {
     /// The question speaks for exactly the organization and site
     /// `participant` enrolls, and `at` is within its time.
     pub fn within(&self, participant: &Participant, at: SystemTime) -> Result<(), FreshnessError> {
-        if self.organization != participant.organization {
+        if self.organization != participant.organization.into_uuid() {
             return Err(FreshnessError::Scope("organization"));
         }
-        if self.site != participant.site {
+        if self.site != participant.site.into_uuid() {
             return Err(FreshnessError::Scope("site"));
         }
         let now = at
@@ -423,7 +423,7 @@ impl VerifiedFreshnessRequest {
         issuer: &OidcIssuer,
         client: &OAuth2Client,
     ) -> Result<(), FreshnessRefused> {
-        let organization = self.participant.organization;
+        let organization = self.participant.organization.into_uuid();
         if self.request.issuer != issuer.canonical_url
             || issuer.recipient_org.into_uuid() != organization
         {
@@ -440,7 +440,8 @@ impl VerifiedFreshnessRequest {
             .as_deref()
             .and_then(Admission::registered);
         if registered.is_none_or(|admission| {
-            (admission.recipient_org, admission.site) != (organization, self.participant.site)
+            (admission.recipient_org, admission.site)
+                != (organization, self.participant.site.into_uuid())
         }) {
             return Err(refused("site"));
         }

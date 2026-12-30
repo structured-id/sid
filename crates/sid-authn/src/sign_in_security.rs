@@ -163,7 +163,7 @@ pub trait SignInSecurityHost: Send + Sync {
     /// Record a rule's reaction for `account` (best effort).
     async fn security_event(
         &self,
-        account: &str,
+        account: &Self::Owner,
         rule: &str,
         reaction: &str,
         reason: &str,
@@ -703,7 +703,7 @@ async fn judge_into<H: SignInSecurityHost>(
             RuleReaction::StepUp => {
                 warn!(account = %identity, rule = rule_match.rule, reason = %rule_match.reason, "Anomaly: StepUp required");
                 host.security_event(
-                    &identity,
+                    owner,
                     rule_match.rule,
                     rule_match.reaction.as_str(),
                     &rule_match.reason,
@@ -750,7 +750,7 @@ async fn judge_into<H: SignInSecurityHost>(
     }
     let event = |reaction: &'static str| {
         host.security_event(
-            &identity,
+            owner,
             rule_match.rule,
             reaction,
             &rule_match.reason,
