@@ -140,6 +140,7 @@ async fn register_within(
         .web_authn_registration_start(pending_step(token, Default::default()))
         .await?
         .into_inner();
+    assert_eq!(start.challenge, common::challenge_of(&start.options));
     client
         .web_authn_registration_finish(pending_step(
             token,

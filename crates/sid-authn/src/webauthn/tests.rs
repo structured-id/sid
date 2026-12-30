@@ -133,7 +133,10 @@ async fn test_registration_options() {
         .map(|p| p["alg"].as_i64().unwrap())
         .collect();
     assert_eq!(algs, [-7, -257]);
-    assert_eq!(pk["challenge"], start.state_key.to_string());
+    assert_eq!(
+        pk["challenge"],
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(start.state_key.as_bytes())
+    );
 }
 
 /// A registered passkey signs in, is recorded with its new counter, and the

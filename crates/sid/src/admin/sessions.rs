@@ -148,13 +148,12 @@ impl Admin {
                 }
                 None => None,
             },
-            ip: match req.ip_address.as_str() {
-                "" => None,
-                ip => Some(
-                    ip.parse()
-                        .map_err(|_| invalid("ip_address", "not an IP address"))?,
-                ),
-            },
+            ip: req
+                .ip_address
+                .as_ref()
+                .map(std::net::IpAddr::try_from)
+                .transpose()
+                .map_err(|_| invalid("ip_address", "not an IP address"))?,
             started_after: req
                 .started_after
                 .as_ref()
@@ -222,10 +221,7 @@ impl Admin {
                 email: holder.map(|h| h.email.clone()).unwrap_or_default(),
                 client_id: session.client_id.clone().unwrap_or_default(),
                 client_name,
-                ip_address: session
-                    .ip_address
-                    .map(|ip| ip.to_string())
-                    .unwrap_or_default(),
+                ip_address: session.ip_address.map(Into::into),
                 user_agent: session.user_agent.clone().unwrap_or_default(),
                 auth_method: auth_method(session).into(),
                 started_at: Some(to_timestamp(session.created_at)),

@@ -385,6 +385,7 @@ async fn the_page_registers_a_passkey_account_that_then_signs_in(i: Installation
 
     let mut key = SoftAuthenticator::new(WEBAUTHN_ORIGIN, RP);
     let start = i.passkey_start(&context).await.expect("the first passkey");
+    assert_eq!(start.challenge, common::challenge_of(&start.options));
     let finished = i
         .passkey_finish(&context, key.register(&start.options))
         .await

@@ -48,6 +48,16 @@ use url::Url;
 use jiff::{SignedDuration, Timestamp};
 use mock_storage::MockStorage;
 
+/// The bytes of the challenge `options` ask an authenticator to sign: client
+/// data carries it Base64URL-encoded (WebAuthn Level 3 §5.1.8, §5.1.9).
+pub fn challenge_of(options: &[u8]) -> Vec<u8> {
+    use base64::Engine as _;
+    let options: serde_json::Value = serde_json::from_slice(options).unwrap();
+    base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(options["publicKey"]["challenge"].as_str().unwrap())
+        .unwrap()
+}
+
 /// No-op audit log for tests that don't need audit verification.
 struct NoOpAuditLog;
 

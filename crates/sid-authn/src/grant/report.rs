@@ -215,7 +215,7 @@ where
                 // session carries no managed device association, so it names
                 // none.
                 device_id: None,
-                ip_address: s.ip_address.map(|ip| ip.to_string()).unwrap_or_default(),
+                ip_address: s.ip_address.map(Into::into),
                 user_agent: s.user_agent,
                 created_at: Some(sid_proto::time::to_proto(s.created_at)),
                 expires_at: Some(sid_proto::time::to_proto(s.expires_at)),

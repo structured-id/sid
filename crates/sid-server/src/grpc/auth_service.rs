@@ -2235,7 +2235,7 @@ impl AuthService for AuthServiceImpl {
         // before that ceremony is consumed.
         let ceremony = assertion.ceremony().map_err(passkey_refusal)?;
         let native_key = self
-            .native_ceremony_key(native.as_ref(), ceremony.to_string().as_bytes())
+            .native_ceremony_key(native.as_ref(), ceremony.as_bytes())
             .await?;
         let FirstFactorSignedIn {
             signed_in,
