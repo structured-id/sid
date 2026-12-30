@@ -344,6 +344,84 @@ async fn the_listing_shows_sessions_and_one_can_be_ended() {
     assert_eq!(left.total_count, 2);
 }
 
+/// Sessions list the address they were opened from as its bytes, absent when
+/// none was recorded, in the administrator's listing and the holder's own;
+/// the filter takes the same value and refuses one of another length. Bug
+/// prevented: an unknown address shown as an empty value, or a malformed
+/// filter listing every session as if it matched.
+#[tokio::test]
+async fn sessions_list_and_filter_by_the_address_as_bytes() {
+    use sid_proto::sid::v1::{ListSessionsRequest, common::IpAddress};
+    let user = Profile::new(Some("holder"));
+    let admin = Profile::new(Some("admin"));
+    let from = |ip: Option<&str>| {
+        let mut session = session_of(&user, Some("rp-a"));
+        session.ip_address = ip.map(|ip| ip.parse().unwrap());
+        session
+    };
+    let (v4, v6, unknown) = (from(Some("203.0.113.7")), from(Some("::1")), from(None));
+    let svc = TestServices::new(
+        MockStorage::new()
+            .with_profile(user.clone())
+            .with_profile(admin.clone())
+            .with_session(v4.clone())
+            .with_session(v6.clone())
+            .with_session(unknown.clone()),
+    );
+    let token = issue_admin_token(&svc.jwt, admin.id);
+    let bytes = |value: &[u8]| {
+        Some(IpAddress {
+            value: value.to_vec(),
+        })
+    };
+    let mut loopback = [0; 16];
+    loopback[15] = 1;
+    let expected = [
+        (&v4, bytes(&[203, 0, 113, 7])),
+        (&v6, bytes(&loopback)),
+        (&unknown, None),
+    ];
+
+    let list = |ip_address: Option<IpAddress>| {
+        svc.admin.list_sessions(bearer(
+            AdminListSessionsRequest {
+                ip_address,
+                ..Default::default()
+            },
+            &token,
+        ))
+    };
+    let all = list(None).await.unwrap().into_inner().sessions;
+    let own_token = issue_token(&svc.jwt, &user, &["openid".to_string()]);
+    let own = svc
+        .identity
+        .list_sessions(bearer(
+            ListSessionsRequest {
+                profile_id: Some(user.id.into()),
+            },
+            &own_token,
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .sessions;
+    for (session, address) in &expected {
+        let id = Some(session.id.into());
+        let listed = all.iter().find(|s| s.session_id == id).unwrap();
+        assert_eq!(listed.ip_address, *address);
+        let listed = own.iter().find(|s| s.id == id).unwrap();
+        assert_eq!(listed.ip_address, *address);
+    }
+
+    let found = list(bytes(&[203, 0, 113, 7])).await.unwrap().into_inner();
+    assert_eq!(found.sessions.len(), 1);
+    assert_eq!(found.sessions[0].session_id, Some(v4.id.into()));
+    for malformed in [&b""[..], b"203.0.113.7"] {
+        let refused = list(bytes(malformed)).await.unwrap_err();
+        assert_eq!(refused.code(), Code::InvalidArgument);
+    }
+}
+
 /// Pages follow their token: two sessions a page give two pages, the second
 /// without a next token, together listing every session once.
 #[tokio::test]

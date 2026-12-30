@@ -110,25 +110,20 @@ pub struct CeremonyStart {
     pub state_key: ChallengeKey,
 }
 
-/// A ceremony's challenge, which names the state kept for it. `Display` is
-/// its base64url form, as client data carries it (WebAuthn Level 3 §5.8.1).
+/// A ceremony's challenge, which names the state kept for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChallengeKey([u8; 16]);
 
 impl ChallengeKey {
     /// The key state of this ceremony is stored under.
     pub fn key(&self) -> CeremonyKey<'_> {
-        CeremonyKey::from(&self.0[..])
+        CeremonyKey::from(self.as_bytes())
     }
-}
 
-impl std::fmt::Display for ChallengeKey {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        base64::display::Base64Display::new(
-            &self.0,
-            &base64::engine::general_purpose::URL_SAFE_NO_PAD,
-        )
-        .fmt(f)
+    /// The challenge's own bytes, which the options and client data carry in
+    /// base64url (WebAuthn Level 3 §5.8.1).
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
     }
 }
 

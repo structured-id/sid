@@ -217,7 +217,7 @@ impl Passkeys {
             .await
             .map_err(SignInError::from)?;
         Ok(PasskeyRegistrationStartResponse {
-            challenge: result.state_key.to_string().into_bytes(),
+            challenge: result.state_key.as_bytes().to_vec(),
             options: result.options,
         })
     }
@@ -315,7 +315,7 @@ impl Passkeys {
             .await
             .map_err(SignInError::from)?;
         Ok(WebAuthnRegistrationStartResponse {
-            challenge: result.state_key.to_string().into_bytes(),
+            challenge: result.state_key.as_bytes().to_vec(),
             options: result.options,
         })
     }
@@ -353,7 +353,7 @@ impl Passkeys {
             .await
             .map_err(SignInError::from)?;
         Ok(WebAuthnRegistrationStartResponse {
-            challenge: result.state_key.to_string().into_bytes(),
+            challenge: result.state_key.as_bytes().to_vec(),
             options: result.options,
         })
     }
@@ -685,7 +685,7 @@ impl Passkeys {
             .await
             .map_err(SignInError::from)?;
         Ok(WebAuthnAuthenticationStartResponse {
-            challenge: started.state_key.to_string().into_bytes(),
+            challenge: started.state_key.as_bytes().to_vec(),
             options: started.options,
         })
     }

@@ -39,6 +39,7 @@ async fn register(svc: &TestServices, profile: &Profile, key: &mut SoftAuthentic
         .await
         .unwrap()
         .into_inner();
+    assert_eq!(start.challenge, common::challenge_of(&start.options));
     svc.auth
         .web_authn_registration_finish(authed(
             WebAuthnRegistrationFinishRequest {
@@ -133,13 +134,16 @@ async fn signed_in_profile(
         .profile_id
 }
 
-/// A native passkey sign-in proving the application key over the start's
-/// `challenge` gets a refresh generation, in both the identifier and the
-/// discoverable flow. A proof over anything else is refused before the
-/// ceremony is consumed: the same assertion then completes with the right
-/// proof.
+/// A native passkey sign-in proving the application key over the bytes of the
+/// ceremony's challenge gets a refresh generation, in both the identifier and
+/// the discoverable flow; the start answers the same bytes its options carry.
+/// A proof over anything else, the challenge's Base64URL text included, is
+/// refused before the ceremony is consumed: the same assertion then completes
+/// with the right proof. Bug prevented: a start answering the text as if it
+/// were the challenge, and a finish refusing a proof over the real bytes.
 #[tokio::test]
 async fn a_passkey_sign_in_proving_its_key_gets_a_refresh_generation() {
+    use base64::Engine as _;
     use common::native_client::{Binds, generation, proof, rpc_uri, with_proof};
     let (svc, _profile, mut key) = account_with_passkey().await;
     for principal in [Some(EMAIL.to_string()), None] {
@@ -163,16 +167,21 @@ async fn a_passkey_sign_in_proving_its_key_gets_a_refresh_generation() {
                 ),
             )
         };
-        let refused = svc
-            .auth
-            .web_authn_authentication_finish(finish_with(b"another ceremony"))
-            .await
-            .unwrap_err();
-        assert_eq!(refused.code(), tonic::Code::InvalidArgument);
+        let challenge = common::challenge_of(&start.options);
+        let text = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&challenge);
+        for other in [&b"another ceremony"[..], text.as_bytes()] {
+            let refused = svc
+                .auth
+                .web_authn_authentication_finish(finish_with(other))
+                .await
+                .unwrap_err();
+            assert_eq!(refused.code(), tonic::Code::InvalidArgument);
+        }
 
+        assert_eq!(start.challenge, challenge);
         let signed_in = svc
             .auth
-            .web_authn_authentication_finish(finish_with(&start.challenge))
+            .web_authn_authentication_finish(finish_with(&challenge))
             .await
             .expect("signed in");
         let set = generation(&signed_in).expect("a refresh generation");

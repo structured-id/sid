@@ -78,6 +78,9 @@ async fn test_get_anomaly_event_log_with_events() {
     assert_eq!(log.events.len(), 3);
     assert_eq!(log.events[0].rule_id, "brute_force");
     assert_eq!(log.events[0].risk_score, 95);
+    // The address is its octets, never text.
+    let address = log.events[0].ip_address.as_ref().unwrap();
+    assert_eq!(address.value, [10, 0, 0, 1]);
 }
 
 #[tokio::test]
