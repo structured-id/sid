@@ -153,16 +153,25 @@ const EXPIRE_SQL: &str = "UPDATE durable_work SET state = 'expired', lease_owner
 
 /// What a claim has to do: whether open work passed its expiry, and whether
 /// any can be claimed, each asked through the index its update uses. An idle
-/// scan is this one read, with no update finding nothing.
-const SCAN_SQL: &str = "SELECT EXISTS (SELECT 1 FROM durable_work
-         WHERE kind = ANY($1) AND state IN ('pending', 'claimed')
-           AND expires_at IS NOT NULL AND expires_at <= NOW()),
-     EXISTS (SELECT 1 FROM durable_work
-         WHERE kind = ANY($1) AND state = 'pending' AND not_before <= NOW()
-           AND (expires_at IS NULL OR expires_at > NOW()))
-     OR EXISTS (SELECT 1 FROM durable_work
-         WHERE kind = ANY($1) AND state = 'claimed' AND lease_until <= NOW()
-           AND (expires_at IS NULL OR expires_at > NOW()))";
+/// scan is this one read, with no update finding nothing. Each kind's first
+/// item is read in index order, as the claim reads them: asked only whether
+/// one exists, the planner expecting many due reads the whole table instead,
+/// ended work included, whenever none is.
+const SCAN_SQL: &str = "SELECT EXISTS (SELECT 1 FROM unnest($1::text[]) k(kind)
+         CROSS JOIN LATERAL (SELECT id FROM durable_work
+             WHERE kind = k.kind AND state IN ('pending', 'claimed')
+               AND expires_at IS NOT NULL AND expires_at <= NOW()
+             ORDER BY expires_at LIMIT 1) expired),
+     EXISTS (SELECT 1 FROM unnest($1::text[]) k(kind)
+         CROSS JOIN LATERAL (SELECT id FROM durable_work
+             WHERE kind = k.kind AND state = 'pending' AND not_before <= NOW()
+               AND (expires_at IS NULL OR expires_at > NOW())
+             ORDER BY not_before LIMIT 1) due)
+     OR EXISTS (SELECT 1 FROM unnest($1::text[]) k(kind)
+         CROSS JOIN LATERAL (SELECT id FROM durable_work
+             WHERE kind = k.kind AND state = 'claimed' AND lease_until <= NOW()
+               AND (expires_at IS NULL OR expires_at > NOW())
+             ORDER BY lease_until LIMIT 1) lapsed)";
 
 /// The work a claim takes. Each kind gives its first `limit` unlocked items
 /// from the due and the lease indexes, locked as they are read, so the read

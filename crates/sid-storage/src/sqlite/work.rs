@@ -196,21 +196,13 @@ impl WorkStore for SqliteBackend {
         if kinds.is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
-        let now = jiff::Timestamp::now();
-        let now_s = fmt_dt(&now);
-        let lease_until = fmt_dt(
-            &jiff::SignedDuration::try_from(lease)
-                .ok()
-                .and_then(|lease| now.checked_add(lease).ok())
-                .ok_or_else(|| SidError::Validation("lease out of range".into()))?,
-        );
         // The kinds travel as one JSON array bound to a fixed statement.
         let kinds_json =
             serde_json::to_string(&kinds.iter().map(WorkKind::as_str).collect::<Vec<_>>())
                 .map_err(|e| SidError::Internal(format!("work kinds: {e}")))?;
         let found: bool = sqlx::query_scalar(SCAN_SQL)
             .bind(&kinds_json)
-            .bind(&now_s)
+            .bind(fmt_dt(&jiff::Timestamp::now()))
             .fetch_one(&self.pool)
             .await
             .map_err(storage)?;
@@ -221,6 +213,16 @@ impl WorkStore for SqliteBackend {
         let mut tx = sqlx::Connection::begin_with(&mut *conn, "BEGIN IMMEDIATE")
             .await
             .map_err(storage)?;
+        // The moment of the claim, read under the write lock: work can pass
+        // its validity while the claim waits for the writer.
+        let now = jiff::Timestamp::now();
+        let now_s = fmt_dt(&now);
+        let lease_until = fmt_dt(
+            &jiff::SignedDuration::try_from(lease)
+                .ok()
+                .and_then(|lease| now.checked_add(lease).ok())
+                .ok_or_else(|| SidError::Validation("lease out of range".into()))?,
+        );
 
         // Past its validity: expired, never attempted again.
         sqlx::query(EXPIRE_SQL)
