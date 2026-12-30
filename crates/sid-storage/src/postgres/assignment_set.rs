@@ -124,6 +124,22 @@ impl PostgresBackend {
             .map_err(read_failed)
     }
 
+    /// Lock, in `tx`, the assignments it removes, in one order. Before any
+    /// fence is checked: a fence share-locks the assignment that authorizes
+    /// the removal, which may be one of these, and two removals sharing it
+    /// would each wait for the other.
+    pub(super) async fn lock_removed_in_tx(
+        tx: &mut Tx<'_>,
+        removed: &[RoleAssignmentId],
+    ) -> SidResult<()> {
+        sqlx::query("SELECT 1 FROM role_assignments WHERE id = ANY($1) ORDER BY id FOR UPDATE")
+            .bind(removed)
+            .execute(&mut **tx)
+            .await
+            .map_err(|e| SidError::Storage(format!("lock removed role assignments: {e}")))?;
+        Ok(())
+    }
+
     pub(super) async fn replace_role_assignment_set(
         &self,
         change: &AssignmentSetChange,
@@ -139,13 +155,15 @@ impl PostgresBackend {
         let failed = |e: sqlx::Error| SidError::Storage(format!("replace role assignments: {e}"));
         let mut tx = self.pool.begin().await.map_err(failed)?;
         // The locks in the order every assignment write takes them: the
-        // administrators, the fenced authority, then the set's revision.
+        // administrators, the assignments removed, the fenced authority, then
+        // the set's revision, which a removal's trigger takes after its row.
         let removed: Vec<RoleAssignmentId> = change.delete.iter().map(|(id, _)| *id).collect();
         let administrators = if removed.is_empty() {
             Vec::new()
         } else {
             Self::administrator_assignments_in_tx(&mut tx).await?
         };
+        Self::lock_removed_in_tx(&mut tx, &removed).await?;
         let fences = change
             .create
             .iter()
@@ -155,13 +173,6 @@ impl PostgresBackend {
         for fence in fences {
             Self::check_assignment_fence_in_tx(&mut tx, fence).await?;
         }
-        // The removed assignments before their set, in one order, as a
-        // single removal locks its row before its trigger takes the set.
-        sqlx::query("SELECT 1 FROM role_assignments WHERE id = ANY($1) ORDER BY id FOR UPDATE")
-            .bind(&removed)
-            .execute(&mut *tx)
-            .await
-            .map_err(failed)?;
         let current = Self::lock_set_in_tx(&mut tx, set).await?;
         if current != change.expected_revision {
             return Err(SidError::AssignmentSetChanged { current });

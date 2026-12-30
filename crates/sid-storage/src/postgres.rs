@@ -6536,6 +6536,7 @@ impl StorageBackend for PostgresBackend {
         // assignment, and two administrators revoking at once would each wait
         // for the other's share lock.
         Self::keep_last_administrator_in_tx(&mut tx, id).await?;
+        Self::lock_removed_in_tx(&mut tx, &[id]).await?;
         Self::check_assignment_fence_in_tx(&mut tx, fence).await?;
         let removed: Option<(Option<sid_core::models::ProvisioningConnectorId>,)> = sqlx::query_as(
             "DELETE FROM role_assignments WHERE id = $1 RETURNING provisioning_connector_id",

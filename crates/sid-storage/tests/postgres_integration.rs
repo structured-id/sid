@@ -1395,6 +1395,111 @@ async fn a_move_keeps_every_narrowing() {
     .await;
 }
 
+/// Two changes at once remove the assignment that authorizes them, in an
+/// installation with no administrator to queue on: one commits, the other is
+/// refused as deciding on what is gone. Both are stopped at the role, which
+/// the fence reads after the assignment. Bug prevented: each held the
+/// assignment shared from its fence and waited for the other to remove it, so
+/// PostgreSQL aborted one of them with a storage error.
+#[tokio::test]
+async fn concurrent_removals_of_their_own_authority_never_deadlock() {
+    use sid_core::models::{
+        AssignmentFence, AssignmentSet, AssignmentSetChange, AuthorityBasis, ProjectId, Role,
+        RoleAssignment, RoleAssignmentPrincipal,
+    };
+    use sid_plugin::conformance::backend::{create_test_profile, test_audit};
+    in_isolated_postgres(|backend| async move {
+        backend.ensure_system_project(test_audit()).await.unwrap();
+        let mut role = Role::new(ProjectId::SYSTEM, "documents", "Documents");
+        role.permissions = vec!["documents:read".into()];
+        backend.create_role(&role, test_audit()).await.unwrap();
+
+        for replaces in [true, false] {
+            let holder = create_test_profile(&format!("holder_{replaces}"));
+            backend.create_profile(&holder, test_audit()).await.unwrap();
+            let held = RoleAssignment::new(RoleAssignmentPrincipal::Profile(holder.id), role.id);
+            backend
+                .create_role_assignment(&held, test_audit())
+                .await
+                .unwrap();
+            let set = AssignmentSet::of(&held);
+            let (revision, _) = backend.role_assignment_set(&set).await.unwrap();
+            let fence = AssignmentFence {
+                basis: AuthorityBasis {
+                    assignment: held.id,
+                    revision: 0,
+                    member: None,
+                },
+                role: (role.id, role.permissions.iter().cloned().collect()),
+                recipient_membership: None,
+            };
+
+            let mut role_held = backend.pool().begin().await.unwrap();
+            sqlx::query("SELECT 1 FROM roles WHERE id = $1 FOR UPDATE")
+                .bind(role.id)
+                .execute(&mut *role_held)
+                .await
+                .unwrap();
+            let changes: Vec<_> = (0..2)
+                .map(|_| {
+                    let (backend, set, fence) = (backend.clone(), set.clone(), fence.clone());
+                    let removed = held.id;
+                    tokio::spawn(async move {
+                        if !replaces {
+                            return backend
+                                .delete_role_assignment_fenced(removed, &fence, test_audit())
+                                .await;
+                        }
+                        let change = AssignmentSetChange {
+                            set,
+                            expected_revision: revision,
+                            create: vec![],
+                            delete: vec![(removed, fence)],
+                            hold: vec![],
+                        };
+                        backend
+                            .replace_role_assignments(&change, test_audit())
+                            .await
+                            .map(|_| true)
+                    })
+                })
+                .collect();
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                loop {
+                    let waiting: i64 = sqlx::query_scalar(
+                        "SELECT count(*) FROM pg_stat_activity
+                         WHERE datname = current_database() AND wait_event_type = 'Lock'",
+                    )
+                    .fetch_one(backend.pool())
+                    .await
+                    .unwrap();
+                    if waiting == 2 {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("both changes wait");
+            role_held.commit().await.unwrap();
+
+            let mut committed = 0;
+            for change in changes {
+                match change.await.unwrap() {
+                    Ok(true) => committed += 1,
+                    Ok(false)
+                    | Err(
+                        sid_core::Error::Fenced(_) | sid_core::Error::AssignmentSetChanged { .. },
+                    ) => {}
+                    Err(other) => panic!("replaces: {replaces}: {other}"),
+                }
+            }
+            assert_eq!(committed, 1, "replaces: {replaces}");
+        }
+    })
+    .await;
+}
+
 /// Bug prevented: a set replacement locked the set's revision before the
 /// assignments it removes, the reverse of a single removal (the assignment,
 /// then its set from the trigger): with a removal of the same assignment
