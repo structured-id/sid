@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.141](https://github.com/structured-id/sid/compare/v0.2.140...v0.2.141) - 2026-12-30
+
+### Fixed
+
+- *(api)* send challenges and addresses as bytes ([#1350](https://github.com/structured-id/sid/pull/1350))
+
+### Other
+
+- *(passwords)* keep the reset digest as bytes ([#1353](https://github.com/structured-id/sid/pull/1353))
+
 ## [0.2.140](https://github.com/structured-id/sid/compare/v0.2.139...v0.2.140) - 2026-12-30
 
 ### Fixed
