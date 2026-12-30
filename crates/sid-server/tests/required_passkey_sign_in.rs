@@ -639,6 +639,38 @@ async fn another_contexts_passkey_completes_no_pending_sign_in() {
     );
 }
 
+/// Where the account's passkey asks its assertion, a Start by a sign-in that
+/// registered none itself is refused as owing no registration, not told a
+/// step left by its own. Bug prevented: another context's registration
+/// answered as this sign-in's lost one.
+#[tokio::test]
+async fn another_contexts_passkey_names_no_step_at_start() {
+    let (svc, _policy, profile) = services(requiring(&[], true), None).await;
+    let mut client = guarded(&svc).await;
+    let first = sign_in(&svc).await.expect("pending context");
+    svc.storage
+        .create_credential(
+            &Credential::new(
+                profile,
+                CredentialType::WebAuthn,
+                CredentialData::new(b"another context's passkey".to_vec()),
+                Some("Elsewhere".into()),
+            ),
+            AuditEntry::system("test", "passkey").into(),
+        )
+        .await
+        .unwrap();
+
+    let refused = client
+        .web_authn_registration_start(pending_step(&bearer(&first), Default::default()))
+        .await
+        .expect_err("this sign-in registered nothing");
+    assert_eq!(
+        refused.get_details_error_info().map(|i| i.reason),
+        Some("INVALID_STATE".to_string())
+    );
+}
+
 /// A sign-in from a new device, under a policy that a password meets but that
 /// requires a passkey (one that does not count as a second factor), owes the
 /// anomaly rule's step-up first: the passkey registration is refused until a
@@ -1043,9 +1075,12 @@ fn cookie_of<T>(response: &Response<T>) -> String {
 /// The sign-in page walks the same path as the native client, by its
 /// pending cookie and CSRF token through the guard: the registration owes
 /// the assertion, which completes the sign-in and answers with the new
-/// session cookie. The pending cookie then opens nothing more. Bug
-/// prevented: a browser sign-in left with a stored passkey and a pending
-/// cookie no step-up accepted.
+/// session cookie. The pending cookie then opens nothing more. A page loaded
+/// again after the Finish's answer was lost no longer holds the passkey it
+/// created and starts the step anew: it is told the assertion that remains,
+/// and no second registration starts. Bugs prevented: a browser sign-in left
+/// with a stored passkey and a pending cookie no step-up accepted; a reloaded
+/// page refused at Start, offering a passkey it can never add.
 #[tokio::test]
 async fn the_sign_in_page_registers_then_asserts_the_required_passkey() {
     use sid_proto::sid::v1::{
@@ -1082,6 +1117,18 @@ async fn the_sign_in_page_registers_then_asserts_the_required_passkey() {
         .expect_err("the password alone does not meet the passkey's protection");
     assert_eq!(
         owed.get_details_error_info().map(|i| i.reason),
+        Some("STEP_UP_REQUIRED".to_string())
+    );
+    assert_eq!(passkeys(&svc, profile).await, 1);
+
+    // The answer lost and the page loaded again: it starts the step anew.
+    let started_again = client
+        .web_authn_registration_start(from_sign_in_page(Default::default(), &cookie, &csrf))
+        .await
+        .expect_err("the passkey is registered already");
+    assert_eq!(started_again.code(), Code::FailedPrecondition);
+    assert_eq!(
+        started_again.get_details_error_info().map(|i| i.reason),
         Some("STEP_UP_REQUIRED".to_string())
     );
     assert_eq!(passkeys(&svc, profile).await, 1);

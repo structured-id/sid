@@ -1571,6 +1571,20 @@ impl SignIn {
         .await
     }
 
+    /// What starting a passkey registration means for `pending` now, under
+    /// the requirements `login_policy` states.
+    pub(crate) async fn registration_start(
+        &self,
+        login_policy: &dyn sid_authn::login_policy::LoginPolicySource,
+        pending: &Session,
+    ) -> Result<sid_authn::second_factor::pending::RegistrationStart, SignInError> {
+        sid_authn::second_factor::pending::registration_start(
+            &self.pending_host(login_policy),
+            pending,
+        )
+        .await
+    }
+
     /// The sign-in the second factor of `completed` already completed,
     /// delivered again to that context after a lost response: the same
     /// session and credential (and, for a native client, the same first
