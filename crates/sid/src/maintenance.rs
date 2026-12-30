@@ -788,15 +788,6 @@ pub async fn revoke_unused_pats(storage: &dyn StorageBackend) -> u64 {
 const CREDENTIAL_ALERT_NAMESPACE: uuid::Uuid =
     uuid::Uuid::from_u128(0x9b47_2c1e_65fa_4d38_a0c2_e81f_3d96_7b54);
 
-/// How long after a credential expired a scan still announces it: a scan that
-/// was down catches up, and the announcement's own item outlives this time,
-/// so it is never announced again.
-const EXPIRED_CREDENTIAL_ANNOUNCED_FOR: SignedDuration = SignedDuration::from_hours(6 * 24);
-const _: () = assert!(
-    EXPIRED_CREDENTIAL_ANNOUNCED_FOR.as_secs()
-        < sid_authn::event_relay::RELAYED_FACT_RETENTION.as_secs()
-);
-
 /// The id of a machine-credential alert: the same alert gets the same id, so
 /// a repeated scan relays it once.
 fn credential_alert_id(alert: &str) -> String {
@@ -804,9 +795,10 @@ fn credential_alert_id(alert: &str) -> String {
 }
 
 /// One scan of machine credentials expiring within the alert window at
-/// `now`. Each alert is relayed as durable work whose id follows from the
-/// credential (and the day count), so an expiry is announced once and each
-/// day's warning once. Returns how many credentials it alerted about.
+/// `now`. An expiry is recorded on the credential in the transaction that owes
+/// its event, so it is announced once however late the scan runs. A warning's
+/// id follows from the credential and the day count, so each day warns once.
+/// Returns how many credentials it alerted about.
 pub async fn alert_credential_expiry(
     storage: &dyn StorageBackend,
     source: &str,
@@ -825,15 +817,12 @@ pub async fn alert_credential_expiry(
         let Some(exp) = cred.expires_at else {
             continue;
         };
-        let event = if exp <= now {
+        let relayed = if exp <= now {
             warn!(
                 kid = %cred.kid,
                 machine_user_id = %cred.machine_user_id,
                 "Machine credential expired, should be revoked"
             );
-            if now.duration_since(exp) > EXPIRED_CREDENTIAL_ANNOUNCED_FOR {
-                continue;
-            }
             let mut event = Event::new(source, event_types::MACHINE_USER_CREDENTIAL_EXPIRED)
                 .with_subject(format!("machine_credential/{}", cred.kid))
                 .with_data(serde_json::json!({
@@ -842,7 +831,15 @@ pub async fn alert_credential_expiry(
                     "expired_at": exp.to_string(),
                 }));
             event.id = credential_alert_id(&format!("expired:{}", cred.kid));
-            event
+            let ctx = sid_core::models::MutationContext::from(AuditEntry::system(
+                "machine_user.credential.expire",
+                format!("{}:{}", cred.machine_user_id, cred.kid),
+            ))
+            .with_work(event.relay());
+            storage
+                .expire_machine_credential(&cred.kid, now, ctx)
+                .await
+                .map(|_| ())
         } else {
             let days_left = exp.duration_since(now).as_secs() / 86_400;
             info!(
@@ -860,9 +857,9 @@ pub async fn alert_credential_expiry(
                     "days_left": days_left,
                 }));
             event.id = credential_alert_id(&format!("expiring:{}:{days_left}", cred.kid));
-            event
+            sid_authn::event_relay::relay_observed(storage, &event).await
         };
-        if let Err(e) = sid_authn::event_relay::relay_observed(storage, &event).await {
+        if let Err(e) = relayed {
             warn!("Failed to relay credential expiry event: {}", e);
         }
     }

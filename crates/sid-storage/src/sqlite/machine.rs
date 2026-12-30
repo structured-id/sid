@@ -281,18 +281,18 @@ impl SqliteBackend {
         // BEGIN IMMEDIATE: the count and the insert are one step.
         let mut tx = self.begin_write().await?;
         if let Some(limit) = active_limit {
-            let usable: i64 = sqlx::query_scalar(
+            let held: i64 = sqlx::query_scalar(
                 "SELECT COUNT(*) FROM machine_user_credentials
-                 WHERE machine_user_id = ? AND status IN ('active', 'grace_period')",
+                 WHERE machine_user_id = ? AND status <> 'revoked'",
             )
             .bind(cred.machine_user_id)
             .fetch_one(&mut *tx)
             .await
             .map_err(|e| SidError::Storage(e.to_string()))?;
             // COUNT(*) is never negative.
-            if usable as u64 >= limit {
+            if held as u64 >= limit {
                 return Err(SidError::ResourceExhausted(format!(
-                    "machine user already holds {limit} usable credentials"
+                    "machine user already holds {limit} unrevoked credentials"
                 )));
             }
         }
@@ -313,7 +313,7 @@ impl SqliteBackend {
         // expiry when that comes first.
         let current: Option<Option<String>> = sqlx::query_scalar(
             "SELECT expires_at FROM machine_user_credentials
-             WHERE kid = ? AND machine_user_id = ? AND status = 'active'",
+             WHERE kid = ? AND machine_user_id = ? AND status IN ('active', 'expired')",
         )
         .bind(old_kid)
         .bind(machine_user_id)
@@ -329,7 +329,7 @@ impl SqliteBackend {
         };
         let moved = sqlx::query(
             "UPDATE machine_user_credentials SET status = 'grace_period', expires_at = ?
-             WHERE kid = ? AND machine_user_id = ? AND status = 'active'",
+             WHERE kid = ? AND machine_user_id = ? AND status IN ('active', 'expired')",
         )
         .bind(super::fmt_dt(&ends))
         .bind(old_kid)
@@ -356,7 +356,7 @@ impl SqliteBackend {
         let mut tx = self.begin_write().await?;
         let revoked = sqlx::query(
             "UPDATE machine_user_credentials SET status = 'revoked'
-             WHERE kid = ? AND machine_user_id = ? AND status IN ('active', 'grace_period')",
+             WHERE kid = ? AND machine_user_id = ? AND status <> 'revoked'",
         )
         .bind(kid)
         .bind(machine_user_id)
@@ -366,6 +366,31 @@ impl SqliteBackend {
         .rows_affected()
             == 1;
         if !revoked {
+            return Ok(false);
+        }
+        Self::commit_mutation(tx, &format!("machine_cred:{kid}"), audit).await?;
+        Ok(true)
+    }
+
+    pub(crate) async fn expire_machine_credential_impl(
+        &self,
+        kid: &str,
+        now: jiff::Timestamp,
+        audit: MutationContext,
+    ) -> SidResult<bool> {
+        let mut tx = self.begin_write().await?;
+        let expired = sqlx::query(
+            "UPDATE machine_user_credentials SET status = 'expired'
+             WHERE kid = ? AND status = 'active' AND expires_at <= ?",
+        )
+        .bind(kid)
+        .bind(fmt_dt(&now))
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| SidError::Storage(e.to_string()))?
+        .rows_affected()
+            == 1;
+        if !expired {
             return Ok(false);
         }
         Self::commit_mutation(tx, &format!("machine_cred:{kid}"), audit).await?;

@@ -6966,12 +6966,15 @@ impl StorageBackend for MockStorage {
                 "machine credential already exists".into(),
             ));
         }
-        let usable = inner
+        let held = inner
             .machine_credentials
             .iter()
-            .filter(|c| c.machine_user_id == cred.machine_user_id && c.status.is_usable())
+            .filter(|c| {
+                c.machine_user_id == cred.machine_user_id
+                    && c.status != sid_core::models::CredentialStatus::Revoked
+            })
             .count() as u64;
-        if active_limit.is_some_and(|limit| usable >= limit) {
+        if active_limit.is_some_and(|limit| held >= limit) {
             return Err(sid_core::Error::ResourceExhausted(
                 "too many machine credentials".into(),
             ));
@@ -6992,7 +6995,11 @@ impl StorageBackend for MockStorage {
         let rotates = |c: &MachineUserCredential| {
             c.kid == old_kid
                 && c.machine_user_id == machine_user_id
-                && c.status == sid_core::models::CredentialStatus::Active
+                && matches!(
+                    c.status,
+                    sid_core::models::CredentialStatus::Active
+                        | sid_core::models::CredentialStatus::Expired
+                )
         };
         if !inner.machine_credentials.iter().any(rotates) {
             return Ok(false);
@@ -7018,17 +7025,35 @@ impl StorageBackend for MockStorage {
         _audit: MutationContext,
     ) -> SidResult<bool> {
         let mut inner = self.inner.lock().unwrap();
-        match inner
-            .machine_credentials
-            .iter_mut()
-            .find(|c| c.kid == kid && c.machine_user_id == machine_user_id && c.status.is_usable())
-        {
+        match inner.machine_credentials.iter_mut().find(|c| {
+            c.kid == kid
+                && c.machine_user_id == machine_user_id
+                && c.status != sid_core::models::CredentialStatus::Revoked
+        }) {
             Some(c) => {
                 c.status = sid_core::models::CredentialStatus::Revoked;
                 Ok(true)
             }
             None => Ok(false),
         }
+    }
+    async fn expire_machine_credential(
+        &self,
+        kid: &str,
+        now: jiff::Timestamp,
+        audit: MutationContext,
+    ) -> SidResult<bool> {
+        let mut inner = self.inner.lock().unwrap();
+        let Some(index) = inner.machine_credentials.iter().position(|c| {
+            c.kid == kid
+                && c.status == sid_core::models::CredentialStatus::Active
+                && c.expires_at.is_some_and(|end| end <= now)
+        }) else {
+            return Ok(false);
+        };
+        inner.owe(&audit)?;
+        inner.machine_credentials[index].status = sid_core::models::CredentialStatus::Expired;
+        Ok(true)
     }
     async fn list_machine_credentials_by_user(
         &self,

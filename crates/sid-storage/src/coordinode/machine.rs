@@ -535,17 +535,17 @@ impl CoordinodeBackend {
                 )));
             }
             if let Some(limit) = active_limit {
-                let usable = machine_credentials_where(
+                let held = machine_credentials_where(
                     tx,
                     "k.machine_user_id = $value",
                     bin(k.machine_user_id.as_bytes()),
                 )?
                 .iter()
-                .filter(|c| c.status.is_usable())
+                .filter(|c| c.status != CredentialStatus::Revoked)
                 .count();
-                if u64::try_from(usable).is_ok_and(|n| n >= limit) {
+                if u64::try_from(held).is_ok_and(|n| n >= limit) {
                     return Err(SidError::ResourceExhausted(format!(
-                        "machine user already holds {limit} usable credentials"
+                        "machine user already holds {limit} unrevoked credentials"
                     )));
                 }
             }
@@ -568,7 +568,11 @@ impl CoordinodeBackend {
                 machine_credentials_where(tx, "k.kid = $value", Value::String(old_kid.clone()))?
                     .pop()
                     .filter(|c| {
-                        c.machine_user_id == machine && c.status == CredentialStatus::Active
+                        c.machine_user_id == machine
+                            && matches!(
+                                c.status,
+                                CredentialStatus::Active | CredentialStatus::Expired
+                            )
                     })
             else {
                 return Ok(Decision::Abandon(false));
@@ -604,7 +608,7 @@ impl CoordinodeBackend {
         self.transaction(move |tx| {
             let rows = tx.run(
                 "MATCH (k:SidMachineCredential) WHERE k.kid = $kid AND k.machine_user_id = $machine
-                   AND k.status IN ['active', 'grace_period']
+                   AND k.status <> 'revoked'
                  SET k.status = 'revoked' RETURN k.kid AS kid",
                 Params::default()
                     .with("kid", Value::String(kid.clone()))
@@ -614,6 +618,31 @@ impl CoordinodeBackend {
                 return Ok(Decision::Abandon(false));
             }
             take_turn(tx, "SidMachineUser", bin(machine.as_bytes()))?;
+            finalize(tx, &format!("machine_cred:{kid}"), ctx.clone())?;
+            Ok(Decision::Commit(true))
+        })
+        .await
+    }
+
+    pub(super) async fn expire_machine_credential(
+        &self,
+        kid: &str,
+        now: Timestamp,
+        ctx: MutationContext,
+    ) -> SidResult<bool> {
+        let kid = kid.to_owned();
+        self.transaction(move |tx| {
+            let rows = tx.run(
+                "MATCH (k:SidMachineCredential) WHERE k.kid = $kid
+                   AND k.status = 'active' AND k.expires_at <= $now
+                 SET k.status = 'expired' RETURN k.kid AS kid",
+                Params::default()
+                    .with("kid", Value::String(kid.clone()))
+                    .with("now", time(now)),
+            )?;
+            if rows.is_empty() {
+                return Ok(Decision::Abandon(false));
+            }
             finalize(tx, &format!("machine_cred:{kid}"), ctx.clone())?;
             Ok(Decision::Commit(true))
         })

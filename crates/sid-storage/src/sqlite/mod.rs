@@ -3243,6 +3243,15 @@ impl StorageBackend for SqliteBackend {
             .await
     }
 
+    async fn expire_machine_credential(
+        &self,
+        kid: &str,
+        now: Timestamp,
+        audit: MutationContext,
+    ) -> SidResult<bool> {
+        self.expire_machine_credential_impl(kid, now, audit).await
+    }
+
     async fn list_machine_credentials_by_user(
         &self,
         id: sid_core::models::MachineUserId,

@@ -2482,6 +2482,14 @@ impl sid_plugin::StorageBackend for MockStorage {
     ) -> Result<bool> {
         unimplemented!()
     }
+    async fn expire_machine_credential(
+        &self,
+        _: &str,
+        _: jiff::Timestamp,
+        _audit: MutationContext,
+    ) -> Result<bool> {
+        unimplemented!()
+    }
     async fn list_machine_credentials_by_user(
         &self,
         _: MachineUserId,

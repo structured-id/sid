@@ -2146,8 +2146,10 @@ pub trait StorageBackend:
 
     /// Store a new credential. An existing kid is refused with
     /// `Error::Conflict`. With `active_limit`, a machine user already holding
-    /// that many usable credentials is refused with `Error::ResourceExhausted`;
-    /// the count and the insert are one step for concurrent adds.
+    /// that many unrevoked credentials is refused with
+    /// `Error::ResourceExhausted`: an expired one keeps its place until it is
+    /// rotated or revoked. The count and the insert are one step for
+    /// concurrent adds.
     async fn add_machine_credential(
         &self,
         cred: &MachineUserCredential,
@@ -2155,10 +2157,10 @@ pub trait StorageBackend:
         ctx: MutationContext,
     ) -> Result<()>;
 
-    /// Rotate in one transaction: move `old_kid` of `machine_user_id` from
-    /// active to its grace period ending at `grace_until` (or at its own
+    /// Rotate in one transaction: move `old_kid` of `machine_user_id`, active
+    /// or expired, to its grace period ending at `grace_until` (or at its own
     /// earlier expiry) and store `new`. Returns `false`, writing nothing, when
-    /// `old_kid` is not an active credential of that machine user (revoked,
+    /// `old_kid` is not such a credential of that machine user (revoked,
     /// already rotated, someone else's).
     async fn rotate_machine_credential(
         &self,
@@ -2169,12 +2171,23 @@ pub trait StorageBackend:
         ctx: MutationContext,
     ) -> Result<bool>;
 
-    /// Revoke a usable credential of `machine_user_id`. Returns `false`,
-    /// writing nothing, when it has no usable credential with that kid.
+    /// Revoke a credential of `machine_user_id`. Returns `false`, writing
+    /// nothing, when it has no unrevoked credential with that kid.
     async fn revoke_machine_credential(
         &self,
         machine_user_id: MachineUserId,
         kid: &str,
+        ctx: MutationContext,
+    ) -> Result<bool>;
+
+    /// Record that the active credential `kid` expired by `now`, with the work
+    /// its announcement owes. Returns `false`, writing nothing, when `kid` is
+    /// not active or has not expired, so one expiry is recorded, and
+    /// announced, once.
+    async fn expire_machine_credential(
+        &self,
+        kid: &str,
+        now: Timestamp,
         ctx: MutationContext,
     ) -> Result<bool>;
 
@@ -2185,7 +2198,7 @@ pub trait StorageBackend:
     ) -> Result<Vec<MachineUserCredential>>;
 
     /// List all active machine credentials expiring within `within_days` days,
-    /// plus any already-expired but still Active credentials.
+    /// plus those past their expiry not yet recorded as expired.
     ///
     /// Used by the background credential expiry scanner.
     async fn list_expiring_machine_credentials(

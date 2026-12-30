@@ -125,10 +125,10 @@ fn credential_alert_ids_follow_the_alert() {
     );
 }
 
-/// An expired credential nobody revokes is announced once for good: hourly
-/// scans repeat the same fact while its item is kept, and stop before that
-/// item is purged. Bug prevented: every retention period announcing the same
-/// expiry again.
+/// An expired credential nobody revokes is announced once for good, however
+/// late the first scan after its expiry runs. Bugs prevented: a scan that was
+/// down for over a week never announcing the expiry; every retention period
+/// announcing the same expiry again.
 #[tokio::test]
 async fn an_expired_credential_is_announced_once() {
     use sid_authn::event_relay::{RELAYED_FACT_RETENTION, purge_relayed_facts};
@@ -145,7 +145,7 @@ async fn an_expired_credential_is_announced_once() {
     let mut credential =
         MachineUserCredential::new(user.id, "kid", MachineCredentialType::ClientSecret, "hash");
     let now = Timestamp::now();
-    credential.expires_at = Some(now - SignedDuration::from_mins(1));
+    credential.expires_at = Some(now - days(8));
     store
         .add_machine_credential(&credential, None, audit())
         .await

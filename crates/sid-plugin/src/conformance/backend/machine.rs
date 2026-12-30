@@ -369,6 +369,104 @@ pub async fn test_revoke_machine_credential_is_scoped(backend: &dyn StorageBacke
     );
 }
 
+/// An expiry is recorded once, with the work it owes, and only on an active
+/// credential past its end; the scan then no longer lists it. An expired
+/// credential keeps its place under the limit and still rotates or is revoked.
+pub async fn test_machine_credential_expiry_is_recorded_once(backend: &dyn StorageBackend) {
+    use sid_core::models::{AuditEntry, MutationContext, NewWork, WorkKind};
+    let mu = stored_machine_user(backend).await;
+    let now = Timestamp::now();
+    let (mut rotated, mut revoked, mut live) = (secret(&mu), secret(&mu), secret(&mu));
+    rotated.expires_at = Some(now - days(8));
+    revoked.expires_at = Some(now - days(1));
+    live.expires_at = Some(now + days(1));
+    for c in [&rotated, &revoked, &live] {
+        backend
+            .add_machine_credential(c, None, test_audit())
+            .await
+            .unwrap();
+    }
+    let owing = || {
+        let work = NewWork::new(
+            WorkKind::new(&format!("expiry_{}", uuid::Uuid::now_v7().simple())).unwrap(),
+            b"expired".to_vec(),
+        );
+        let ctx =
+            MutationContext::from(AuditEntry::system("test", "expiry")).with_work(work.clone());
+        (work.id, ctx)
+    };
+
+    let ((first, a), (second, b)) = (owing(), owing());
+    let (a, b) = tokio::join!(
+        backend.expire_machine_credential(&rotated.kid, now, a),
+        backend.expire_machine_credential(&rotated.kid, now, b),
+    );
+    let (a, b) = (a.unwrap(), b.unwrap());
+    assert!(a ^ b, "exactly one scan records the expiry: {a} {b}");
+    assert_eq!(backend.get_work(first).await.unwrap().is_some(), a);
+    assert_eq!(backend.get_work(second).await.unwrap().is_some(), b);
+    assert_eq!(
+        status_of(backend, &rotated.kid).await,
+        CredentialStatus::Expired
+    );
+    let (early, ctx) = owing();
+    assert!(
+        !backend
+            .expire_machine_credential(&live.kid, now, ctx)
+            .await
+            .unwrap()
+    );
+    assert!(backend.get_work(early).await.unwrap().is_none());
+    assert_eq!(
+        status_of(backend, &live.kid).await,
+        CredentialStatus::Active
+    );
+    assert!(
+        backend
+            .expire_machine_credential(&revoked.kid, now, owing().1)
+            .await
+            .unwrap()
+    );
+    let listed = backend.list_expiring_machine_credentials(7).await.unwrap();
+    assert!(
+        !listed
+            .iter()
+            .any(|c| c.kid == rotated.kid || c.kid == revoked.kid),
+        "a recorded expiry is still scanned"
+    );
+
+    let refused = backend
+        .add_machine_credential(&secret(&mu), Some(3), test_audit())
+        .await;
+    assert!(
+        matches!(refused, Err(Error::ResourceExhausted(_))),
+        "{refused:?}"
+    );
+    assert!(
+        backend
+            .rotate_machine_credential(
+                mu.id,
+                &rotated.kid,
+                &secret(&mu),
+                now + days(3),
+                test_audit()
+            )
+            .await
+            .unwrap()
+    );
+    assert_close(expiry_of(backend, &rotated.kid).await, now - days(8));
+    assert!(
+        backend
+            .revoke_machine_credential(mu.id, &revoked.kid, test_audit())
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        status_of(backend, &revoked.kid).await,
+        CredentialStatus::Revoked
+    );
+}
+
 /// A machine user resolves by its client id, and machine users list per
 /// project only.
 pub async fn test_machine_users_by_client_and_project(backend: &dyn StorageBackend) {
