@@ -323,7 +323,8 @@ impl Passkeys {
     /// Start registering the passkey the pending sign-in `pending` owes:
     /// only while its authentication so far meets everything but that
     /// registration, under the requirements `login_policy` states. The
-    /// ceremony is bound to that pending context and its account.
+    /// ceremony is bound to that pending context and its account. Once that
+    /// registration stored its passkey, the step still owed is the answer.
     pub async fn pending_registration_start(
         &self,
         sign_in: &SignIn,
@@ -335,6 +336,14 @@ impl Passkeys {
             // A proof that no longer holds (a kept factor revoked) is refused
             // as such, not as a registration the sign-in does not owe.
             sign_in.proofs_hold(pending).await?;
+            // Its own passkey is stored already and the answer was lost: the
+            // step that remains is named, as a repeated Finish names it.
+            if let Some(unmet) = sign_in
+                .owed_after_registration(login_policy, pending)
+                .await?
+            {
+                return Err(SignInError::Rules(SignInRefusal::StepUp(unmet)).into());
+            }
             return Err(PasskeyError::RegistrationNotOwed);
         }
         // A password replaced since the first factor, or a factor kept for

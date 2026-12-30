@@ -1021,6 +1021,27 @@ where
         .await?)
 }
 
+/// The step-up `pending` still owes once its own registration bound its
+/// passkey, for a context that starts that registration again, its answer
+/// lost. `None` when it registered none itself, or what it proved suffices.
+pub async fn owed_after_registration<H: PendingSignInHost>(
+    host: &H,
+    pending: &Session<H::Owner>,
+) -> Result<Option<Unmet>, H::Error>
+where
+    H::Owner: PartialEq + Copy,
+{
+    if !registered_own_passkey(host, pending).await? {
+        return Ok(None);
+    }
+    let requirements = current_requirements(host, pending).await?;
+    let (proved, _) = host.proofs().proved(pending).await?;
+    Ok(match requirements.decide(&proved, Timestamp::now()) {
+        LoginDecision::StepUp(unmet) => Some(unmet),
+        _ => None,
+    })
+}
+
 /// What a registration's completion came to.
 pub enum RegistrationCompletion {
     /// The sign-in completed; with a passkey given, it was bound in the same

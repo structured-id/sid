@@ -1571,6 +1571,20 @@ impl SignIn {
         .await
     }
 
+    /// The step-up `pending` still owes once its own registration bound its
+    /// passkey, under the requirements `login_policy` states.
+    pub(crate) async fn owed_after_registration(
+        &self,
+        login_policy: &dyn sid_authn::login_policy::LoginPolicySource,
+        pending: &Session,
+    ) -> Result<Option<sid_authn::login_policy::Unmet>, SignInError> {
+        sid_authn::second_factor::pending::owed_after_registration(
+            &self.pending_host(login_policy),
+            pending,
+        )
+        .await
+    }
+
     /// The sign-in the second factor of `completed` already completed,
     /// delivered again to that context after a lost response: the same
     /// session and credential (and, for a native client, the same first
