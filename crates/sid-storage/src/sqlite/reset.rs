@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Password reset sessions for SQLite backend.
 
+use super::password_history::fixed32;
 use super::profile::insert_credential;
 use super::session::row_to_session;
 use super::{SqliteBackend, col, dt_col, dt_col_opt, fmt_dt, fmt_dt_opt, uuid_col};
@@ -18,7 +19,7 @@ fn row_to_reset_session(row: &sqlx::sqlite::SqliteRow) -> SidResult<PasswordRese
         profile_id: col(row, "profile_id")?,
         email: col(row, "email")?,
         destination: col(row, "destination")?,
-        token_hash: col(row, "token_hash")?,
+        token_hash: fixed32(row, "token_hash")?,
         sealed_token: col(row, "sealed_token")?,
         status: col::<String>(row, "status")?
             .parse()
@@ -47,7 +48,7 @@ impl SqliteBackend {
         .bind(session.profile_id)
         .bind(&session.email)
         .bind(&session.destination)
-        .bind(&session.token_hash)
+        .bind(session.token_hash.as_slice())
         .bind(&session.sealed_token)
         .bind(session.status.as_str())
         .bind(fmt_dt(&session.created_at))

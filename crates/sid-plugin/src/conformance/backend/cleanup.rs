@@ -192,17 +192,17 @@ pub async fn test_delete_expired_reset_sessions(backend: &dyn StorageBackend) {
         .create_profile(&profile, test_audit())
         .await
         .unwrap();
-    let reset = |hash: &str| {
+    let reset = |hash: [u8; 32]| {
         PasswordResetSession::new(
             profile.id,
             "r@sid.example.com".into(),
             "r@sid.example.com".into(),
-            hash.into(),
+            hash,
         )
     };
-    let mut expired = reset("h1");
+    let mut expired = reset([1; 32]);
     expired.expires_at = Timestamp::now() - Duration::from_mins(5);
-    let live = reset("h2");
+    let live = reset([2; 32]);
     for r in [&expired, &live] {
         backend.create_reset_session(r, test_audit()).await.unwrap();
     }

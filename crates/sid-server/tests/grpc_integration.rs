@@ -11189,12 +11189,8 @@ async fn test_verify_password_reset_wrong_token() {
     let profile = test_profile();
     let storage = MockStorage::new().with_profile(profile.clone());
 
-    use sha2::{Digest, Sha256};
     let correct_token = "correct_token_hex_value";
-    let token_hash: String = Sha256::digest(correct_token.as_bytes())
-        .iter()
-        .map(|b| format!("{:02x}", b))
-        .collect();
+    let token_hash = sid_authn::password_reset::token_hash(correct_token);
     let session = sid_core::models::PasswordResetSession::new(
         profile.id,
         "alice@sid.example.com".into(),
@@ -11225,12 +11221,8 @@ async fn test_verify_password_reset_correct_token() {
     let profile = test_profile();
     let storage = MockStorage::new().with_profile(profile.clone());
 
-    use sha2::{Digest, Sha256};
     let correct_token = "my_secret_reset_token";
-    let token_hash: String = Sha256::digest(correct_token.as_bytes())
-        .iter()
-        .map(|b| format!("{:02x}", b))
-        .collect();
+    let token_hash = sid_authn::password_reset::token_hash(correct_token);
     let session = sid_core::models::PasswordResetSession::new(
         profile.id,
         "alice@sid.example.com".into(),
@@ -11264,15 +11256,11 @@ async fn test_verify_password_reset_correct_token() {
 /// server can prepare the new password, instead of reading as already used.
 #[tokio::test]
 async fn test_verify_password_reset_before_keys_keeps_the_link() {
-    use sha2::{Digest, Sha256};
     use sid_plugin::StorageBackend;
     let profile = test_profile();
     let storage = MockStorage::new().with_profile(profile.clone());
     let token = "reset_token_before_keys";
-    let token_hash: String = Sha256::digest(token.as_bytes())
-        .iter()
-        .map(|b| format!("{:02x}", b))
-        .collect();
+    let token_hash = sid_authn::password_reset::token_hash(token);
     let session = sid_core::models::PasswordResetSession::new(
         profile.id,
         "alice@sid.example.com".into(),
@@ -11312,12 +11300,8 @@ async fn test_verify_password_reset_already_consumed() {
     let profile = test_profile();
     let storage = MockStorage::new().with_profile(profile.clone());
 
-    use sha2::{Digest, Sha256};
     let token = "token_for_double_use";
-    let token_hash: String = Sha256::digest(token.as_bytes())
-        .iter()
-        .map(|b| format!("{:02x}", b))
-        .collect();
+    let token_hash = sid_authn::password_reset::token_hash(token);
     let session = sid_core::models::PasswordResetSession::new(
         profile.id,
         "alice@sid.example.com".into(),
@@ -11393,12 +11377,8 @@ async fn prepared_reset() -> (
     );
     earlier.client_id = Some("rp-client".into());
     earlier.issued = Some(common::issued_subject());
-    use sha2::{Digest, Sha256};
     let token = "reset-token";
-    let token_hash: String = Sha256::digest(token.as_bytes())
-        .iter()
-        .map(|b| format!("{:02x}", b))
-        .collect();
+    let token_hash = sid_authn::password_reset::token_hash(token);
     let reset = sid_core::models::PasswordResetSession::new(
         profile.id,
         "alice@sid.example.com".into(),

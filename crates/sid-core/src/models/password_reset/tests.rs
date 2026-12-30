@@ -3,8 +3,7 @@ use super::*;
 #[test]
 fn new_reset_session_defaults() {
     let pid = ProfileId::generate();
-    let session =
-        PasswordResetSession::new(pid, "a@b.com".into(), "A@b.com".into(), "hash123".into());
+    let session = PasswordResetSession::new(pid, "a@b.com".into(), "A@b.com".into(), [0xA7; 32]);
 
     assert_eq!(session.profile_id, pid);
     assert_eq!(session.email, "a@b.com");

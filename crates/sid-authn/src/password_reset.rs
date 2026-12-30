@@ -40,9 +40,9 @@ pub struct PendingReset {
     pub expires_at: jiff::Timestamp,
 }
 
-/// The SHA-256 a reset session keeps of its link's token, hex-encoded.
-pub fn token_hash(token: &str) -> String {
-    hex::encode(Sha256::digest(token.as_bytes()))
+/// The SHA-256 a reset session keeps of its link's token.
+pub fn token_hash(token: &str) -> [u8; 32] {
+    Sha256::digest(token.as_bytes()).into()
 }
 
 /// Starts password resets and reads their pending links.

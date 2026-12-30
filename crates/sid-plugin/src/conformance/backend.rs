@@ -2059,7 +2059,7 @@ pub async fn test_password_reset_completes_once(backend: &dyn StorageBackend) {
         profile.id,
         "r@sid.example.com".into(),
         "R@sid.example.com".into(),
-        "hash".into(),
+        [0xA7; 32],
     );
     reset.sealed_token = b"sealed".to_vec();
     backend
@@ -2073,9 +2073,11 @@ pub async fn test_password_reset_completes_once(backend: &dyn StorageBackend) {
             .unwrap(),
         1
     );
-    // The mailbox and the sealed token are kept for the link's delivery,
-    // and the deadline exactly, so the link and its mail expire together.
+    // The digest the link is checked against is kept byte for byte, the
+    // mailbox and the sealed token for its delivery, and the deadline
+    // exactly, so the link and its mail expire together.
     let stored = backend.get_reset_session(reset.id).await.unwrap().unwrap();
+    assert_eq!(stored.token_hash, reset.token_hash);
     assert_eq!(stored.destination, "R@sid.example.com");
     assert_eq!(stored.sealed_token, b"sealed");
     assert_eq!(stored.expires_at, reset.expires_at);
@@ -2145,7 +2147,7 @@ pub async fn test_password_reset_completes_once(backend: &dyn StorageBackend) {
         profile.id,
         "r@sid.example.com".into(),
         "r@sid.example.com".into(),
-        "hash2".into(),
+        [0xB8; 32],
     );
     expired.expires_at = Timestamp::now() - Duration::from_secs(1);
     backend
@@ -2205,7 +2207,7 @@ pub async fn test_password_reset_ends_and_fences_old_sign_ins(backend: &dyn Stor
             profile.id,
             "f@sid.example.com".into(),
             "f@sid.example.com".into(),
-            format!("fence-{limit}"),
+            [0xC9; 32],
         );
         backend
             .create_reset_session(&reset, test_audit())
@@ -3864,7 +3866,7 @@ pub async fn test_reset_session_create_never_replaces(backend: &dyn StorageBacke
         profile.id,
         "r@sid.example.com".into(),
         "r@sid.example.com".into(),
-        "h".into(),
+        [0xDA; 32],
     );
     backend
         .create_reset_session(&reset, test_audit())

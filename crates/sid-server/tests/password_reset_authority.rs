@@ -9,7 +9,6 @@ use common::mock_storage::MockStorage;
 use common::{TestServices, test_profile, zkpp_client as client};
 use rand::rand_core::UnwrapErr;
 use rand::rngs::SysRng;
-use sha2::{Digest, Sha256};
 use sid_core::models::{AuditEntry, Credential, CredentialType, PasswordResetSession, Profile};
 use sid_opaque_ke::{ClientLogin, ClientLoginFinishParameters, CredentialResponse};
 use sid_pake_core::pallas_opaque::PallasCipherSuite;
@@ -51,10 +50,7 @@ fn request<T>(message: T, device: bool) -> Request<T> {
 /// replacement password's history context, whose operation names the reset.
 async fn verified_reset(svc: &TestServices, profile: &Profile) -> PasswordHistoryContext {
     let token = "reset-token";
-    let token_hash: String = Sha256::digest(token.as_bytes())
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
+    let token_hash = sid_authn::password_reset::token_hash(token);
     let reset = PasswordResetSession::new(
         profile.id,
         "alice@sid.example.com".into(),

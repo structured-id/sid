@@ -1128,7 +1128,7 @@ async fn activity(source: &SqliteBackend, installation: &Installation, profile: 
                 profile.id,
                 "coverage@sid.example.com".into(),
                 "coverage@sid.example.com".into(),
-                "reset-hash".into(),
+                [0xA7; 32],
             ),
             ctx(),
         )

@@ -672,10 +672,7 @@ impl<'a> PasswordResets<'a> {
 
         use subtle::ConstantTimeEq;
         let computed = sid_authn::password_reset::token_hash(&request.token);
-        let matches: bool = computed
-            .as_bytes()
-            .ct_eq(session.token_hash.as_bytes())
-            .into();
+        let matches: bool = computed.ct_eq(&session.token_hash).into();
         if !matches {
             return Err(PasswordError::ResetTokenInvalid);
         }

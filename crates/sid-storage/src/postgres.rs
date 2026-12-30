@@ -11275,7 +11275,7 @@ impl StorageBackend for PostgresBackend {
         .bind(session.profile_id)
         .bind(&session.email)
         .bind(&session.destination)
-        .bind(&session.token_hash)
+        .bind(session.token_hash.as_slice())
         .bind(&session.sealed_token)
         .bind(session.status.as_str())
         .bind(session.created_at.pg())

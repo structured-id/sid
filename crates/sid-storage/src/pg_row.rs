@@ -1964,7 +1964,7 @@ pub struct PasswordResetSessionRow {
     pub profile_id: ProfileId,
     pub email: String,
     pub destination: String,
-    pub token_hash: String,
+    pub token_hash: Vec<u8>,
     pub sealed_token: Vec<u8>,
     pub status: String,
     pub created_at: PgTime,
@@ -1980,7 +1980,10 @@ impl PasswordResetSessionRow {
             profile_id: self.profile_id,
             email: self.email,
             destination: self.destination,
-            token_hash: self.token_hash,
+            token_hash: self
+                .token_hash
+                .try_into()
+                .map_err(|_| SidError::Storage("column token_hash: not 32 bytes".into()))?,
             sealed_token: self.sealed_token,
             status: self.status.parse().map_err(SidError::Storage)?,
             created_at: self.created_at.jiff(),
