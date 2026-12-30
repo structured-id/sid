@@ -136,7 +136,7 @@ async fn keep<H: PasswordSignInHost>(
 ) -> Result<OpaqueLoginId, H::Error> {
     let login_id = OpaqueLoginId::generate();
     host.pending()
-        .insert(&login_id.to_string(), pending)
+        .insert(&login_id.into_uuid().into(), pending)
         .await
         .map_err(PasswordSignInError::from)?;
     Ok(login_id)
@@ -266,7 +266,7 @@ pub async fn finish<H: PasswordSignInHost>(
     login: &OpaqueLoginId,
     finalization: &[u8],
 ) -> Result<Verified<H::Account>, H::Error> {
-    let pending = match host.pending().take(&login.to_string()).await {
+    let pending = match host.pending().take(&login.into_uuid().into()).await {
         Ok(pending) => pending.ok_or(PasswordSignInError::Expired)?,
         // A state this build cannot read (an earlier build's, without the
         // password's stored form to fence on) is spent: the client starts

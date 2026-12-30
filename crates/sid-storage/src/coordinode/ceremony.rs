@@ -10,12 +10,29 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use coordinode_core::graph::types::Value;
+use sid_core::models::CeremonyKey;
 use sid_core::{Error as SidError, Result as SidResult};
 use sid_plugin::{
     CeremonyCount, CeremonyEntry, CeremonyRecords, CeremonyStateStore, SingleUseAdmissions,
 };
 
-use super::{CoordinodeBackend, Decision, Params, Statements, get_bytes, get_int, slot};
+use super::{CoordinodeBackend, Decision, Params, Statements, get_bytes, get_int};
+
+/// The first byte of a key in its slot: the kind it is of, so keys of two
+/// kinds never share a slot.
+const UUID: u8 = 1;
+const BYTES: u8 = 2;
+const TEXT: u8 = 3;
+
+/// The node key of `key` in `namespace`.
+fn slot(namespace: &str, key: &CeremonyKey<'_>) -> SidResult<Vec<u8>> {
+    let (kind, value): (u8, &[u8]) = match key {
+        CeremonyKey::Uuid(id) => (UUID, id.as_bytes()),
+        CeremonyKey::Bytes(bytes) => (BYTES, bytes),
+        CeremonyKey::Text(text) => (TEXT, text.as_bytes()),
+    };
+    super::slot(namespace, &[&[kind], value].concat())
+}
 
 fn now() -> i64 {
     jiff::Timestamp::now().as_microsecond()
@@ -106,13 +123,18 @@ fn counted(tx: &Statements<'_>, slot: &[u8]) -> SidResult<Option<(i64, i64)>> {
         .transpose()
 }
 
-fn count_of(key: &str, count: i64) -> SidResult<u64> {
+fn count_of(key: &dyn std::fmt::Display, count: i64) -> SidResult<u64> {
     u64::try_from(count).map_err(|_| SidError::Storage(format!("count of {key} is {count}")))
 }
 
 /// Count one more event under `slot` in `tx`: the first opens a window of
 /// `window` from now, a later one within it adds to it. The count after it.
-fn count_once(tx: &Statements<'_>, slot: &[u8], key: &str, window: Duration) -> SidResult<u64> {
+fn count_once(
+    tx: &Statements<'_>,
+    slot: &[u8],
+    key: &CeremonyKey<'_>,
+    window: Duration,
+) -> SidResult<u64> {
     let now = now();
     let held = counted(tx, slot)?;
     let (count, ends) = match held {
@@ -153,12 +175,17 @@ fn purge(tx: &Statements<'_>, label: &str, deadline: &str) -> SidResult<u64> {
         .map(|row| get_int(row, "n"))
         .transpose()?
         .unwrap_or(0);
-    count_of(label, n)
+    count_of(&label, n)
 }
 
 #[async_trait]
 impl SingleUseAdmissions for CoordinodeBackend {
-    async fn admit_once(&self, namespace: &str, key: &str, ttl: Duration) -> SidResult<bool> {
+    async fn admit_once(
+        &self,
+        namespace: &str,
+        key: &CeremonyKey<'_>,
+        ttl: Duration,
+    ) -> SidResult<bool> {
         let slot = slot(namespace, key)?;
         self.transaction(move |tx| {
             let now = now();
@@ -175,7 +202,7 @@ impl SingleUseAdmissions for CoordinodeBackend {
     async fn admit_for(
         &self,
         namespace: &str,
-        key: &str,
+        key: &CeremonyKey<'_>,
         holder: &[u8],
         ttl: Duration,
     ) -> SidResult<bool> {
@@ -201,7 +228,7 @@ impl CeremonyStateStore for CoordinodeBackend {
     async fn put_ceremony_state(
         &self,
         namespace: &str,
-        key: &str,
+        key: &CeremonyKey<'_>,
         value: &[u8],
         ttl: Duration,
     ) -> SidResult<()> {
@@ -217,7 +244,7 @@ impl CeremonyStateStore for CoordinodeBackend {
     async fn put_ceremony_state_owing(
         &self,
         namespace: &str,
-        key: &str,
+        key: &CeremonyKey<'_>,
         value: &[u8],
         ttl: Duration,
         owed: &sid_core::models::NewWork,
@@ -235,14 +262,17 @@ impl CeremonyStateStore for CoordinodeBackend {
     async fn create_ceremony_state(
         &self,
         namespace: &str,
-        key: &str,
+        key: &CeremonyKey<'_>,
         value: &[u8],
         ttl: Duration,
         limit: &sid_plugin::WindowLimit<'_>,
         ctx: sid_core::models::MutationContext,
     ) -> SidResult<sid_plugin::Creation> {
         let (state, value) = (slot(namespace, key)?, value.to_vec());
-        let (count, count_key) = (slot(limit.namespace, limit.key)?, limit.key.to_owned());
+        let (count, count_key) = (
+            slot(limit.namespace, limit.key)?,
+            limit.key.clone().into_owned(),
+        );
         let (window, max) = (limit.window, limit.max);
         let chain = format!("ceremony:{namespace}:{key}");
         self.transaction(move |tx| {
@@ -265,7 +295,7 @@ impl CeremonyStateStore for CoordinodeBackend {
     async fn replace_ceremony_state_owing(
         &self,
         namespace: &str,
-        key: &str,
+        key: &CeremonyKey<'_>,
         expected: &[u8],
         value: &[u8],
         ttl: Duration,
@@ -287,7 +317,11 @@ impl CeremonyStateStore for CoordinodeBackend {
         .await
     }
 
-    async fn take_ceremony_state(&self, namespace: &str, key: &str) -> SidResult<Option<Vec<u8>>> {
+    async fn take_ceremony_state(
+        &self,
+        namespace: &str,
+        key: &CeremonyKey<'_>,
+    ) -> SidResult<Option<Vec<u8>>> {
         let slot = slot(namespace, key)?;
         self.transaction(move |tx| match stored(tx, &slot)? {
             Some((value, expires)) if expires > now() => {
@@ -299,7 +333,11 @@ impl CeremonyStateStore for CoordinodeBackend {
         .await
     }
 
-    async fn read_ceremony_state(&self, namespace: &str, key: &str) -> SidResult<Option<Vec<u8>>> {
+    async fn read_ceremony_state(
+        &self,
+        namespace: &str,
+        key: &CeremonyKey<'_>,
+    ) -> SidResult<Option<Vec<u8>>> {
         let slot = slot(namespace, key)?;
         self.transaction(move |tx| {
             let now = now();
@@ -315,7 +353,7 @@ impl CeremonyStateStore for CoordinodeBackend {
     async fn replace_ceremony_state(
         &self,
         namespace: &str,
-        key: &str,
+        key: &CeremonyKey<'_>,
         expected: &[u8],
         value: &[u8],
         ttl: Duration,
@@ -337,10 +375,10 @@ impl CeremonyStateStore for CoordinodeBackend {
     async fn count_in_window(
         &self,
         namespace: &str,
-        key: &str,
+        key: &CeremonyKey<'_>,
         window: Duration,
     ) -> SidResult<u64> {
-        let (slot, key) = (slot(namespace, key)?, key.to_owned());
+        let (slot, key) = (slot(namespace, key)?, key.clone().into_owned());
         self.transaction(move |tx| {
             let count = count_once(tx, &slot, &key, window)?;
             Ok(Decision::Commit(count))
@@ -348,8 +386,8 @@ impl CeremonyStateStore for CoordinodeBackend {
         .await
     }
 
-    async fn read_count(&self, namespace: &str, key: &str) -> SidResult<u64> {
-        let (slot, key) = (slot(namespace, key)?, key.to_owned());
+    async fn read_count(&self, namespace: &str, key: &CeremonyKey<'_>) -> SidResult<u64> {
+        let (slot, key) = (slot(namespace, key)?, key.clone().into_owned());
         self.transaction(move |tx| {
             let now = now();
             let count = counted(tx, &slot)?
@@ -360,7 +398,7 @@ impl CeremonyStateStore for CoordinodeBackend {
         .await
     }
 
-    async fn clear_count(&self, namespace: &str, key: &str) -> SidResult<()> {
+    async fn clear_count(&self, namespace: &str, key: &CeremonyKey<'_>) -> SidResult<()> {
         let slot = slot(namespace, key)?;
         self.transaction(move |tx| {
             if counted(tx, &slot)?.is_none() {
@@ -498,14 +536,25 @@ impl CeremonyStateStore for CoordinodeBackend {
 }
 
 /// The namespace and key a slot was made of.
-fn unslot(slot: &[u8]) -> SidResult<(String, String)> {
+fn unslot(slot: &[u8]) -> SidResult<(String, CeremonyKey<'static>)> {
     let malformed = || SidError::Storage("malformed ceremony slot".into());
     let (length, rest) = slot.split_first_chunk::<4>().ok_or_else(malformed)?;
     let length = usize::try_from(u32::from_be_bytes(*length)).map_err(|_| malformed())?;
     let (namespace, key) = rest.split_at_checked(length).ok_or_else(malformed)?;
+    let (kind, value) = key.split_first().ok_or_else(malformed)?;
+    let key = match *kind {
+        UUID => uuid::Uuid::from_slice(value)
+            .map_err(|_| malformed())?
+            .into(),
+        BYTES => value.to_vec().into(),
+        TEXT => String::from_utf8(value.to_vec())
+            .map_err(|_| malformed())?
+            .into(),
+        _ => return Err(malformed()),
+    };
     Ok((
         String::from_utf8(namespace.to_vec()).map_err(|_| malformed())?,
-        String::from_utf8(key.to_vec()).map_err(|_| malformed())?,
+        key,
     ))
 }
 

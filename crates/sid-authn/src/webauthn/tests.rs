@@ -1,6 +1,7 @@
 use super::soft_authenticator::SoftAuthenticator;
 use super::*;
 use crate::test_support::key_manager;
+use base64::Engine as _;
 use sid_core::models::{CredentialType, ProfileId};
 use sid_plugin::InProcessCeremonyState;
 
@@ -132,7 +133,7 @@ async fn test_registration_options() {
         .map(|p| p["alg"].as_i64().unwrap())
         .collect();
     assert_eq!(algs, [-7, -257]);
-    assert_eq!(pk["challenge"], start.state_key);
+    assert_eq!(pk["challenge"], start.state_key.to_string());
 }
 
 /// A registered passkey signs in, is recorded with its new counter, and the

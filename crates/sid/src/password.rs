@@ -1083,7 +1083,7 @@ impl ImportedPasswordUpgrades {
         let upgrade = sid_ids::ImportedPasswordUpgradeId::generate();
         self.upgrades
             .insert(
-                &upgrade.to_string(),
+                &upgrade.into_uuid().into(),
                 &UpgradeState {
                     profile_id: profile.id,
                     credential_identifier,
@@ -1116,10 +1116,11 @@ impl ImportedPasswordUpgrades {
         context: AttemptContext<'_>,
         request: LegacyMigrateFinishRequest,
     ) -> Result<FirstFactorSignedIn, PasswordError> {
-        let upgrade = wire_id(request.upgrade_id.as_ref(), "upgrade_id")?;
+        let upgrade: sid_ids::ImportedPasswordUpgradeId =
+            wire_id(request.upgrade_id.as_ref(), "upgrade_id")?;
         let upgrade = self
             .upgrades
-            .take(&upgrade.to_string())
+            .take(&upgrade.into_uuid().into())
             .await
             .map_err(SignInError::from)?
             .ok_or(PasswordError::UpgradeExpired)?;

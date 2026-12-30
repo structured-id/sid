@@ -123,11 +123,15 @@ impl TotpReplayGuard {
     /// store is an error, never a pass.
     pub async fn first_use(
         &self,
-        owner: impl std::fmt::Display,
+        owner: impl Into<uuid::Uuid>,
         step: u64,
     ) -> sid_core::Result<bool> {
+        let owner: uuid::Uuid = owner.into();
+        let key = [owner.as_bytes().as_slice(), &step.to_be_bytes()]
+            .concat()
+            .into();
         self.admissions
-            .admit_once("totp-used", &format!("{owner}:{step}"), TOTP_USED_TTL)
+            .admit_once("totp-used", &key, TOTP_USED_TTL)
             .await
     }
 }

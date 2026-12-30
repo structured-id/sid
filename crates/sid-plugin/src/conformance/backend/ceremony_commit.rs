@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use sid_core::Error;
 use sid_core::models::{
-    CeremonyConsumption, NewWork, OperationCompletion, OperationKey, Project, WorkKind,
+    CeremonyConsumption, CeremonyKey, NewWork, OperationCompletion, OperationKey, Project, WorkKind,
 };
 use sid_plugin::storage::StorageBackend;
 use uuid::Uuid;
@@ -20,7 +20,7 @@ const TTL: Duration = Duration::from_secs(300);
 
 /// A pending ceremony with `stored` as its state, and its consumption.
 async fn pending(backend: &dyn StorageBackend, stored: &[u8]) -> CeremonyConsumption {
-    let key = Uuid::now_v7().to_string();
+    let key = CeremonyKey::from(Uuid::now_v7());
     backend
         .put_ceremony_state(NAMESPACE, &key, stored, TTL)
         .await
@@ -80,7 +80,7 @@ pub async fn test_a_changed_or_absent_ceremony_completes_nothing(backend: &dyn S
 
     let absent = CeremonyConsumption {
         namespace: NAMESPACE,
-        key: Uuid::now_v7().to_string(),
+        key: CeremonyKey::from(Uuid::now_v7()),
         stored: b"state".to_vec(),
     };
     let project = self::project();
@@ -94,7 +94,7 @@ pub async fn test_a_changed_or_absent_ceremony_completes_nothing(backend: &dyn S
 
 /// An expired ceremony completes nothing, though its row may remain.
 pub async fn test_an_expired_ceremony_completes_nothing(backend: &dyn StorageBackend) {
-    let key = Uuid::now_v7().to_string();
+    let key = CeremonyKey::from(Uuid::now_v7());
     backend
         .put_ceremony_state(NAMESPACE, &key, b"state", Duration::from_millis(1))
         .await
@@ -147,7 +147,7 @@ fn own_kind() -> WorkKind {
 
 /// A ceremony state stored with the work it owes commits both.
 pub async fn test_a_ceremony_state_commits_with_its_owed_work(backend: &dyn StorageBackend) {
-    let key = Uuid::now_v7().to_string();
+    let key = CeremonyKey::from(Uuid::now_v7());
     let work = NewWork::new(own_kind(), b"mail".to_vec());
 
     backend
@@ -165,7 +165,7 @@ pub async fn test_a_ceremony_state_commits_with_its_owed_work(backend: &dyn Stor
 /// A replacement commits with its owed work; one from a state no longer
 /// held stores neither.
 pub async fn test_a_replacement_commits_with_its_owed_work(backend: &dyn StorageBackend) {
-    let key = Uuid::now_v7().to_string();
+    let key = CeremonyKey::from(Uuid::now_v7());
     backend
         .put_ceremony_state(NAMESPACE, &key, b"first", TTL)
         .await
@@ -196,7 +196,7 @@ pub async fn test_a_replacement_commits_with_its_owed_work(backend: &dyn Storage
 /// Of two concurrent replacements of one state exactly one commits, with
 /// its own work: the other owes nothing.
 pub async fn test_concurrent_replacements_owe_once(backend: &dyn StorageBackend) {
-    let key = Uuid::now_v7().to_string();
+    let key = CeremonyKey::from(Uuid::now_v7());
     backend
         .put_ceremony_state(NAMESPACE, &key, b"first", TTL)
         .await
@@ -225,7 +225,7 @@ pub async fn test_concurrent_replacements_owe_once(backend: &dyn StorageBackend)
 }
 
 /// A limit no other scenario counts against.
-fn own_limit(key: &str, max: u64) -> sid_plugin::WindowLimit<'_> {
+fn own_limit<'a>(key: &'a CeremonyKey<'a>, max: u64) -> sid_plugin::WindowLimit<'a> {
     sid_plugin::WindowLimit {
         namespace: "test-ceremony-limit",
         key,
@@ -251,15 +251,15 @@ fn completion(namespace: &str, key: &OperationKey) -> OperationCompletion {
 /// replaced. Past the limit nothing is created, owed or counted.
 pub async fn test_a_creation_never_replaces_a_live_state(backend: &dyn StorageBackend) {
     use sid_plugin::Creation;
-    let key = Uuid::now_v7().to_string();
-    let counted = Uuid::now_v7().to_string();
+    let key = CeremonyKey::from(Uuid::now_v7());
+    let counted = CeremonyKey::from(Uuid::now_v7());
     let kind = own_kind();
     let first = NewWork::new(kind.clone(), b"first".to_vec());
     let late = NewWork::new(kind.clone(), b"late".to_vec());
     let limit = own_limit(&counted, 2);
-    let create = |value: &'static [u8], work: &NewWork, key: &str| {
+    let create = |value: &'static [u8], work: &NewWork, key: &CeremonyKey<'static>| {
         let ctx = test_audit().with_work(work.clone());
-        let key = key.to_owned();
+        let key = key.clone();
         async move {
             backend
                 .create_ceremony_state(NAMESPACE, &key, value, TTL, &limit, ctx)
@@ -283,7 +283,7 @@ pub async fn test_a_creation_never_replaces_a_live_state(backend: &dyn StorageBa
         1
     );
 
-    let expired = Uuid::now_v7().to_string();
+    let expired = CeremonyKey::from(Uuid::now_v7());
     backend
         .put_ceremony_state(NAMESPACE, &expired, b"old", Duration::from_millis(1))
         .await
@@ -302,7 +302,7 @@ pub async fn test_a_creation_never_replaces_a_live_state(backend: &dyn StorageBa
 
     // The limit of two is spent: a third creation writes and counts nothing.
     let over = NewWork::new(kind, b"over".to_vec());
-    let third = Uuid::now_v7().to_string();
+    let third = CeremonyKey::from(Uuid::now_v7());
     assert_eq!(create(b"over", &over, &third).await, Creation::Limited);
     assert!(
         backend
@@ -327,8 +327,8 @@ pub async fn test_a_creation_never_replaces_a_live_state(backend: &dyn StorageBa
 pub async fn test_a_recorded_creation_is_not_made_again_after_its_state_expired(
     backend: &dyn StorageBackend,
 ) {
-    let key = Uuid::now_v7().to_string();
-    let counted = Uuid::now_v7().to_string();
+    let key = CeremonyKey::from(Uuid::now_v7());
+    let counted = CeremonyKey::from(Uuid::now_v7());
     let namespace = format!("profile:{}", Uuid::now_v7().simple());
     let operation = OperationKey::parse(&Uuid::new_v4().to_string()).unwrap();
     let limit = own_limit(&counted, 5);
@@ -390,8 +390,8 @@ pub async fn test_a_recorded_creation_is_not_made_again_after_its_state_expired(
 /// work and count: the other owes and counts nothing.
 pub async fn test_concurrent_creations_owe_once(backend: &dyn StorageBackend) {
     use sid_plugin::Creation;
-    let key = Uuid::now_v7().to_string();
-    let counted = Uuid::now_v7().to_string();
+    let key = CeremonyKey::from(Uuid::now_v7());
+    let counted = CeremonyKey::from(Uuid::now_v7());
     let limit = own_limit(&counted, 5);
     let kind = own_kind();
     let (a, b) = (

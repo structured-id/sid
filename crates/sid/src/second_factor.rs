@@ -17,13 +17,14 @@ use sid_authn::second_factor::{
     FactorCeremonies, FactorError, FactorSpend, RECOVERY_CODE_AMR, TOTP_AMR,
 };
 use sid_authn::sign_in_delivery::{CeremonyClient, Delivery, SignedIn};
-use sid_authn::webauthn::{AssertionPurpose, AssertionResponse, WebAuthnServer};
+use sid_authn::webauthn::{AssertionPurpose, AssertionResponse, ChallengeKey, WebAuthnServer};
 use sid_core::Error as SidError;
 use sid_core::models::session::{AuthLevel, SessionDecayLevel};
 use sid_core::models::{
-    AuditEntry, Credential, CredentialFence, CredentialId, CredentialType, MutationContext,
-    OperationContext, ProfileId, Session, SessionId,
+    AuditEntry, CeremonyKey, Credential, CredentialFence, CredentialId, CredentialType,
+    MutationContext, OperationContext, ProfileId, Session, SessionId,
 };
+use sid_ids::StepUpChallengeId;
 use sid_plugin::CredentialStore;
 use sid_proto::sid::v1::{
     CompleteStepUpRequest, CompleteStepUpResponse, DeleteMfaCredentialRequest,
@@ -409,7 +410,7 @@ pub struct SecondFactors {
     ceremonies: FactorCeremonies<ProfileId>,
     /// The passkey ceremony of a pending step-up, keyed by session and
     /// step-up challenge: only a completion on the same session consumes it.
-    step_ups: ChallengeStore<String>,
+    step_ups: ChallengeStore<ChallengeKey>,
 }
 
 impl SecondFactors {
@@ -1096,12 +1097,9 @@ impl SecondFactors {
                     .authentication_start(AssertionPurpose::StepUp, passkeys)
                     .await
                     .map_err(|e| internal("start passkey step-up", e))?;
-                let challenge_id = sid_ids::StepUpChallengeId::generate();
+                let challenge_id = StepUpChallengeId::generate();
                 self.step_ups
-                    .insert(
-                        &step_up_key(&session.id.to_string(), &challenge_id.to_string()),
-                        &started.state_key,
-                    )
+                    .insert(&step_up_key(session.id, challenge_id), &started.state_key)
                     .await
                     .map_err(SignInError::from)?;
                 Ok(answer(
@@ -1199,7 +1197,7 @@ impl SecondFactors {
             sign_in,
             pending.profile_id,
             client_ip,
-            self.judge_step_up(sign_in, &pending.id.to_string(), &pending, request),
+            self.judge_step_up(sign_in, &pending, request),
         )
         .await?;
         // Every method the proof records completes the context, at the level
@@ -1254,17 +1252,16 @@ impl SecondFactors {
         })
     }
 
-    /// Judge the step-up proof `request` carries for `session`, keyed
-    /// `session_key` (its passkey challenges are that session's): the
-    /// methods it adds, the level it reaches and the recovery code it
-    /// spends with the commit that stores the elevation. The method must be
+    /// Judge the step-up proof `request` carries for `session`, whose own
+    /// passkey challenges alone it may answer: the methods it adds, the
+    /// level it reaches and the recovery code it spends with the commit that
+    /// stores the elevation. The method must be
     /// one the session's decay admits, checked before any proof is judged or
     /// spent, as the challenge request checks it: a one-phase method needs
     /// no challenge, so the completion is where the rule holds.
     async fn judge_step_up(
         &self,
         sign_in: &SignIn,
-        session_key: &str,
         session: &Session,
         request: CompleteStepUpRequest,
     ) -> Result<(Vec<&'static str>, AuthLevel, Option<FactorSpend>), SecondFactorError> {
@@ -1328,7 +1325,7 @@ impl SecondFactors {
                 let challenge_id = wire_id(request.challenge_id.as_ref(), "challenge_id")?;
                 let state_key = self
                     .step_ups
-                    .take(&step_up_key(session_key, &challenge_id.to_string()))
+                    .take(&step_up_key(session.id, challenge_id))
                     .await
                     .map_err(SignInError::from)?
                     .ok_or_else(expired)?;
@@ -1405,7 +1402,7 @@ impl SecondFactors {
             sign_in,
             profile_id,
             client_ip,
-            self.judge_step_up(sign_in, &claims.sid, &session, request),
+            self.judge_step_up(sign_in, &session, request),
         )
         .await?;
 
@@ -1521,7 +1518,7 @@ impl SecondFactors {
             sign_in,
             profile_id,
             client_ip,
-            self.judge_step_up(sign_in, &session_id.to_string(), &session, request),
+            self.judge_step_up(sign_in, &session, request),
         )
         .await?;
         let (expected, mut elevated) = self
@@ -1864,8 +1861,13 @@ impl SecondFactors {
 
 /// The kept passkey ceremony of a step-up: bound to the session that
 /// requested it, so a completion on another session cannot consume it.
-fn step_up_key(session_id: &str, challenge_id: &str) -> String {
-    format!("step-up:{session_id}:{challenge_id}")
+fn step_up_key(session: SessionId, challenge: StepUpChallengeId) -> CeremonyKey<'static> {
+    [
+        session.into_uuid().into_bytes(),
+        challenge.into_uuid().into_bytes(),
+    ]
+    .concat()
+    .into()
 }
 
 #[cfg(test)]

@@ -1278,6 +1278,16 @@ async fn test_new_ip_only_without_device_allows() {
 
 // ── Credential stuffing via the shared store ──
 
+/// Attempts are counted under the address's own octets, so an IPv4 address
+/// and the IPv6 address that maps it are counted apart.
+#[test]
+fn an_address_is_counted_under_its_octets() {
+    let v4: IpAddr = "10.0.0.1".parse().unwrap();
+    let mapped: IpAddr = "::ffff:10.0.0.1".parse().unwrap();
+    assert_eq!(ip_key(v4), vec![10, 0, 0, 1].into());
+    assert_ne!(ip_key(v4), ip_key(mapped));
+}
+
 /// The per-address threshold counts the attempts every replica recorded.
 #[tokio::test]
 async fn test_distributed_credential_stuffing() {

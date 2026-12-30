@@ -91,7 +91,7 @@ async fn a_commands_code_is_issued_once_whatever_its_retries() {
         .unwrap();
     assert!(matches!(retried, Issuance::Held), "{retried:?}");
     assert_eq!(owed_mails(&store).await.len(), 1, "one code, one email");
-    assert_eq!(store.read_count(REQUESTS, target).await.unwrap(), 1);
+    assert_eq!(store.read_count(REQUESTS, &target.into()).await.unwrap(), 1);
 }
 
 /// Two attempts of one command at once: one issues, the other is held;
@@ -112,7 +112,10 @@ async fn concurrent_attempts_of_a_command_issue_one_code() {
     assert_eq!(issued, 1);
     assert_eq!(owed_mails(&store).await.len(), 1);
     assert_eq!(
-        store.read_count(REQUESTS, "contact:raced").await.unwrap(),
+        store
+            .read_count(REQUESTS, &"contact:raced".into())
+            .await
+            .unwrap(),
         1
     );
 }
@@ -139,7 +142,7 @@ async fn a_repeat_of_the_last_admitted_request_is_held_not_limited() {
         Issuance::Held
     ));
     assert_eq!(
-        store.read_count(REQUESTS, target).await.unwrap(),
+        store.read_count(REQUESTS, &target.into()).await.unwrap(),
         RATE_LIMIT_MAX
     );
     assert!(matches!(
@@ -322,7 +325,7 @@ async fn right_code_signs_in_once_under_concurrency() {
 
 /// Age `session_id`'s stored session past its expiry.
 async fn expire(store: &Arc<SqliteBackend>, session_id: Uuid) {
-    let key = session_id.to_string();
+    let key = session_id.into();
     let mut session: StoredOtpSession = serde_json::from_slice(
         &store
             .read_ceremony_state(SESSIONS, &key)
@@ -441,10 +444,21 @@ struct ResendDuringVerify {
 
 #[async_trait::async_trait]
 impl sid_plugin::SingleUseAdmissions for ResendDuringVerify {
-    async fn admit_once(&self, n: &str, k: &str, ttl: Duration) -> sid_core::Result<bool> {
+    async fn admit_once(
+        &self,
+        n: &str,
+        k: &sid_core::models::CeremonyKey<'_>,
+        ttl: Duration,
+    ) -> sid_core::Result<bool> {
         self.inner.admit_once(n, k, ttl).await
     }
-    async fn admit_for(&self, n: &str, k: &str, v: &[u8], ttl: Duration) -> sid_core::Result<bool> {
+    async fn admit_for(
+        &self,
+        n: &str,
+        k: &sid_core::models::CeremonyKey<'_>,
+        v: &[u8],
+        ttl: Duration,
+    ) -> sid_core::Result<bool> {
         self.inner.admit_for(n, k, v, ttl).await
     }
 }
@@ -454,22 +468,30 @@ impl CeremonyStateStore for ResendDuringVerify {
     async fn put_ceremony_state(
         &self,
         n: &str,
-        k: &str,
+        k: &sid_core::models::CeremonyKey<'_>,
         v: &[u8],
         ttl: Duration,
     ) -> sid_core::Result<()> {
         self.inner.put_ceremony_state(n, k, v, ttl).await
     }
-    async fn take_ceremony_state(&self, n: &str, k: &str) -> sid_core::Result<Option<Vec<u8>>> {
+    async fn take_ceremony_state(
+        &self,
+        n: &str,
+        k: &sid_core::models::CeremonyKey<'_>,
+    ) -> sid_core::Result<Option<Vec<u8>>> {
         self.inner.take_ceremony_state(n, k).await
     }
-    async fn read_ceremony_state(&self, n: &str, k: &str) -> sid_core::Result<Option<Vec<u8>>> {
+    async fn read_ceremony_state(
+        &self,
+        n: &str,
+        k: &sid_core::models::CeremonyKey<'_>,
+    ) -> sid_core::Result<Option<Vec<u8>>> {
         self.inner.read_ceremony_state(n, k).await
     }
     async fn replace_ceremony_state(
         &self,
         n: &str,
-        k: &str,
+        k: &sid_core::models::CeremonyKey<'_>,
         expected: &[u8],
         v: &[u8],
         ttl: Duration,
@@ -481,7 +503,7 @@ impl CeremonyStateStore for ResendDuringVerify {
     async fn put_ceremony_state_owing(
         &self,
         n: &str,
-        k: &str,
+        k: &sid_core::models::CeremonyKey<'_>,
         v: &[u8],
         ttl: Duration,
         owed: &NewWork,
@@ -493,7 +515,7 @@ impl CeremonyStateStore for ResendDuringVerify {
     async fn replace_ceremony_state_owing(
         &self,
         n: &str,
-        k: &str,
+        k: &sid_core::models::CeremonyKey<'_>,
         expected: &[u8],
         v: &[u8],
         ttl: Duration,
@@ -503,7 +525,12 @@ impl CeremonyStateStore for ResendDuringVerify {
             .replace_ceremony_state_owing(n, k, expected, v, ttl, owed)
             .await
     }
-    async fn count_in_window(&self, n: &str, k: &str, window: Duration) -> sid_core::Result<u64> {
+    async fn count_in_window(
+        &self,
+        n: &str,
+        k: &sid_core::models::CeremonyKey<'_>,
+        window: Duration,
+    ) -> sid_core::Result<u64> {
         if n == ATTEMPTS
             && let Some((other, session)) = self.resend.lock().await.take()
         {
@@ -516,10 +543,18 @@ impl CeremonyStateStore for ResendDuringVerify {
         }
         self.inner.count_in_window(n, k, window).await
     }
-    async fn read_count(&self, n: &str, k: &str) -> sid_core::Result<u64> {
+    async fn read_count(
+        &self,
+        n: &str,
+        k: &sid_core::models::CeremonyKey<'_>,
+    ) -> sid_core::Result<u64> {
         self.inner.read_count(n, k).await
     }
-    async fn clear_count(&self, n: &str, k: &str) -> sid_core::Result<()> {
+    async fn clear_count(
+        &self,
+        n: &str,
+        k: &sid_core::models::CeremonyKey<'_>,
+    ) -> sid_core::Result<()> {
         self.inner.clear_count(n, k).await
     }
     async fn purge_expired_ceremony_state(&self) -> sid_core::Result<u64> {
@@ -577,10 +612,21 @@ struct LateAttempt {
 
 #[async_trait::async_trait]
 impl sid_plugin::SingleUseAdmissions for LateAttempt {
-    async fn admit_once(&self, _: &str, _: &str, _: Duration) -> sid_core::Result<bool> {
+    async fn admit_once(
+        &self,
+        _: &str,
+        _: &sid_core::models::CeremonyKey<'_>,
+        _: Duration,
+    ) -> sid_core::Result<bool> {
         Ok(true)
     }
-    async fn admit_for(&self, n: &str, k: &str, v: &[u8], ttl: Duration) -> sid_core::Result<bool> {
+    async fn admit_for(
+        &self,
+        n: &str,
+        k: &sid_core::models::CeremonyKey<'_>,
+        v: &[u8],
+        ttl: Duration,
+    ) -> sid_core::Result<bool> {
         self.inner.admit_for(n, k, v, ttl).await
     }
 }
@@ -590,16 +636,24 @@ impl CeremonyStateStore for LateAttempt {
     async fn put_ceremony_state(
         &self,
         n: &str,
-        k: &str,
+        k: &sid_core::models::CeremonyKey<'_>,
         v: &[u8],
         ttl: Duration,
     ) -> sid_core::Result<()> {
         self.inner.put_ceremony_state(n, k, v, ttl).await
     }
-    async fn take_ceremony_state(&self, n: &str, k: &str) -> sid_core::Result<Option<Vec<u8>>> {
+    async fn take_ceremony_state(
+        &self,
+        n: &str,
+        k: &sid_core::models::CeremonyKey<'_>,
+    ) -> sid_core::Result<Option<Vec<u8>>> {
         self.inner.take_ceremony_state(n, k).await
     }
-    async fn read_ceremony_state(&self, n: &str, k: &str) -> sid_core::Result<Option<Vec<u8>>> {
+    async fn read_ceremony_state(
+        &self,
+        n: &str,
+        k: &sid_core::models::CeremonyKey<'_>,
+    ) -> sid_core::Result<Option<Vec<u8>>> {
         // Read before the other attempt stored the session.
         if n == SESSIONS {
             return Ok(None);
@@ -609,7 +663,7 @@ impl CeremonyStateStore for LateAttempt {
     async fn replace_ceremony_state(
         &self,
         n: &str,
-        k: &str,
+        k: &sid_core::models::CeremonyKey<'_>,
         expected: &[u8],
         v: &[u8],
         ttl: Duration,
@@ -621,7 +675,7 @@ impl CeremonyStateStore for LateAttempt {
     async fn put_ceremony_state_owing(
         &self,
         n: &str,
-        k: &str,
+        k: &sid_core::models::CeremonyKey<'_>,
         v: &[u8],
         ttl: Duration,
         owed: &NewWork,
@@ -633,7 +687,7 @@ impl CeremonyStateStore for LateAttempt {
     async fn create_ceremony_state(
         &self,
         n: &str,
-        k: &str,
+        k: &sid_core::models::CeremonyKey<'_>,
         v: &[u8],
         ttl: Duration,
         limit: &sid_plugin::WindowLimit<'_>,
@@ -646,7 +700,7 @@ impl CeremonyStateStore for LateAttempt {
     async fn replace_ceremony_state_owing(
         &self,
         n: &str,
-        k: &str,
+        k: &sid_core::models::CeremonyKey<'_>,
         expected: &[u8],
         v: &[u8],
         ttl: Duration,
@@ -656,13 +710,26 @@ impl CeremonyStateStore for LateAttempt {
             .replace_ceremony_state_owing(n, k, expected, v, ttl, owed)
             .await
     }
-    async fn count_in_window(&self, n: &str, k: &str, window: Duration) -> sid_core::Result<u64> {
+    async fn count_in_window(
+        &self,
+        n: &str,
+        k: &sid_core::models::CeremonyKey<'_>,
+        window: Duration,
+    ) -> sid_core::Result<u64> {
         self.inner.count_in_window(n, k, window).await
     }
-    async fn read_count(&self, n: &str, k: &str) -> sid_core::Result<u64> {
+    async fn read_count(
+        &self,
+        n: &str,
+        k: &sid_core::models::CeremonyKey<'_>,
+    ) -> sid_core::Result<u64> {
         self.inner.read_count(n, k).await
     }
-    async fn clear_count(&self, n: &str, k: &str) -> sid_core::Result<()> {
+    async fn clear_count(
+        &self,
+        n: &str,
+        k: &sid_core::models::CeremonyKey<'_>,
+    ) -> sid_core::Result<()> {
         self.inner.clear_count(n, k).await
     }
     async fn purge_expired_ceremony_state(&self) -> sid_core::Result<u64> {
@@ -702,7 +769,7 @@ async fn a_late_attempt_never_replaces_the_issued_code() {
     assert!(matches!(answered, Issuance::Held), "{answered:?}");
     assert!(owed_mails(&store).await.is_empty(), "no second email");
     assert_eq!(
-        store.read_count(REQUESTS, target).await.unwrap(),
+        store.read_count(REQUESTS, &target.into()).await.unwrap(),
         1,
         "the late attempt counts nothing against the target's limit"
     );
@@ -737,7 +804,7 @@ async fn requested_code_owes_its_email() {
     assert_eq!(owed.len(), 1, "one email is owed per requested code");
     assert_eq!(&owed[0].payload[..16], result.session_id.as_bytes());
     let stored = store
-        .read_ceremony_state(SESSIONS, &result.session_id.to_string())
+        .read_ceremony_state(SESSIONS, &result.session_id.into())
         .await
         .unwrap()
         .unwrap();
@@ -772,7 +839,7 @@ async fn the_mailbox_is_sealed_with_the_code() {
         .await
         .unwrap();
     let stored = store
-        .read_ceremony_state(SESSIONS, &session.to_string())
+        .read_ceremony_state(SESSIONS, &session.into())
         .await
         .unwrap()
         .unwrap();
@@ -821,12 +888,18 @@ async fn a_request_counts_against_its_limit_key() {
     ));
     assert_eq!(
         store
-            .read_count(REQUESTS, "limit:one-mailbox")
+            .read_count(REQUESTS, &"limit:one-mailbox".into())
             .await
             .unwrap(),
         3
     );
-    assert_eq!(store.read_count(REQUESTS, "contact:a").await.unwrap(), 0);
+    assert_eq!(
+        store
+            .read_count(REQUESTS, &"contact:a".into())
+            .await
+            .unwrap(),
+        0
+    );
 }
 
 /// A resend counts against the limit key its session was requested under,
@@ -855,13 +928,16 @@ async fn a_resend_counts_against_its_sessions_limit_key() {
         .unwrap();
     assert_eq!(
         store
-            .read_count(REQUESTS, "limit:resent-mailbox")
+            .read_count(REQUESTS, &"limit:resent-mailbox".into())
             .await
             .unwrap(),
         2
     );
     assert_eq!(
-        store.read_count(REQUESTS, "contact:resent").await.unwrap(),
+        store
+            .read_count(REQUESTS, &"contact:resent".into())
+            .await
+            .unwrap(),
         0
     );
 }
@@ -1130,7 +1206,7 @@ async fn code_sealed_to_another_issue_is_refused() {
     let service = replica(&store);
     let (result, _) = request(&service, "foreign@example.com").await.unwrap();
     let issue = issue_of(&owed_mails(&store).await[0]);
-    let key = result.session_id.to_string();
+    let key = result.session_id.into();
     let mut session: StoredOtpSession = serde_json::from_slice(
         &store
             .read_ceremony_state(SESSIONS, &key)

@@ -840,6 +840,8 @@ mod ceremony_state {
         key_is_admitted_once,
         concurrent_admissions_succeed_once,
         records_move_with_their_deadlines,
+        keys_of_every_kind_stay_apart,
+        keys_of_every_kind_move,
         events_count_within_their_window,
         concurrent_events_are_counted_once,
         counts_are_read_and_cleared,
@@ -872,9 +874,9 @@ async fn after_a_held_row_lock<T>(
 }
 
 const LOCK_STATE: &str =
-    "SELECT 1 FROM ceremony_states WHERE namespace = $1 AND state_key = 'k' FOR UPDATE";
+    "SELECT 1 FROM ceremony_states WHERE namespace = $1 AND key_text = 'k' FOR UPDATE";
 const LOCK_COUNT: &str =
-    "SELECT 1 FROM ceremony_counts WHERE namespace = $1 AND count_key = 'k' FOR UPDATE";
+    "SELECT 1 FROM ceremony_counts WHERE namespace = $1 AND key_text = 'k' FOR UPDATE";
 
 /// A ceremony state that expires while its replacement or take waits on its
 /// row lock is neither replaced nor taken: expiry is judged on the clock
@@ -887,7 +889,7 @@ async fn test_ceremony_state_expiring_behind_a_row_lock_is_not_used() {
     for take in [false, true] {
         let namespace = format!("lock-{}", uuid::Uuid::now_v7());
         backend
-            .put_ceremony_state(&namespace, "k", b"v1", ttl)
+            .put_ceremony_state(&namespace, &"k".into(), b"v1", ttl)
             .await
             .unwrap();
         if take {
@@ -896,7 +898,7 @@ async fn test_ceremony_state_expiring_behind_a_row_lock_is_not_used() {
                 LOCK_STATE,
                 &namespace,
                 ttl,
-                backend.take_ceremony_state(&namespace, "k"),
+                backend.take_ceremony_state(&namespace, &"k".into()),
             )
             .await
             .unwrap();
@@ -907,7 +909,7 @@ async fn test_ceremony_state_expiring_behind_a_row_lock_is_not_used() {
                 LOCK_STATE,
                 &namespace,
                 ttl,
-                backend.replace_ceremony_state(&namespace, "k", b"v1", b"v2", ttl),
+                backend.replace_ceremony_state(&namespace, &"k".into(), b"v1", b"v2", ttl),
             )
             .await
             .unwrap();
@@ -925,7 +927,7 @@ async fn test_ceremony_count_window_ending_behind_a_row_lock_restarts() {
     let window = std::time::Duration::from_millis(300);
     let namespace = format!("lock-{}", uuid::Uuid::now_v7());
     backend
-        .count_in_window(&namespace, "k", window)
+        .count_in_window(&namespace, &"k".into(), window)
         .await
         .unwrap();
     // The window that opens behind the lock is long: it must still be open
@@ -936,13 +938,13 @@ async fn test_ceremony_count_window_ending_behind_a_row_lock_restarts() {
         LOCK_COUNT,
         &namespace,
         window,
-        backend.count_in_window(&namespace, "k", reopened),
+        backend.count_in_window(&namespace, &"k".into(), reopened),
     )
     .await
     .unwrap();
     assert_eq!(count, 1, "an ended window was added to");
     assert_eq!(
-        backend.read_count(&namespace, "k").await.unwrap(),
+        backend.read_count(&namespace, &"k".into()).await.unwrap(),
         1,
         "the new window ended before it was used"
     );
@@ -962,20 +964,28 @@ async fn test_admission_taken_behind_a_row_lock_stays_live() {
     let first = std::time::Duration::from_millis(500);
     let takeover = std::time::Duration::from_secs(2);
     let namespace = format!("lock-{}", uuid::Uuid::now_v7());
-    assert!(backend.admit_once(&namespace, "k", first).await.unwrap());
+    assert!(
+        backend
+            .admit_once(&namespace, &"k".into(), first)
+            .await
+            .unwrap()
+    );
     let taken = after_a_held_row_lock(
         &backend,
         LOCK_STATE,
         &namespace,
         first,
-        backend.admit_once(&namespace, "k", takeover),
+        backend.admit_once(&namespace, &"k".into(), takeover),
     )
     .await
     .unwrap();
     assert!(taken, "the lapsed admission was not taken over");
     tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
     assert!(
-        !backend.admit_once(&namespace, "k", takeover).await.unwrap(),
+        !backend
+            .admit_once(&namespace, &"k".into(), takeover)
+            .await
+            .unwrap(),
         "the admission taken over had already lapsed"
     );
 }

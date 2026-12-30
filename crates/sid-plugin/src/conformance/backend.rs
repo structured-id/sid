@@ -5424,7 +5424,7 @@ pub async fn test_confirm_profile_email_by_code(backend: &dyn StorageBackend) {
 
     // The confirmation spends its code's state in its own commit: one that
     // writes nothing leaves the state, one that commits removes it.
-    let code_key = Uuid::now_v7().to_string();
+    let code_key = sid_core::models::CeremonyKey::from(Uuid::now_v7());
     backend
         .put_ceremony_state(
             "test-contact-code",

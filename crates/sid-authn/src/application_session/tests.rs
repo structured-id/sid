@@ -532,7 +532,7 @@ impl sid_plugin::SingleUseAdmissions for LogoutAfterTheCheck {
     async fn admit_once(
         &self,
         namespace: &str,
-        key: &str,
+        key: &sid_core::models::CeremonyKey<'_>,
         ttl: Duration,
     ) -> sid_core::Result<bool> {
         self.inner.admit_once(namespace, key, ttl).await
@@ -541,7 +541,7 @@ impl sid_plugin::SingleUseAdmissions for LogoutAfterTheCheck {
     async fn admit_for(
         &self,
         namespace: &str,
-        key: &str,
+        key: &sid_core::models::CeremonyKey<'_>,
         holder: &[u8],
         ttl: Duration,
     ) -> sid_core::Result<bool> {
@@ -554,7 +554,7 @@ impl CeremonyStateStore for LogoutAfterTheCheck {
     async fn put_ceremony_state(
         &self,
         namespace: &str,
-        key: &str,
+        key: &sid_core::models::CeremonyKey<'_>,
         value: &[u8],
         ttl: Duration,
     ) -> sid_core::Result<()> {
@@ -566,7 +566,7 @@ impl CeremonyStateStore for LogoutAfterTheCheck {
     async fn take_ceremony_state(
         &self,
         namespace: &str,
-        key: &str,
+        key: &sid_core::models::CeremonyKey<'_>,
     ) -> sid_core::Result<Option<Vec<u8>>> {
         self.inner.take_ceremony_state(namespace, key).await
     }
@@ -574,7 +574,7 @@ impl CeremonyStateStore for LogoutAfterTheCheck {
     async fn read_ceremony_state(
         &self,
         namespace: &str,
-        key: &str,
+        key: &sid_core::models::CeremonyKey<'_>,
     ) -> sid_core::Result<Option<Vec<u8>>> {
         let read = self.inner.read_ceremony_state(namespace, key).await?;
         if namespace == crate::bff_session::ENDED && self.armed.swap(false, Ordering::SeqCst) {
@@ -588,7 +588,7 @@ impl CeremonyStateStore for LogoutAfterTheCheck {
     async fn replace_ceremony_state(
         &self,
         namespace: &str,
-        key: &str,
+        key: &sid_core::models::CeremonyKey<'_>,
         expected: &[u8],
         value: &[u8],
         ttl: Duration,
@@ -601,17 +601,25 @@ impl CeremonyStateStore for LogoutAfterTheCheck {
     async fn count_in_window(
         &self,
         namespace: &str,
-        key: &str,
+        key: &sid_core::models::CeremonyKey<'_>,
         window: Duration,
     ) -> sid_core::Result<u64> {
         self.inner.count_in_window(namespace, key, window).await
     }
 
-    async fn read_count(&self, namespace: &str, key: &str) -> sid_core::Result<u64> {
+    async fn read_count(
+        &self,
+        namespace: &str,
+        key: &sid_core::models::CeremonyKey<'_>,
+    ) -> sid_core::Result<u64> {
         self.inner.read_count(namespace, key).await
     }
 
-    async fn clear_count(&self, namespace: &str, key: &str) -> sid_core::Result<()> {
+    async fn clear_count(
+        &self,
+        namespace: &str,
+        key: &sid_core::models::CeremonyKey<'_>,
+    ) -> sid_core::Result<()> {
         self.inner.clear_count(namespace, key).await
     }
 

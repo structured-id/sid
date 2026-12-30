@@ -1723,7 +1723,9 @@ impl Authorizations {
         rand::TryRng::try_fill_bytes(&mut rand::rngs::SysRng, &mut bytes)
             .map_err(|_| AuthorizationError::RandomUnavailable)?;
         let reference = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
-        self.continuations.insert(&reference, kept).await?;
+        self.continuations
+            .insert(&bytes.as_slice().into(), kept)
+            .await?;
         Ok(reference)
     }
 
@@ -1732,7 +1734,10 @@ impl Authorizations {
         &self,
         reference: &str,
     ) -> Result<Option<PendingAuthorization>, AuthorizationError> {
-        Ok(self.continuations.take(reference).await?)
+        match super::reference_key(reference) {
+            Some(key) => Ok(self.continuations.take(&key).await?),
+            None => Ok(None),
+        }
     }
 
     /// The context of the request `authorization_request` continues
@@ -1866,9 +1871,10 @@ impl Authorizations {
         let reference = request_uri
             .strip_prefix(REQUEST_URI_PREFIX)
             .ok_or_else(refused)?;
+        let key = super::reference_key(reference).ok_or_else(refused)?;
         let kept = self
             .continuations
-            .read(reference)
+            .read(&key)
             .await?
             .filter(|kept| kept.client_id() == client_id && kept.issuer_handle() == handle.as_str())
             .ok_or_else(refused)?;

@@ -198,6 +198,14 @@ async fn an_authorized_context_enrolls_its_accounts_first_password_once() {
             .unwrap(),
         None
     );
+    // Text that names no operation authorizes nothing.
+    assert_eq!(
+        at.enrollments
+            .authorize("no operation", account, START)
+            .await
+            .unwrap(),
+        None
+    );
     assert_eq!(
         at.enrollments
             .authorize(&opened.operation, account, START)

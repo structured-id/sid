@@ -14,8 +14,8 @@ use serde::de::DeserializeOwned;
 use sid_core::models::event::{Event, event_types};
 use sid_core::models::session::AuthLevel;
 use sid_core::models::{
-    AuditEntry, Credential, CredentialData, CredentialId, CredentialRevocation, CredentialSpend,
-    CredentialType, MutationContext, NewWork, OperationCompletion, Session,
+    AuditEntry, CeremonyKey, Credential, CredentialData, CredentialId, CredentialRevocation,
+    CredentialSpend, CredentialType, MutationContext, NewWork, OperationCompletion, Session,
 };
 use sid_keys::KeyManager;
 use sid_plugin::{CredentialStore, OperationResultStore};
@@ -282,7 +282,7 @@ impl<O: FactorOwner> FactorCeremonies<O> {
         }
         let secret = crate::generate_secret();
         self.totp_enrollments
-            .insert(&totp_key(owner), &(owner, secret.clone()))
+            .insert(&CeremonyKey::Uuid(owner.into()), &(owner, secret.clone()))
             .await?;
         Ok(TotpEnrollmentChallenge {
             issuer: "StructuredID".to_string(),
@@ -299,7 +299,7 @@ impl<O: FactorOwner> FactorCeremonies<O> {
     /// pending enrollment never matches, and reads as expired.
     pub async fn take_totp_enrollment(&self, owner: O) -> Result<Vec<u8>, FactorError> {
         self.totp_enrollments
-            .take(&totp_key(owner))
+            .take(&CeremonyKey::Uuid(owner.into()))
             .await?
             .filter(|(enrolled, _)| *enrolled == owner)
             .map(|(_, secret)| secret)
@@ -706,11 +706,6 @@ pub async fn removable_factor<O: Send + Sync>(
         .ok_or(FactorError::CredentialNotFound(credential))?;
     factor_name(kind).ok_or_else(not_a_factor)?;
     Ok(kind)
-}
-
-/// The kept pending TOTP enrollment of `owner`.
-fn totp_key(owner: impl Display) -> String {
-    format!("totp:{owner}")
 }
 
 /// A new recovery-code set of `owner`: the codes, shown once, and the

@@ -430,11 +430,14 @@ async fn test_enrollment_state_expires() {
     let pid = ProfileId::generate();
     let secret = sid_authn::generate_secret();
 
-    store.insert("totp:test", &(pid, secret)).await.unwrap();
+    store
+        .insert(&pid.into_uuid().into(), &(pid, secret))
+        .await
+        .unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(10)).await;
 
     assert!(
-        store.take("totp:test").await.unwrap().is_none(),
+        store.take(&pid.into_uuid().into()).await.unwrap().is_none(),
         "Expired enrollment must return None"
     );
 }
@@ -445,13 +448,16 @@ async fn test_enrollment_state_single_use() {
     let pid = ProfileId::generate();
     let secret = sid_authn::generate_secret();
 
-    store.insert("totp:test", &(pid, secret)).await.unwrap();
+    store
+        .insert(&pid.into_uuid().into(), &(pid, secret))
+        .await
+        .unwrap();
 
     // First take succeeds.
-    assert!(store.take("totp:test").await.unwrap().is_some());
+    assert!(store.take(&pid.into_uuid().into()).await.unwrap().is_some());
     // Second take fails (enrollment consumed).
     assert!(
-        store.take("totp:test").await.unwrap().is_none(),
+        store.take(&pid.into_uuid().into()).await.unwrap().is_none(),
         "Enrollment must be single-use"
     );
 }
@@ -462,7 +468,7 @@ async fn test_enrollment_state_replace_on_restart() {
     let pid = ProfileId::generate();
     let secret1 = sid_authn::generate_secret();
     let secret2 = sid_authn::generate_secret();
-    let key = format!("totp:{pid}");
+    let key = pid.into_uuid().into();
 
     // First enrollment.
     store.insert(&key, &(pid, secret1)).await.unwrap();

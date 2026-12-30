@@ -22,8 +22,8 @@ use sid_authn::otp::{CodeDestination, OtpError, OtpPurpose, OtpService, OtpVerif
 use sid_authn::sign_in_delivery::CeremonyClient;
 use sid_core::Error as SidError;
 use sid_core::models::{
-    BrowserCsrfToken, Credential, CredentialType, NewUserHandle, OperationCompletion, OperationKey,
-    WebAuthnUserHandle,
+    BrowserCsrfToken, CeremonyKey, Credential, CredentialType, NewUserHandle, OperationCompletion,
+    OperationKey, WebAuthnUserHandle,
 };
 use sid_plugin::storage::StorageBackend;
 use sid_proto::sid::v1::{
@@ -162,16 +162,10 @@ pub struct Opened {
     pub expires_in: i64,
 }
 
-/// The store key of a context: its secret's hash, never the secret.
-pub(crate) fn context_key(secret: &BrowserSecret) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let hash = secret.hash();
-    let mut key = String::with_capacity(64);
-    for byte in hash.as_bytes() {
-        key.push(char::from(HEX[usize::from(byte >> 4)]));
-        key.push(char::from(HEX[usize::from(byte & 0x0f)]));
-    }
-    key
+/// The store key of a context: its secret's hash, never the secret. Its hex
+/// text names the context in a URL and in the operation journal.
+pub(crate) fn context_key(secret: &BrowserSecret) -> CeremonyKey<'static> {
+    secret.hash().as_bytes().to_vec().into()
 }
 
 /// Passwordless registrations on one installation.
@@ -292,7 +286,7 @@ impl EmailRegistrations {
             )
             .await?;
         self.pending
-            .insert(&result.session_id.to_string(), &pending)
+            .insert(&result.session_id.into(), &pending)
             .await
             .map_err(|e| internal("store a started registration", e))?;
         info!(session_id = %result.session_id, "passwordless registration started");
@@ -315,7 +309,7 @@ impl EmailRegistrations {
     ) -> Result<PendingRegistration, EmailRegistrationError> {
         let pending = self
             .pending
-            .read(&session.to_string())
+            .read(&session.into())
             .await
             .map_err(|e| internal("read a started registration", e))?
             .ok_or(EmailRegistrationError::CodeSessionExpired)?;
@@ -376,7 +370,7 @@ impl EmailRegistrations {
         // The code was spent by this verification alone, so its started
         // registration is this one's to open.
         self.pending
-            .take(&session.to_string())
+            .take(&session.into())
             .await
             .map_err(|e| internal("take a started registration", e))?;
         let PendingRegistration::NewAccount {
@@ -438,7 +432,10 @@ impl EmailRegistrations {
         &self,
         presented: &Presented<'_>,
     ) -> Result<
-        Option<(String, sid_authn::challenge_store::Versioned<Context>)>,
+        Option<(
+            CeremonyKey<'static>,
+            sid_authn::challenge_store::Versioned<Context>,
+        )>,
         EmailRegistrationError,
     > {
         let key = context_key(presented.secret());
@@ -490,9 +487,10 @@ impl EmailRegistrations {
     /// The result a committed finish of the context `key` recorded.
     async fn recorded(
         &self,
-        key: &str,
+        key: &CeremonyKey<'_>,
     ) -> Result<Option<PasskeyRegistrationFinishResponse>, EmailRegistrationError> {
-        let key = OperationKey::parse(key).map_err(|e| internal("registration result key", e))?;
+        let key = OperationKey::parse(&key.to_string())
+            .map_err(|e| internal("registration result key", e))?;
         let Some(record) = self
             .storage
             .get_operation_result(RESULT_NAMESPACE, &key)
@@ -587,7 +585,7 @@ impl EmailRegistrations {
         &self,
         registration: &Registration,
         passkeys: &Passkeys,
-        key: &str,
+        key: &CeremonyKey<'_>,
         read: &sid_authn::challenge_store::Versioned<Context>,
         credential: &[u8],
         label: Option<String>,
@@ -614,11 +612,12 @@ impl EmailRegistrations {
             credential_id: crate::wire::stored_id::<sid_ids::CredentialId, _>(stored.id.0)
                 .map_err(|e| internal("encode the credential id", e))?,
         };
+        let operation = key.to_string();
         let completion = OperationCompletion::new(
             RESULT_NAMESPACE,
-            OperationKey::parse(key).map_err(|e| internal("registration result key", e))?,
+            OperationKey::parse(&operation).map_err(|e| internal("registration result key", e))?,
             FINISH_METHOD,
-            key.as_bytes(),
+            operation.as_bytes(),
             prost::Message::encode_to_vec(&response),
         )
         .retained_until(

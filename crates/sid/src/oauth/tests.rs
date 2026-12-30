@@ -1,5 +1,16 @@
 use super::*;
 
+/// A reference is kept under the 32 bytes its text encodes; any other text
+/// has no key, so it is unknown before the store is asked.
+#[test]
+fn a_reference_is_kept_under_its_bytes() {
+    let text = URL_SAFE_NO_PAD.encode([7; 32]);
+    assert_eq!(reference_key(&text), Some(vec![7; 32].into()));
+    for unknown in ["", "ref", &text[1..], &format!("{text}=")] {
+        assert_eq!(reference_key(unknown), None, "{unknown:?}");
+    }
+}
+
 #[test]
 fn test_ip_matches_exact_v4() {
     let addr: std::net::IpAddr = "10.0.0.1".parse().unwrap();

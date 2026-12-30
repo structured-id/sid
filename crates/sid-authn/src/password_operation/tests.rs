@@ -935,7 +935,7 @@ async fn an_unopenable_history_key_is_unavailable_and_never_replaced() {
     assert_eq!(after.active_epoch().map(|e| e.id), Some(epoch));
     let record = restored_evaluation
         .ops
-        .take(&id.to_string())
+        .take(&id.into_uuid().into())
         .await
         .unwrap()
         .expect("the evaluator's record");
@@ -1596,7 +1596,7 @@ async fn the_sides_share_no_secret_record() {
         OPERATION_TTL,
     );
     assert!(
-        evaluator_view.take(&id.to_string()).await.is_err(),
+        evaluator_view.take(&id.into_uuid().into()).await.is_err(),
         "the evaluator's keys open no credential record"
     );
     let credential_view = ChallengeStore::<EvaluatorOperation>::new(
@@ -1606,7 +1606,7 @@ async fn the_sides_share_no_secret_record() {
         OPERATION_TTL,
     );
     assert!(
-        credential_view.take(&id.to_string()).await.is_err(),
+        credential_view.take(&id.into_uuid().into()).await.is_err(),
         "the credential side's keys open no evaluator record"
     );
 }
@@ -2107,7 +2107,7 @@ async fn only_an_admitted_live_operation_is_evaluated() {
             .ceremonies
             .count_in_window(
                 "password-history-evaluations",
-                &charge_key("profile:test").to_string(),
+                &charge_key("profile:test").into(),
                 EVALUATION_WINDOW,
             )
             .await

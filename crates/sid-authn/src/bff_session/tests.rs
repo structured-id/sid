@@ -63,6 +63,11 @@ fn test_claims() -> SessionClaims {
     }
 }
 
+/// The key the store holds the session of the issued `id` under.
+fn stored_under(id: &str) -> CeremonyKey<'static> {
+    session_key(&issued(id).expect("an issued id")).into_owned()
+}
+
 /// What another replica does to a session between this one's read and its
 /// write.
 enum Meanwhile {
@@ -80,7 +85,7 @@ enum Meanwhile {
 struct Probe {
     inner: InProcessCeremonyState,
     writes: std::sync::atomic::AtomicUsize,
-    after_read: std::sync::Mutex<Option<(String, Meanwhile)>>,
+    after_read: std::sync::Mutex<Option<(CeremonyKey<'static>, Meanwhile)>>,
     broken: bool,
 }
 
@@ -106,13 +111,16 @@ impl Probe {
     }
 
     /// After the next read of session `id`, `meanwhile` happens.
-    fn after_next_read(&self, id: String, meanwhile: Meanwhile) {
-        *self.after_read.lock().unwrap() = Some((id, meanwhile));
+    fn after_next_read(&self, id: &str, meanwhile: Meanwhile) {
+        *self.after_read.lock().unwrap() = Some((stored_under(id), meanwhile));
     }
 
     /// The stored form of session `id`, read past the probe.
     async fn stored(&self, id: &str) -> Option<Vec<u8>> {
-        self.inner.read_ceremony_state(SESSIONS, id).await.unwrap()
+        self.inner
+            .read_ceremony_state(SESSIONS, &stored_under(id))
+            .await
+            .unwrap()
     }
 
     fn check(&self) -> sid_core::Result<()> {
@@ -133,7 +141,7 @@ impl SingleUseAdmissions for Probe {
     async fn admit_once(
         &self,
         namespace: &str,
-        key: &str,
+        key: &sid_core::models::CeremonyKey<'_>,
         ttl: Duration,
     ) -> sid_core::Result<bool> {
         self.check()?;
@@ -143,7 +151,7 @@ impl SingleUseAdmissions for Probe {
     async fn admit_for(
         &self,
         namespace: &str,
-        key: &str,
+        key: &sid_core::models::CeremonyKey<'_>,
         holder: &[u8],
         ttl: Duration,
     ) -> sid_core::Result<bool> {
@@ -157,7 +165,7 @@ impl CeremonyStateStore for Probe {
     async fn put_ceremony_state(
         &self,
         namespace: &str,
-        key: &str,
+        key: &sid_core::models::CeremonyKey<'_>,
         value: &[u8],
         ttl: Duration,
     ) -> sid_core::Result<()> {
@@ -171,7 +179,7 @@ impl CeremonyStateStore for Probe {
     async fn take_ceremony_state(
         &self,
         namespace: &str,
-        key: &str,
+        key: &sid_core::models::CeremonyKey<'_>,
     ) -> sid_core::Result<Option<Vec<u8>>> {
         self.check()?;
         self.inner.take_ceremony_state(namespace, key).await
@@ -180,14 +188,14 @@ impl CeremonyStateStore for Probe {
     async fn read_ceremony_state(
         &self,
         namespace: &str,
-        key: &str,
+        key: &sid_core::models::CeremonyKey<'_>,
     ) -> sid_core::Result<Option<Vec<u8>>> {
         self.check()?;
         let read = self.inner.read_ceremony_state(namespace, key).await?;
         let due = {
             let mut armed = self.after_read.lock().unwrap();
             match armed.take() {
-                Some((id, meanwhile)) if namespace == SESSIONS && id == key => Some(meanwhile),
+                Some((id, meanwhile)) if namespace == SESSIONS && id == *key => Some(meanwhile),
                 other => {
                     *armed = other;
                     None
@@ -211,7 +219,7 @@ impl CeremonyStateStore for Probe {
     async fn replace_ceremony_state(
         &self,
         namespace: &str,
-        key: &str,
+        key: &sid_core::models::CeremonyKey<'_>,
         expected: &[u8],
         value: &[u8],
         ttl: Duration,
@@ -226,19 +234,27 @@ impl CeremonyStateStore for Probe {
     async fn count_in_window(
         &self,
         namespace: &str,
-        key: &str,
+        key: &sid_core::models::CeremonyKey<'_>,
         window: Duration,
     ) -> sid_core::Result<u64> {
         self.check()?;
         self.inner.count_in_window(namespace, key, window).await
     }
 
-    async fn read_count(&self, namespace: &str, key: &str) -> sid_core::Result<u64> {
+    async fn read_count(
+        &self,
+        namespace: &str,
+        key: &sid_core::models::CeremonyKey<'_>,
+    ) -> sid_core::Result<u64> {
         self.check()?;
         self.inner.read_count(namespace, key).await
     }
 
-    async fn clear_count(&self, namespace: &str, key: &str) -> sid_core::Result<()> {
+    async fn clear_count(
+        &self,
+        namespace: &str,
+        key: &sid_core::models::CeremonyKey<'_>,
+    ) -> sid_core::Result<()> {
         self.check()?;
         self.inner.clear_count(namespace, key).await
     }
@@ -261,7 +277,12 @@ async fn idle_session(s: &BffSessionStore, probe: &Probe) -> (String, BffSession
     session.last_access = Timestamp::now() - jiff::SignedDuration::from_hours(2);
     probe
         .inner
-        .put_ceremony_state(SESSIONS, &id, &serde_json::to_vec(&session).unwrap(), LONG)
+        .put_ceremony_state(
+            SESSIONS,
+            &stored_under(&id),
+            &serde_json::to_vec(&session).unwrap(),
+            LONG,
+        )
         .await
         .unwrap();
     (id, session)
@@ -276,7 +297,7 @@ async fn test_idle_push_does_not_resurrect_a_destroyed_session() {
     let s = build(probe.clone(), LONG, LONG);
     let (id, _) = idle_session(&s, &probe).await;
 
-    probe.after_next_read(id.clone(), Meanwhile::Destroy);
+    probe.after_next_read(&id, Meanwhile::Destroy);
     assert!(s.get_session(&id).await.unwrap().is_none());
     assert!(probe.stored(&id).await.is_none());
 }
@@ -293,7 +314,7 @@ async fn test_idle_push_does_not_undo_a_refresh() {
     refreshed.refresh_token = Some("refresh-2".into());
 
     probe.after_next_read(
-        id.clone(),
+        &id,
         Meanwhile::Write(serde_json::to_vec(&refreshed).unwrap()),
     );
     s.get_session(&id).await.unwrap();
@@ -320,7 +341,7 @@ async fn test_replace_tokens_does_not_resurrect_a_destroyed_session() {
         .await
         .unwrap();
 
-    probe.after_next_read(id.clone(), Meanwhile::Destroy);
+    probe.after_next_read(&id, Meanwhile::Destroy);
     let outcome = s
         .replace_tokens(
             &id,
@@ -345,10 +366,7 @@ async fn test_replace_tokens_applies_over_a_concurrent_write() {
     let (id, mut touched) = idle_session(&s, &probe).await;
     touched.last_access = Timestamp::now();
 
-    probe.after_next_read(
-        id.clone(),
-        Meanwhile::Write(serde_json::to_vec(&touched).unwrap()),
-    );
+    probe.after_next_read(&id, Meanwhile::Write(serde_json::to_vec(&touched).unwrap()));
     let outcome = s
         .replace_tokens(
             &id,
@@ -898,7 +916,7 @@ async fn test_expired_session_is_deleted_not_just_hidden() {
     assert!(s.get_session(&id).await.unwrap().is_none());
     assert!(
         backend
-            .read_ceremony_state(SESSIONS, &id)
+            .read_ceremony_state(SESSIONS, &stored_under(&id))
             .await
             .unwrap()
             .is_none(),
@@ -1163,7 +1181,7 @@ async fn test_unreadable_value_is_an_error_not_a_missing_session() {
     let backend = memory();
     let id = plausible_id();
     backend
-        .put_ceremony_state(SESSIONS, &id, b"not json", LONG)
+        .put_ceremony_state(SESSIONS, &stored_under(&id), b"not json", LONG)
         .await
         .unwrap();
     let s = build(backend, LONG, LONG);
@@ -1196,8 +1214,12 @@ async fn test_records_of_the_previous_shape_are_not_read() {
         "created_at": Timestamp::now(),
     });
     for (namespace, key, value) in [
-        ("bff_session_2", id.clone(), &previous_session),
-        ("bff_pending_3", pending_key(CONN, &id), &previous_pending),
+        ("bff_session_2", stored_under(&id), &previous_session),
+        (
+            "bff_pending_3",
+            pending_key(CONN, &issued(&id).unwrap()),
+            &previous_pending,
+        ),
     ] {
         backend
             .put_ceremony_state(namespace, &key, &serde_json::to_vec(value).unwrap(), LONG)
@@ -1232,7 +1254,7 @@ async fn test_a_client_supplied_id_of_the_wrong_shape_never_reaches_the_store() 
 
     // Planted under the key such an id would produce, to show it is not read.
     backend
-        .put_ceremony_state(SESSIONS, "../other", b"{}", LONG)
+        .put_ceremony_state(SESSIONS, &"../other".into(), b"{}", LONG)
         .await
         .unwrap();
 

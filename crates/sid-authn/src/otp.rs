@@ -25,7 +25,7 @@ use argon2::{
 };
 use jiff::{RoundMode, SignedDuration, Timestamp, TimestampRound, Unit};
 use rand::RngExt;
-use sid_core::models::{NewWork, PrincipalAssignmentFence, WorkKind};
+use sid_core::models::{CeremonyKey, NewWork, PrincipalAssignmentFence, WorkKind};
 use sid_plugin::CeremonyStateStore;
 use std::sync::Arc;
 use std::time::Duration;
@@ -302,13 +302,7 @@ impl OtpService {
         // The session and its mail commit together: a code is never stored
         // without the work sending it, nor that work without its code.
         self.ceremonies
-            .put_ceremony_state_owing(
-                SESSIONS,
-                &session_id.to_string(),
-                &data,
-                OTP_RETENTION,
-                &email,
-            )
+            .put_ceremony_state_owing(SESSIONS, &session_id.into(), &data, OTP_RETENTION, &email)
             .await
             .map_err(store_error("store the session with its email"))?;
         Ok((Self::requested(session_id), code))
@@ -348,12 +342,12 @@ impl OtpService {
             .ceremonies
             .create_ceremony_state(
                 SESSIONS,
-                &session_id.to_string(),
+                &session_id.into(),
                 &data,
                 OTP_RETENTION,
                 &sid_plugin::WindowLimit {
                     namespace: REQUESTS,
-                    key: limit,
+                    key: &limit.into(),
                     window: RATE_LIMIT_WINDOW,
                     max: RATE_LIMIT_MAX,
                 },
@@ -373,7 +367,11 @@ impl OtpService {
     /// The live session under `key` requested for `purpose`: `None` when it
     /// is gone, ended or of another purpose, which a caller of this purpose
     /// cannot tell from a session that never existed.
-    async fn live_for(&self, key: &str, purpose: OtpPurpose) -> Result<Option<Read>, OtpError> {
+    async fn live_for(
+        &self,
+        key: &CeremonyKey<'_>,
+        purpose: OtpPurpose,
+    ) -> Result<Option<Read>, OtpError> {
         Ok(self
             .live(key)
             .await?
@@ -381,7 +379,7 @@ impl OtpService {
     }
 
     /// The live session under `key`: `None` when it is gone or ended.
-    async fn live(&self, key: &str) -> Result<Option<Read>, OtpError> {
+    async fn live(&self, key: &CeremonyKey<'_>) -> Result<Option<Read>, OtpError> {
         let Some(bytes) = self
             .ceremonies
             .read_ceremony_state(SESSIONS, key)
@@ -398,7 +396,7 @@ impl OtpService {
     /// End the session under `key` if it still holds exactly `read`:
     /// `false`, changing nothing, when it was replaced or ended meanwhile.
     /// Its code is gone either way only for the state this caller saw.
-    async fn end(&self, key: &str, read: &Read) -> Result<bool, OtpError> {
+    async fn end(&self, key: &CeremonyKey<'_>, read: &Read) -> Result<bool, OtpError> {
         let mut ended = read.session.clone();
         ended.ended = true;
         ended.sealed_delivery.clear();
@@ -418,7 +416,7 @@ impl OtpService {
         purpose: OtpPurpose,
         session_id: &Uuid,
     ) -> Result<Option<(OtpRequestResult, String)>, OtpError> {
-        let key = session_id.to_string();
+        let key = CeremonyKey::Uuid(*session_id);
         let Some(current) = self.live_for(&key, purpose).await? else {
             return Ok(None);
         };
@@ -470,7 +468,7 @@ impl OtpService {
         issue: Uuid,
         now: Timestamp,
     ) -> Result<Option<PendingCode>, OtpError> {
-        let Some(Read { session, .. }) = self.live(&session_id.to_string()).await? else {
+        let Some(Read { session, .. }) = self.live(&session_id.into()).await? else {
             return Ok(None);
         };
         if session.issue != issue || now >= session.expires_at {
@@ -519,7 +517,7 @@ impl OtpService {
     async fn admit_request(&self, limit: &str) -> Result<(), OtpError> {
         let requests = self
             .ceremonies
-            .count_in_window(REQUESTS, limit, RATE_LIMIT_WINDOW)
+            .count_in_window(REQUESTS, &limit.into(), RATE_LIMIT_WINDOW)
             .await
             .map_err(store_error("rate limit"))?;
         if requests > RATE_LIMIT_MAX {
@@ -626,7 +624,7 @@ impl OtpService {
         session_id: &Uuid,
         code: &str,
     ) -> Result<OtpCheck, OtpError> {
-        let key = session_id.to_string();
+        let key = CeremonyKey::Uuid(*session_id);
         let Some(read) = self.live_for(&key, purpose).await? else {
             return Ok(OtpCheck::Refused(OtpVerifyResult::SessionNotFound));
         };
@@ -672,7 +670,7 @@ impl OtpService {
         session_id: &Uuid,
         code: &str,
     ) -> Result<OtpVerifyResult, OtpError> {
-        let key = session_id.to_string();
+        let key = CeremonyKey::Uuid(*session_id);
         // A session of another purpose is unknown here: its attempts are not
         // counted and it stays usable for its own purpose.
         let Some(read) = self.live_for(&key, purpose).await? else {

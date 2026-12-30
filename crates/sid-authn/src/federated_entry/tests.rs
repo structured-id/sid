@@ -868,14 +868,16 @@ struct FencedOff {
 type Fence = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
 
 /// What another return does to the shared store under an entry's key.
-type Interference = Box<dyn FnOnce(Arc<dyn CeremonyStateStore>, String) -> Fence + Send>;
+type Interference = Box<
+    dyn FnOnce(Arc<dyn CeremonyStateStore>, sid_core::models::CeremonyKey<'static>) -> Fence + Send,
+>;
 
 #[async_trait::async_trait]
 impl sid_plugin::SingleUseAdmissions for FencedOff {
     async fn admit_once(
         &self,
         namespace: &str,
-        key: &str,
+        key: &sid_core::models::CeremonyKey<'_>,
         ttl: std::time::Duration,
     ) -> sid_core::Result<bool> {
         self.inner.admit_once(namespace, key, ttl).await
@@ -883,7 +885,7 @@ impl sid_plugin::SingleUseAdmissions for FencedOff {
     async fn admit_for(
         &self,
         namespace: &str,
-        key: &str,
+        key: &sid_core::models::CeremonyKey<'_>,
         holder: &[u8],
         ttl: std::time::Duration,
     ) -> sid_core::Result<bool> {
@@ -896,7 +898,7 @@ impl CeremonyStateStore for FencedOff {
     async fn put_ceremony_state(
         &self,
         namespace: &str,
-        key: &str,
+        key: &sid_core::models::CeremonyKey<'_>,
         value: &[u8],
         ttl: std::time::Duration,
     ) -> sid_core::Result<()> {
@@ -907,26 +909,26 @@ impl CeremonyStateStore for FencedOff {
     async fn take_ceremony_state(
         &self,
         namespace: &str,
-        key: &str,
+        key: &sid_core::models::CeremonyKey<'_>,
     ) -> sid_core::Result<Option<Vec<u8>>> {
         self.inner.take_ceremony_state(namespace, key).await
     }
     async fn read_ceremony_state(
         &self,
         namespace: &str,
-        key: &str,
+        key: &sid_core::models::CeremonyKey<'_>,
     ) -> sid_core::Result<Option<Vec<u8>>> {
         let read = self.inner.read_ceremony_state(namespace, key).await?;
         let interfere = self.after_read.lock().unwrap().take();
         if let Some(interfere) = interfere {
-            interfere(self.inner.clone(), key.to_owned()).await;
+            interfere(self.inner.clone(), key.clone().into_owned()).await;
         }
         Ok(read)
     }
     async fn replace_ceremony_state(
         &self,
         namespace: &str,
-        key: &str,
+        key: &sid_core::models::CeremonyKey<'_>,
         expected: &[u8],
         value: &[u8],
         ttl: std::time::Duration,
@@ -941,22 +943,30 @@ impl CeremonyStateStore for FencedOff {
             None
         };
         if let Some(interfere) = interfere {
-            interfere(self.inner.clone(), key.to_owned()).await;
+            interfere(self.inner.clone(), key.clone().into_owned()).await;
         }
         Ok(swapped)
     }
     async fn count_in_window(
         &self,
         namespace: &str,
-        key: &str,
+        key: &sid_core::models::CeremonyKey<'_>,
         window: std::time::Duration,
     ) -> sid_core::Result<u64> {
         self.inner.count_in_window(namespace, key, window).await
     }
-    async fn read_count(&self, namespace: &str, key: &str) -> sid_core::Result<u64> {
+    async fn read_count(
+        &self,
+        namespace: &str,
+        key: &sid_core::models::CeremonyKey<'_>,
+    ) -> sid_core::Result<u64> {
         self.inner.read_count(namespace, key).await
     }
-    async fn clear_count(&self, namespace: &str, key: &str) -> sid_core::Result<()> {
+    async fn clear_count(
+        &self,
+        namespace: &str,
+        key: &sid_core::models::CeremonyKey<'_>,
+    ) -> sid_core::Result<()> {
         self.inner.clear_count(namespace, key).await
     }
     async fn purge_expired_ceremony_state(&self) -> sid_core::Result<u64> {
@@ -1106,7 +1116,7 @@ async fn an_exchange_whose_owner_stopped_is_ambiguous_after_its_lease() {
         .correlation(&browser.state())
         .secret([browser.cookie.as_str()])
         .unwrap();
-    let key = entry.key(&browser.state(), &secret);
+    let key = entry.key(&browser.state(), &secret).into();
     let read = entry.pending.read_versioned(&key).await.unwrap().unwrap();
     let Progress::Pending(pending) = &read.value else {
         panic!("a started entry is pending");

@@ -14,13 +14,13 @@ use sid_authn::second_factor::pending::{RegistrationCompletion, RegistrationStar
 use sid_authn::sign_in_delivery::{CeremonyClient, SignedIn};
 use sid_authn::sign_in_security::SignInRefusal;
 use sid_authn::webauthn::{
-    DiscoverableAssertionResponse, RegisteredPasskey, RegistrationResponse, VerifiedAssertion,
-    WebAuthnServer,
+    ChallengeKey, DiscoverableAssertionResponse, RegisteredPasskey, RegistrationResponse,
+    VerifiedAssertion, WebAuthnServer,
 };
 use sid_core::Error as SidError;
 use sid_core::models::{
-    ActorFence, AuditEntry, Credential, CredentialFence, CredentialType, MutationContext,
-    MutationPurpose, Profile, ProfileId, Session, SessionId, WebAuthnUserHandle,
+    ActorFence, AuditEntry, CeremonyKey, Credential, CredentialFence, CredentialType,
+    MutationContext, MutationPurpose, Profile, ProfileId, Session, SessionId, WebAuthnUserHandle,
 };
 use sid_plugin::storage::StorageBackend;
 use sid_proto::sid::v1::{
@@ -127,7 +127,7 @@ impl Assertion {
 
     /// The ceremony the assertion answers: its start's `challenge`, taken
     /// from the assertion's own challenge.
-    pub fn ceremony(&self) -> Result<String, PasskeyError> {
+    pub fn ceremony(&self) -> Result<ChallengeKey, PasskeyError> {
         self.0
             .state_key()
             .map_err(|_| PasskeyError::Expired("passkey sign-in"))
@@ -146,7 +146,7 @@ pub struct Passkeys {
     ceremonies: ChallengeStore<ProfileId>,
     /// The registration context each started first-passkey ceremony
     /// belongs to: only that registration may finish it.
-    first_passkeys: ChallengeStore<String>,
+    first_passkeys: ChallengeStore<CeremonyKey<'static>>,
     /// The login each started sign-in was given, or none: a named sign-in
     /// finishes only for the account that login resolves to.
     sign_ins: ChallengeStore<Option<String>>,
@@ -203,7 +203,7 @@ impl Passkeys {
     /// to the registrant as `name`. The account has no passkeys yet.
     pub async fn first_passkey_start(
         &self,
-        context: &str,
+        context: &CeremonyKey<'static>,
         user_handle: WebAuthnUserHandle,
         name: &str,
     ) -> Result<PasskeyRegistrationStartResponse, PasskeyError> {
@@ -213,11 +213,11 @@ impl Passkeys {
             .await
             .map_err(|e| internal("start a first passkey", e))?;
         self.first_passkeys
-            .insert(&result.state_key, &context.to_owned())
+            .insert(&result.state_key.key(), context)
             .await
             .map_err(SignInError::from)?;
         Ok(PasskeyRegistrationStartResponse {
-            challenge: result.state_key.into_bytes(),
+            challenge: result.state_key.to_string().into_bytes(),
             options: result.options,
         })
     }
@@ -229,7 +229,7 @@ impl Passkeys {
     /// commit with the account.
     pub async fn first_passkey_finish(
         &self,
-        context: &str,
+        context: &CeremonyKey<'_>,
         user_handle: WebAuthnUserHandle,
         credential: &[u8],
     ) -> Result<RegisteredPasskey, PasskeyError> {
@@ -244,11 +244,11 @@ impl Passkeys {
         let state_key = credential.state_key().map_err(|_| expired())?;
         let started_by = self
             .first_passkeys
-            .take(&state_key)
+            .take(&state_key.key())
             .await
             .map_err(SignInError::from)?
             .ok_or_else(expired)?;
-        if started_by != context {
+        if started_by != *context {
             return Err(expired());
         }
         let passkey = relying_party
@@ -311,11 +311,11 @@ impl Passkeys {
             .await?;
         // Only the profile that started the ceremony may finish it.
         self.ceremonies
-            .insert(&result.state_key, &caller.profile_id)
+            .insert(&result.state_key.key(), &caller.profile_id)
             .await
             .map_err(SignInError::from)?;
         Ok(WebAuthnRegistrationStartResponse {
-            challenge: result.state_key.into_bytes(),
+            challenge: result.state_key.to_string().into_bytes(),
             options: result.options,
         })
     }
@@ -349,11 +349,11 @@ impl Passkeys {
             .creation_options(sign_in, pending.profile_id, MutationPurpose::SignIn)
             .await?;
         self.pending_bindings
-            .insert(&result.state_key, &(pending.profile_id, pending.id))
+            .insert(&result.state_key.key(), &(pending.profile_id, pending.id))
             .await
             .map_err(SignInError::from)?;
         Ok(WebAuthnRegistrationStartResponse {
-            challenge: result.state_key.into_bytes(),
+            challenge: result.state_key.to_string().into_bytes(),
             options: result.options,
         })
     }
@@ -416,7 +416,7 @@ impl Passkeys {
         let state_key = credential.state_key().map_err(|_| expired())?;
         let started_by = self
             .pending_bindings
-            .take(&state_key)
+            .take(&state_key.key())
             .await
             .map_err(SignInError::from)?
             .ok_or_else(expired)?;
@@ -637,7 +637,7 @@ impl Passkeys {
         let state_key = credential.state_key().map_err(|_| expired())?;
         let started_by = self
             .ceremonies
-            .take(&state_key)
+            .take(&state_key.key())
             .await
             .map_err(SignInError::from)?
             .ok_or_else(expired)?;
@@ -681,11 +681,11 @@ impl Passkeys {
             .await
             .map_err(|e| internal("start passkey sign-in", e))?;
         self.sign_ins
-            .insert(&started.state_key, &request.principal)
+            .insert(&started.state_key.key(), &request.principal)
             .await
             .map_err(SignInError::from)?;
         Ok(WebAuthnAuthenticationStartResponse {
-            challenge: started.state_key.into_bytes(),
+            challenge: started.state_key.to_string().into_bytes(),
             options: started.options,
         })
     }
@@ -716,7 +716,7 @@ impl Passkeys {
         // (single use). Nothing the finish request carries replaces it.
         let login = self
             .sign_ins
-            .take(&state_key)
+            .take(&state_key.key())
             .await
             .map_err(SignInError::from)?
             .ok_or(PasskeyError::Expired("passkey sign-in"))?;

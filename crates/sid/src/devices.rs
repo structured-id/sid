@@ -442,7 +442,7 @@ impl DeviceKeys {
             + jiff::SignedDuration::try_from(CEREMONY_TTL).expect("the ceremony lifetime fits");
         self.ceremonies
             .insert(
-                &id.to_string(),
+                &id.into_uuid().into(),
                 &PendingEnrollment {
                     purpose,
                     profile,
@@ -650,7 +650,7 @@ impl DeviceKeys {
         profile: ProfileId,
         session: SessionId,
     ) -> Result<(PendingEnrollment, sid_core::models::CeremonyConsumption), DeviceKeyError<E>> {
-        let key = id.to_string();
+        let key = id.into_uuid().into();
         let read = self
             .ceremonies
             .read_versioned(&key)

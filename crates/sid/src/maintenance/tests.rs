@@ -93,19 +93,25 @@ async fn ceremony_state_purge_removes_only_expired_entries() {
     let brief = std::time::Duration::from_millis(5);
     let long = std::time::Duration::from_secs(600);
     store
-        .put_ceremony_state("ns", "lapsed", b"v", brief)
+        .put_ceremony_state("ns", &"lapsed".into(), b"v", brief)
         .await
         .unwrap();
-    store.admit_once("ns", "lapsed-jti", brief).await.unwrap();
     store
-        .put_ceremony_state("ns", "live", b"v", long)
+        .admit_once("ns", &"lapsed-jti".into(), brief)
+        .await
+        .unwrap();
+    store
+        .put_ceremony_state("ns", &"live".into(), b"v", long)
         .await
         .unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
 
     assert_eq!(purge_ceremony_state(&store).await, 2);
     assert_eq!(
-        store.read_ceremony_state("ns", "live").await.unwrap(),
+        store
+            .read_ceremony_state("ns", &"live".into())
+            .await
+            .unwrap(),
         Some(b"v".to_vec())
     );
     assert_eq!(purge_ceremony_state(&store).await, 0);

@@ -34,8 +34,8 @@ use sha2::{Digest, Sha256};
 use sid::web_settings::{InForce, WebSettingsAdmin};
 use sid_authn::browser_session::{BrowserCookie, BrowserSecret};
 use sid_authn::challenge_store::ChallengeStore;
-use sid_core::models::CookieScope;
 use sid_core::models::oidc_issuer::IssuerHandle;
+use sid_core::models::{CeremonyKey, CookieScope};
 use sid_keys::KeyManager;
 use sid_plugin::storage::StorageBackend;
 use structured_proxy::hooks::{ExtraRoute, ExtraRouteHandler, RouteRequest, RouteResponse};
@@ -245,7 +245,7 @@ impl Establishment {
             }
             Err(_) => return sign_in(settings),
         };
-        let key = BrowserSecret::generate().encode().to_string();
+        let key = BrowserSecret::generate();
         let grant = Grant {
             secret: secret.encode().to_string(),
             issuer,
@@ -254,7 +254,7 @@ impl Establishment {
             expires_at: session.expires_at,
             return_path,
         };
-        if let Err(e) = self.grants.insert(&key, &grant).await {
+        if let Err(e) = self.grants.insert(&grant_key(&key), &grant).await {
             tracing::warn!(error = %e, "session grant not stored");
             return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
@@ -263,7 +263,9 @@ impl Establishment {
             .set_host(Some(&target))
             .map_err(|_| StatusCode::BAD_REQUEST)?;
         complete.set_path(COMPLETE_PATH);
-        complete.query_pairs_mut().append_pair("grant", &key);
+        complete
+            .query_pairs_mut()
+            .append_pair("grant", key.encode().as_str());
         see_other(complete.as_str())
     }
 
@@ -279,7 +281,9 @@ impl Establishment {
             return Err(StatusCode::NOT_FOUND);
         }
         let key = query(request, "grant").ok_or(StatusCode::BAD_REQUEST)?;
-        let grant = match self.grants.take(&key).await {
+        // A key this installation never minted names no grant.
+        let key = BrowserSecret::decode(&key).ok_or(StatusCode::FORBIDDEN)?;
+        let grant = match self.grants.take(&grant_key(&key)).await {
             Ok(Some(grant)) => grant,
             Ok(None) => return Err(StatusCode::FORBIDDEN),
             Err(e) => {
@@ -316,6 +320,11 @@ impl Establishment {
         )?;
         Ok(response)
     }
+}
+
+/// The store key of the grant `key` takes: its hash, never the key itself.
+fn grant_key(key: &BrowserSecret) -> CeremonyKey<'static> {
+    key.hash().as_bytes().to_vec().into()
 }
 
 /// Whether `host` is a sibling the selected scope admits (not the base).

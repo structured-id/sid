@@ -8,6 +8,7 @@
 
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
+use sid_core::models::CeremonyKey;
 use sid_keys::KeyManager;
 use sid_plugin::CeremonyStateStore;
 use std::net::IpAddr;
@@ -628,10 +629,10 @@ impl CaptchaGate {
     }
 }
 
-/// Cache key of a client-held value: its digest, so the cache never holds
-/// the bearer value itself.
-fn key_of(value: &str) -> String {
-    hex::encode(Sha256::digest(value.as_bytes()))
+/// Key of a client-held value: its digest, so the store never holds the
+/// bearer value itself.
+fn key_of(value: &str) -> CeremonyKey<'static> {
+    Sha256::digest(value.as_bytes()).to_vec().into()
 }
 
 #[cfg(test)]

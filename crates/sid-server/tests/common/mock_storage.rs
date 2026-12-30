@@ -1940,7 +1940,7 @@ impl sid_plugin::SingleUseAdmissions for MockStorage {
     async fn admit_once(
         &self,
         namespace: &str,
-        key: &str,
+        key: &sid_core::models::CeremonyKey<'_>,
         ttl: std::time::Duration,
     ) -> SidResult<bool> {
         if *self.unrecordable_admissions.lock().unwrap() == Some(namespace) {
@@ -1951,7 +1951,7 @@ impl sid_plugin::SingleUseAdmissions for MockStorage {
     async fn admit_for(
         &self,
         namespace: &str,
-        key: &str,
+        key: &sid_core::models::CeremonyKey<'_>,
         holder: &[u8],
         ttl: std::time::Duration,
     ) -> SidResult<bool> {
@@ -2271,7 +2271,7 @@ impl sid_plugin::CeremonyStateStore for MockStorage {
     async fn put_ceremony_state(
         &self,
         namespace: &str,
-        key: &str,
+        key: &sid_core::models::CeremonyKey<'_>,
         value: &[u8],
         ttl: std::time::Duration,
     ) -> SidResult<()> {
@@ -2282,16 +2282,24 @@ impl sid_plugin::CeremonyStateStore for MockStorage {
             .put_ceremony_state(namespace, key, value, ttl)
             .await
     }
-    async fn take_ceremony_state(&self, namespace: &str, key: &str) -> SidResult<Option<Vec<u8>>> {
+    async fn take_ceremony_state(
+        &self,
+        namespace: &str,
+        key: &sid_core::models::CeremonyKey<'_>,
+    ) -> SidResult<Option<Vec<u8>>> {
         self.ceremonies.take_ceremony_state(namespace, key).await
     }
-    async fn read_ceremony_state(&self, namespace: &str, key: &str) -> SidResult<Option<Vec<u8>>> {
+    async fn read_ceremony_state(
+        &self,
+        namespace: &str,
+        key: &sid_core::models::CeremonyKey<'_>,
+    ) -> SidResult<Option<Vec<u8>>> {
         self.ceremonies.read_ceremony_state(namespace, key).await
     }
     async fn replace_ceremony_state(
         &self,
         namespace: &str,
-        key: &str,
+        key: &sid_core::models::CeremonyKey<'_>,
         expected: &[u8],
         value: &[u8],
         ttl: std::time::Duration,
@@ -2306,7 +2314,7 @@ impl sid_plugin::CeremonyStateStore for MockStorage {
     async fn put_ceremony_state_owing(
         &self,
         namespace: &str,
-        key: &str,
+        key: &sid_core::models::CeremonyKey<'_>,
         value: &[u8],
         ttl: std::time::Duration,
         owed: &NewWork,
@@ -2323,7 +2331,7 @@ impl sid_plugin::CeremonyStateStore for MockStorage {
     async fn create_ceremony_state(
         &self,
         namespace: &str,
-        key: &str,
+        key: &sid_core::models::CeremonyKey<'_>,
         value: &[u8],
         ttl: std::time::Duration,
         limit: &sid_plugin::WindowLimit<'_>,
@@ -2354,7 +2362,7 @@ impl sid_plugin::CeremonyStateStore for MockStorage {
     async fn replace_ceremony_state_owing(
         &self,
         namespace: &str,
-        key: &str,
+        key: &sid_core::models::CeremonyKey<'_>,
         expected: &[u8],
         value: &[u8],
         ttl: std::time::Duration,
@@ -2379,17 +2387,25 @@ impl sid_plugin::CeremonyStateStore for MockStorage {
     async fn count_in_window(
         &self,
         namespace: &str,
-        key: &str,
+        key: &sid_core::models::CeremonyKey<'_>,
         window: std::time::Duration,
     ) -> SidResult<u64> {
         self.ceremonies
             .count_in_window(namespace, key, window)
             .await
     }
-    async fn read_count(&self, namespace: &str, key: &str) -> SidResult<u64> {
+    async fn read_count(
+        &self,
+        namespace: &str,
+        key: &sid_core::models::CeremonyKey<'_>,
+    ) -> SidResult<u64> {
         self.ceremonies.read_count(namespace, key).await
     }
-    async fn clear_count(&self, namespace: &str, key: &str) -> SidResult<()> {
+    async fn clear_count(
+        &self,
+        namespace: &str,
+        key: &sid_core::models::CeremonyKey<'_>,
+    ) -> SidResult<()> {
         self.ceremonies.clear_count(namespace, key).await
     }
     async fn purge_expired_ceremony_state(&self) -> SidResult<u64> {

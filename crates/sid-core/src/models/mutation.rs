@@ -69,7 +69,7 @@ impl std::fmt::Debug for CredentialSpend {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CeremonyConsumption {
     pub namespace: &'static str,
-    pub key: String,
+    pub key: super::CeremonyKey<'static>,
     pub stored: Vec<u8>,
 }
 

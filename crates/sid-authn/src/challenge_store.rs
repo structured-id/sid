@@ -14,6 +14,7 @@ use std::time::Duration;
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use sid_core::models::CeremonyKey;
 use sid_keys::KeyManager;
 use sid_plugin::CeremonyStateStore;
 
@@ -72,7 +73,11 @@ impl<V: Serialize + DeserializeOwned> ChallengeStore<V> {
     }
 
     /// Store `value` under `key` for the store's TTL.
-    pub async fn insert(&self, key: &str, value: &V) -> Result<(), ChallengeStoreError> {
+    pub async fn insert(
+        &self,
+        key: &CeremonyKey<'_>,
+        value: &V,
+    ) -> Result<(), ChallengeStoreError> {
         let context = self.context(key);
         let plain = zeroize::Zeroizing::new(serde_json::to_vec(value)?);
         let sealed = sealed_secret::seal(self.keys.as_ref(), &context, &plain).await?;
@@ -87,7 +92,7 @@ impl<V: Serialize + DeserializeOwned> ChallengeStore<V> {
     /// storing nothing, once the deadline has passed.
     pub async fn insert_until(
         &self,
-        key: &str,
+        key: &CeremonyKey<'_>,
         value: &V,
         deadline: jiff::Timestamp,
     ) -> Result<bool, ChallengeStoreError> {
@@ -110,7 +115,7 @@ impl<V: Serialize + DeserializeOwned> ChallengeStore<V> {
 
     /// Take the value under `key`: of any number of concurrent callers on any
     /// replica, one gets it; absent or expired state is `None`.
-    pub async fn take(&self, key: &str) -> Result<Option<V>, ChallengeStoreError> {
+    pub async fn take(&self, key: &CeremonyKey<'_>) -> Result<Option<V>, ChallengeStoreError> {
         let context = self.context(key);
         let Some(sealed) = self.store.take_ceremony_state(self.namespace, key).await? else {
             return Ok(None);
@@ -121,7 +126,7 @@ impl<V: Serialize + DeserializeOwned> ChallengeStore<V> {
 
     /// The value under `key`, left in place for its taker: for a page showing
     /// state it must not consume. Absent or expired state is `None`.
-    pub async fn read(&self, key: &str) -> Result<Option<V>, ChallengeStoreError> {
+    pub async fn read(&self, key: &CeremonyKey<'_>) -> Result<Option<V>, ChallengeStoreError> {
         let context = self.context(key);
         let Some(sealed) = self.store.read_ceremony_state(self.namespace, key).await? else {
             return Ok(None);
@@ -134,7 +139,7 @@ impl<V: Serialize + DeserializeOwned> ChallengeStore<V> {
     /// [`ChallengeStore::replace`] that applies only while nobody changed it.
     pub async fn read_versioned(
         &self,
-        key: &str,
+        key: &CeremonyKey<'_>,
     ) -> Result<Option<Versioned<V>>, ChallengeStoreError> {
         let context = self.context(key);
         let Some(sealed) = self.store.read_ceremony_state(self.namespace, key).await? else {
@@ -155,7 +160,7 @@ impl<V: Serialize + DeserializeOwned> ChallengeStore<V> {
     /// passed.
     pub async fn replace(
         &self,
-        key: &str,
+        key: &CeremonyKey<'_>,
         read: &Versioned<V>,
         value: &V,
         deadline: jiff::Timestamp,
@@ -193,19 +198,19 @@ impl<V: Serialize + DeserializeOwned> ChallengeStore<V> {
     /// nothing.
     pub fn consumption(
         &self,
-        key: &str,
+        key: &CeremonyKey<'_>,
         read: &Versioned<V>,
     ) -> sid_core::models::CeremonyConsumption {
         sid_core::models::CeremonyConsumption {
             namespace: self.namespace,
-            key: key.to_owned(),
+            key: key.clone().into_owned(),
             stored: read.stored.clone(),
         }
     }
 
     /// The sealing context of `key`: binds a sealed value to the ceremony
     /// kind and state key it was stored under.
-    fn context(&self, key: &str) -> String {
+    fn context(&self, key: &CeremonyKey<'_>) -> String {
         format!("ceremony:{}:{key}", self.namespace)
     }
 }

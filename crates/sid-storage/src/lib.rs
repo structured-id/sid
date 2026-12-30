@@ -83,6 +83,9 @@ pub(crate) mod pg_time {
 pub mod snapshot;
 
 #[cfg(any(feature = "storage-pg", feature = "storage-sqlite"))]
+mod ceremony_key;
+
+#[cfg(any(feature = "storage-pg", feature = "storage-sqlite"))]
 pub mod application_store;
 #[cfg(any(
     feature = "storage-pg",

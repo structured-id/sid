@@ -5,6 +5,7 @@
 //! No scoring, no ML — predictable, auditable behavior.
 
 use sid_core::Result;
+use sid_core::models::CeremonyKey;
 use sid_core::models::security_policy::{CountryMode, NetworkPolicy, NetworkViolationReaction};
 use sid_plugin::CeremonyStateStore;
 use std::net::IpAddr;
@@ -153,6 +154,15 @@ pub struct AnomalyDetector {
 const ATTEMPTS: &str = "anomaly-attempts";
 const LOCKOUTS: &str = "anomaly-lockout";
 pub(crate) const IP_ATTEMPTS: &str = "anomaly-ip";
+
+/// The counter key of the source address `ip`: its octets, whose number (4
+/// or 16) keeps the two families apart.
+pub(crate) fn ip_key(ip: IpAddr) -> CeremonyKey<'static> {
+    match ip {
+        IpAddr::V4(ip) => ip.octets().to_vec().into(),
+        IpAddr::V6(ip) => ip.octets().to_vec().into(),
+    }
+}
 
 /// Haversine distance between two (lat, lon) points in kilometers.
 ///
@@ -326,13 +336,13 @@ impl AnomalyDetector {
         let window = Duration::from_secs(self.config.brute_force_window_secs);
         let count = self
             .store
-            .count_in_window(ATTEMPTS, identity, window)
+            .count_in_window(ATTEMPTS, &identity.into(), window)
             .await?;
         let limit = u64::from(self.config.brute_force_max_attempts);
         if count >= limit {
             let lockout_ttl = Duration::from_secs(self.config.brute_force_lockout_secs);
             self.store
-                .put_ceremony_state(LOCKOUTS, identity, b"1", lockout_ttl)
+                .put_ceremony_state(LOCKOUTS, &identity.into(), b"1", lockout_ttl)
                 .await?;
         }
         Ok(count <= limit)
@@ -341,7 +351,7 @@ impl AnomalyDetector {
     /// Count a login attempt from `ip` (credential stuffing).
     pub async fn record_ip_attempt(&self, ip: IpAddr) -> Result<()> {
         self.store
-            .count_in_window(IP_ATTEMPTS, &ip.to_string(), IP_WINDOW)
+            .count_in_window(IP_ATTEMPTS, &ip_key(ip), IP_WINDOW)
             .await
             .map(|_| ())
     }
@@ -357,15 +367,16 @@ impl AnomalyDetector {
     pub async fn lockout_active(&self, identity: &str) -> Result<bool> {
         Ok(self
             .store
-            .read_ceremony_state(LOCKOUTS, identity)
+            .read_ceremony_state(LOCKOUTS, &identity.into())
             .await?
             .is_some())
     }
 
     /// Lift the lockout of `identity` and forget its failed attempts.
     pub async fn clear_lockout(&self, identity: &str) -> Result<()> {
-        self.store.take_ceremony_state(LOCKOUTS, identity).await?;
-        self.store.clear_count(ATTEMPTS, identity).await
+        let key = identity.into();
+        self.store.take_ceremony_state(LOCKOUTS, &key).await?;
+        self.store.clear_count(ATTEMPTS, &key).await
     }
 
     /// Check country restriction rule.
@@ -539,7 +550,8 @@ impl AnomalyDetector {
         }
         // Warn at 80% of the limit: the attempts before the lockout need a CAPTCHA.
         let warn_threshold = u64::from(self.config.brute_force_max_attempts) * 4 / 5;
-        let count = self.store.read_count(ATTEMPTS, &ctx.identity).await?;
+        let key = ctx.identity.as_str().into();
+        let count = self.store.read_count(ATTEMPTS, &key).await?;
         if count < warn_threshold {
             return Ok(None);
         }
@@ -557,7 +569,7 @@ impl AnomalyDetector {
         let Some(ip) = ctx.ip else {
             return Ok(None);
         };
-        let count = self.store.read_count(IP_ATTEMPTS, &ip.to_string()).await?;
+        let count = self.store.read_count(IP_ATTEMPTS, &ip_key(ip)).await?;
         if count < u64::from(self.config.credential_stuffing_threshold) {
             return Ok(None);
         }

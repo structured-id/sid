@@ -9,6 +9,7 @@
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use sha2::{Digest, Sha256};
+use sid_core::models::CeremonyKey;
 use sid_core::models::dpop::{DPopBinding, DPopProof};
 use sid_plugin::SingleUseAdmissions;
 
@@ -327,9 +328,7 @@ impl DPopValidator {
         let remaining = i64::from(DPopProof::MAX_AGE_SECONDS) + FUTURE_IAT_ALLOWANCE_SECS - age;
         let retention =
             Duration::from_secs(u64::try_from(remaining).expect("an accepted proof has time left"));
-        // A thumbprint is base64url and an issuer URL and resource id have no
-        // raw space, so the jti after the third space is unambiguous.
-        let key = format!("{scope} {jkt} {}", proof.jti);
+        let key = replay_key(jkt, scope, &proof.jti)?;
         let held = self
             .admissions
             .admit_for("dpop-request", &key, holder, retention)
@@ -374,9 +373,7 @@ impl DPopValidator {
     /// store that cannot be reached rejects the proof: accepting it would
     /// accept replays.
     async fn first_use(&self, jkt: &str, htu: &str, jti: &str) -> Result<(), DPopError> {
-        // A thumbprint is base64url and a URI has no raw space, so the jti
-        // after the second space is unambiguous.
-        let key = format!("{jkt} {htu} {jti}");
+        let key = replay_key(jkt, htu, jti)?;
         let first_use = self
             .admissions
             .admit_once("dpop-jti", &key, self.retention)
@@ -526,6 +523,26 @@ fn same_htu(htu: &str, request_uri: &str) -> bool {
         && a.host() == b.host()
         && a.port_or_known_default() == b.port_or_known_default()
         && a.path() == b.path()
+}
+
+/// The key a proof's `jti` is admitted under: the SHA-256 thumbprint `jkt`
+/// names (RFC 7638 §3), the length of `target`, `target` and the `jti`. The
+/// two leading fields have a fixed size, so no two triples share a key.
+fn replay_key(jkt: &str, target: &str, jti: &str) -> Result<CeremonyKey<'static>, DPopError> {
+    let thumbprint: [u8; 32] = URL_SAFE_NO_PAD
+        .decode(jkt)
+        .ok()
+        .and_then(|bytes| bytes.try_into().ok())
+        .ok_or(DPopError::KeyMismatch)?;
+    let length = u32::try_from(target.len()).map_err(|_| DPopError::UriMismatch)?;
+    Ok([
+        thumbprint.as_slice(),
+        &length.to_be_bytes(),
+        target.as_bytes(),
+        jti.as_bytes(),
+    ]
+    .concat()
+    .into())
 }
 
 /// Compute JWK Thumbprint per RFC 7638.

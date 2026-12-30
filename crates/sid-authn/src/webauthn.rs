@@ -12,12 +12,11 @@ mod record;
 pub mod soft_authenticator;
 
 use crate::challenge_store::ChallengeStore;
-use base64::Engine;
 use core::borrow::Borrow;
 use serde::{Deserialize, Serialize};
 use sid_core::models::{
-    AuditEntry, Credential, CredentialData, CredentialFence, CredentialId as SidCredentialId,
-    MutationContext, WebAuthnUserHandle,
+    AuditEntry, CeremonyKey, Credential, CredentialData, CredentialFence,
+    CredentialId as SidCredentialId, MutationContext, WebAuthnUserHandle,
 };
 use sid_core::{Error as SidError, Result as SidResult};
 use sid_keys::KeyManager;
@@ -107,8 +106,30 @@ pub struct CeremonyStart {
     /// `CredentialCreationOptions` / `CredentialRequestOptions` as JSON,
     /// `publicKey` inside (WebAuthn Level 3 §5.4, §5.5).
     pub options: Vec<u8>,
-    /// The challenge, base64url: what the response's client data answers.
-    pub state_key: String,
+    /// The challenge the response's client data answers.
+    pub state_key: ChallengeKey,
+}
+
+/// A ceremony's challenge, which names the state kept for it. `Display` is
+/// its base64url form, as client data carries it (WebAuthn Level 3 §5.8.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChallengeKey([u8; 16]);
+
+impl ChallengeKey {
+    /// The key state of this ceremony is stored under.
+    pub fn key(&self) -> CeremonyKey<'_> {
+        CeremonyKey::from(&self.0[..])
+    }
+}
+
+impl std::fmt::Display for ChallengeKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        base64::display::Base64Display::new(
+            &self.0,
+            &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+        )
+        .fmt(f)
+    }
 }
 
 /// A newly registered passkey.
@@ -132,8 +153,8 @@ pub struct VerifiedAssertion {
     pub key_amr: &'static str,
 }
 
-fn challenge_key(challenge: SentChallenge) -> String {
-    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(challenge.0.to_le_bytes())
+fn challenge_key(challenge: SentChallenge) -> ChallengeKey {
+    ChallengeKey(challenge.0.to_le_bytes())
 }
 
 fn no_challenge() -> SidError {
@@ -152,7 +173,7 @@ impl RegistrationResponse {
     }
 
     /// The key of the ceremony this response answers.
-    pub fn state_key(&self) -> SidResult<String> {
+    pub fn state_key(&self) -> SidResult<ChallengeKey> {
         self.0
             .challenge()
             .map(challenge_key)
@@ -172,7 +193,7 @@ impl AssertionResponse {
     }
 
     /// The key of the ceremony this response answers.
-    pub fn state_key(&self) -> SidResult<String> {
+    pub fn state_key(&self) -> SidResult<ChallengeKey> {
         self.0
             .challenge()
             .map(challenge_key)
@@ -191,7 +212,7 @@ impl DiscoverableAssertionResponse {
     }
 
     /// The key of the ceremony this response answers.
-    pub fn state_key(&self) -> SidResult<String> {
+    pub fn state_key(&self) -> SidResult<ChallengeKey> {
         self.0
             .challenge()
             .map(challenge_key)
@@ -240,22 +261,22 @@ impl WebAuthnServer {
         self.rp_id.as_ref()
     }
 
-    async fn store(&self, key: &str, purpose: Purpose, state: Vec<u8>) -> SidResult<()> {
+    async fn store(&self, key: &ChallengeKey, purpose: Purpose, state: Vec<u8>) -> SidResult<()> {
         let pending = Pending {
             purpose,
             origin: self.origin.clone(),
             rp_id: self.rp_id().to_owned(),
             state,
         };
-        self.ceremonies.insert(key, &pending).await?;
+        self.ceremonies.insert(&key.key(), &pending).await?;
         Ok(())
     }
 
     /// Take the state stored under `key` for `purpose` at this origin and
     /// RP ID. Missing, expired, already taken, of another purpose or started
     /// for another origin or RP ID: the ceremony fails.
-    async fn take(&self, key: &str, purpose: Purpose) -> SidResult<Vec<u8>> {
-        match self.ceremonies.take(key).await? {
+    async fn take(&self, key: &ChallengeKey, purpose: Purpose) -> SidResult<Vec<u8>> {
+        match self.ceremonies.take(&key.key()).await? {
             Some(pending)
                 if pending.purpose == purpose
                     && pending.origin == self.origin

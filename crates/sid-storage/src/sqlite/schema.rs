@@ -40,7 +40,6 @@ CREATE TABLE IF NOT EXISTS profiles (
     updated_at      TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
 ) STRICT;
 
-CREATE INDEX IF NOT EXISTS idx_profiles_username ON profiles(username);
 CREATE INDEX IF NOT EXISTS idx_profiles_status ON profiles(status);
 CREATE INDEX IF NOT EXISTS idx_profiles_created_id ON profiles(created_at, id);
 CREATE INDEX IF NOT EXISTS idx_profiles_migration_pending ON profiles(migration_pending) WHERE migration_pending = 1;
@@ -696,7 +695,6 @@ CREATE TABLE IF NOT EXISTS refresh_tokens (
 
 CREATE INDEX IF NOT EXISTS idx_refresh_tokens_session ON refresh_tokens(session_id);
 CREATE INDEX IF NOT EXISTS idx_refresh_tokens_profile ON refresh_tokens(profile_id);
-CREATE INDEX IF NOT EXISTS idx_refresh_tokens_hash ON refresh_tokens(token_hash);
 CREATE INDEX IF NOT EXISTS idx_refresh_tokens_family ON refresh_tokens(family_id);
 
 --------------------------------------------------------------------------------
@@ -781,6 +779,9 @@ CREATE TABLE IF NOT EXISTS authorization_codes (
 ) STRICT;
 
 CREATE INDEX IF NOT EXISTS idx_auth_codes_expires ON authorization_codes(expires_at);
+CREATE INDEX IF NOT EXISTS idx_authorization_codes_session
+    ON authorization_codes(authorizing_session_id);
+CREATE INDEX IF NOT EXISTS idx_authorization_codes_profile ON authorization_codes(profile_id);
 
 --------------------------------------------------------------------------------
 -- initial_access_tokens
@@ -881,25 +882,43 @@ CREATE INDEX IF NOT EXISTS operation_resources_period
     ON operation_resources (period) WHERE period IS NOT NULL;
 
 -- Short-lived state a ceremony step leaves for the next, and single-use
--- admissions; live while expires_at_ms (Unix milliseconds) is ahead.
+-- admissions; live while expires_at_ms (Unix milliseconds) is ahead. A key is
+-- kept as what it is: an identifier, bytes or text, in the column of its
+-- kind. Each kind is unique within its namespace.
 CREATE TABLE IF NOT EXISTS ceremony_states (
     namespace     TEXT NOT NULL,
-    state_key     TEXT NOT NULL,
+    key_uuid      BLOB CHECK (length(key_uuid) = 16),
+    key_bytes     BLOB,
+    key_text      TEXT,
     value         BLOB NOT NULL,
     expires_at_ms INTEGER NOT NULL,
-    PRIMARY KEY (namespace, state_key)
+    CHECK ((key_uuid IS NOT NULL) + (key_bytes IS NOT NULL) + (key_text IS NOT NULL) = 1)
 ) STRICT;
+CREATE UNIQUE INDEX IF NOT EXISTS ceremony_states_uuid
+    ON ceremony_states (namespace, key_uuid) WHERE key_uuid IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS ceremony_states_bytes
+    ON ceremony_states (namespace, key_bytes) WHERE key_bytes IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS ceremony_states_text
+    ON ceremony_states (namespace, key_text) WHERE key_text IS NOT NULL;
 CREATE INDEX IF NOT EXISTS ceremony_states_expires_at
     ON ceremony_states (expires_at_ms);
 
 -- Events counted per key in a window ending at window_ends_ms.
 CREATE TABLE IF NOT EXISTS ceremony_counts (
     namespace      TEXT NOT NULL,
-    count_key      TEXT NOT NULL,
+    key_uuid       BLOB CHECK (length(key_uuid) = 16),
+    key_bytes      BLOB,
+    key_text       TEXT,
     count          INTEGER NOT NULL,
     window_ends_ms INTEGER NOT NULL,
-    PRIMARY KEY (namespace, count_key)
+    CHECK ((key_uuid IS NOT NULL) + (key_bytes IS NOT NULL) + (key_text IS NOT NULL) = 1)
 ) STRICT;
+CREATE UNIQUE INDEX IF NOT EXISTS ceremony_counts_uuid
+    ON ceremony_counts (namespace, key_uuid) WHERE key_uuid IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS ceremony_counts_bytes
+    ON ceremony_counts (namespace, key_bytes) WHERE key_bytes IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS ceremony_counts_text
+    ON ceremony_counts (namespace, key_text) WHERE key_text IS NOT NULL;
 CREATE INDEX IF NOT EXISTS ceremony_counts_window_ends
     ON ceremony_counts (window_ends_ms);
 
@@ -941,6 +960,9 @@ CREATE INDEX IF NOT EXISTS idx_durable_work_expiry
 -- The listing of a kind's failed work, from the most recently failed.
 CREATE INDEX IF NOT EXISTS idx_durable_work_failed
     ON durable_work (kind, updated_at DESC, id DESC) WHERE state = 'failed';
+-- The ended work a purge removes, by when it ended.
+CREATE INDEX IF NOT EXISTS idx_durable_work_settled
+    ON durable_work (kind, updated_at) WHERE state IN ('completed', 'expired', 'cancelled');
 
 --------------------------------------------------------------------------------
 -- instance_secrets (sealed secrets every replica shares; written once)
@@ -1474,6 +1496,8 @@ CREATE TABLE IF NOT EXISTS device_authorization_codes (
 CREATE UNIQUE INDEX IF NOT EXISTS idx_device_auth_device_code_hash ON device_authorization_codes(device_code_hash);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_device_auth_user_code ON device_authorization_codes(user_code);
 CREATE INDEX IF NOT EXISTS idx_device_auth_expires_at ON device_authorization_codes(expires_at) WHERE status = 'pending';
+CREATE INDEX IF NOT EXISTS idx_device_auth_session
+    ON device_authorization_codes(redeemed_session_id) WHERE redeemed_session_id IS NOT NULL;
 
 --------------------------------------------------------------------------------
 -- upstream_providers
@@ -1862,6 +1886,10 @@ CREATE TABLE IF NOT EXISTS authorization_operations (
 
 CREATE INDEX IF NOT EXISTS idx_authorization_operations_expires_at
     ON authorization_operations(expires_at);
+CREATE INDEX IF NOT EXISTS idx_authorization_operations_session
+    ON authorization_operations(session_id);
+CREATE INDEX IF NOT EXISTS idx_authorization_operations_profile
+    ON authorization_operations(profile_id);
 
 -- The scopes a consent grants its client for one protected resource, as a
 -- space-separated scope list (RFC 6749 §3.3).
@@ -1907,6 +1935,7 @@ CREATE TABLE IF NOT EXISTS invite_redemptions (
 
 CREATE INDEX IF NOT EXISTS idx_invite_redemptions_order
     ON invite_redemptions (invite_id, redeemed_at, profile_id);
+CREATE INDEX IF NOT EXISTS idx_invite_redemptions_profile ON invite_redemptions (profile_id);
 
 CREATE TABLE IF NOT EXISTS registration_sources (
     profile_id      BLOB PRIMARY KEY CHECK (length(profile_id) = 16) REFERENCES profiles(id) ON DELETE CASCADE,

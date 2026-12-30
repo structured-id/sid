@@ -31,14 +31,17 @@ async fn a_sqlite_store_keeps_its_state_across_a_restart() {
     let url = format!("sqlite:{}", dir.path().join("app.db").display());
     let first = ceremony_store(&url).await.unwrap();
     first
-        .put_ceremony_state("app", "key", b"value", LONG)
+        .put_ceremony_state("app", &"key".into(), b"value", LONG)
         .await
         .unwrap();
     drop(first);
 
     let reopened = ceremony_store(&url).await.unwrap();
     assert_eq!(
-        reopened.read_ceremony_state("app", "key").await.unwrap(),
+        reopened
+            .read_ceremony_state("app", &"key".into())
+            .await
+            .unwrap(),
         Some(b"value".to_vec())
     );
 }
@@ -52,11 +55,11 @@ async fn the_periodic_purge_reclaims_expired_records() {
     let url = format!("sqlite:{}", dir.path().join("app.db").display());
     let store = ceremony_store(&url).await.unwrap();
     store
-        .put_ceremony_state("app", "gone", b"v", Duration::from_millis(10))
+        .put_ceremony_state("app", &"gone".into(), b"v", Duration::from_millis(10))
         .await
         .unwrap();
     store
-        .put_ceremony_state("app", "kept", b"v", LONG)
+        .put_ceremony_state("app", &"kept".into(), b"v", LONG)
         .await
         .unwrap();
     tokio::time::sleep(Duration::from_millis(30)).await;
@@ -66,7 +69,7 @@ async fn the_periodic_purge_reclaims_expired_records() {
     assert_eq!(store.purge_expired_ceremony_state().await.unwrap(), 0);
     assert!(
         store
-            .read_ceremony_state("app", "kept")
+            .read_ceremony_state("app", &"kept".into())
             .await
             .unwrap()
             .is_some()
@@ -84,7 +87,7 @@ fn database_url() -> String {
 #[cfg(feature = "storage-pg")]
 #[tokio::test]
 async fn replicas_on_one_postgres_database_share_one_state() {
-    let key = uuid::Uuid::now_v7().to_string();
+    let key = uuid::Uuid::now_v7().into();
     let a = ceremony_store(&database_url()).await.unwrap();
     let b = ceremony_store(&database_url()).await.unwrap();
     a.put_ceremony_state("app", &key, b"value", LONG)
