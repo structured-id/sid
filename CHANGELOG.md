@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.139](https://github.com/structured-id/sid/compare/v0.2.138...v0.2.139) - 2026-12-29
+
+### Added
+
+- *(server)* run without passkey settings ([#1327](https://github.com/structured-id/sid/pull/1327))
+
+### Fixed
+
+- *(ui)* reach the passkey a returning account owes ([#1338](https://github.com/structured-id/sid/pull/1338))
+- *(sign-in)* ask a returning account's passkey ([#1336](https://github.com/structured-id/sid/pull/1336))
+- *(authn)* refuse credentials to a received identity ([#1334](https://github.com/structured-id/sid/pull/1334))
+- *(identity)* leave removed credentials out of the listing ([#1332](https://github.com/structured-id/sid/pull/1332))
+- *(ui)* repeat a passkey step whose answer was lost ([#1330](https://github.com/structured-id/sid/pull/1330))
+
 ## [0.2.138](https://github.com/structured-id/sid/compare/v0.2.137...v0.2.138) - 2026-12-29
 
 ### Fixed
