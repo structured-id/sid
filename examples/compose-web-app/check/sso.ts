@@ -139,16 +139,19 @@ async function freshSignIn(stand: SsoStand, at: Endpoints): Promise<void> {
  * a passkey, so its next authorization needs more than that password. The
  * sign-in page offers the passkey, and the same request completes without
  * the password; the session from before the step-up still cannot complete a
- * request on its own. Then, with no session left, the account's login typed
- * on the sign-in page and its passkey complete a request.
+ * request on its own. Then, with no session left, the passkey the sign-in
+ * page offers by itself completes a request with no action, and, once more
+ * signed out and with that offer unanswered, the login typed on the page and
+ * its passkey complete another.
  */
 async function stepUp(stand: SsoStand, at: Endpoints): Promise<void> {
   const context = await stand.browser.newContext();
   const page = await context.newPage();
-  // A platform authenticator that approves every ceremony by itself.
+  // A platform authenticator that approves every ceremony by itself until
+  // told to leave them unanswered.
   const cdp = await context.newCDPSession(page);
   await cdp.send("WebAuthn.enable");
-  await cdp.send("WebAuthn.addVirtualAuthenticator", {
+  const { authenticatorId } = await cdp.send("WebAuthn.addVirtualAuthenticator", {
     options: {
       protocol: "ctap2",
       transport: "internal",
@@ -226,8 +229,27 @@ async function stepUp(stand: SsoStand, at: Endpoints): Promise<void> {
   );
   await stale.close();
 
-  // No session: the login named on the sign-in page, then its passkey.
+  // No session: the page offers the passkey itself, and nothing is clicked.
   await context.clearCookies();
+  const offered = request(stand, at);
+  await page.goto(offered.url);
+  // The page still showed the previous request's callback: this one is told
+  // by its state.
+  await page.waitForURL(
+    (address) =>
+      address.href.startsWith(`${stand.app}/callback`) &&
+      address.searchParams.get("state") === offered.state,
+    { timeout: 60_000 },
+  );
+  const byOffer = new URL(page.url());
+  stand.expect("the offered passkey completes the request", byOffer.searchParams.has("code"), true);
+
+  // No session again, and the page's offer stays unanswered, as when the
+  // suggestion is ignored: the login named in the form, then its passkey.
+  await context.clearCookies();
+  const confirms = (enabled: boolean) =>
+    cdp.send("WebAuthn.setAutomaticPresenceSimulation", { authenticatorId, enabled });
+  await confirms(false);
   const named = request(stand, at);
   await page.goto(named.url, { waitUntil: "networkidle" });
   await page.waitForURL((url) => url.pathname === "/account/login", { timeout: 60_000 });
@@ -236,8 +258,22 @@ async function stepUp(stand: SsoStand, at: Endpoints): Promise<void> {
     { timeout: 120_000 },
   );
   await page.getByLabel("Login").fill(who.login);
+  // The authenticator confirms again only once the ceremony for this login has
+  // begun: the page withdraws its own offer before it, so nothing else can be
+  // what signs in. A gRPC-Web message is sent as it is or in base64.
+  let forLogin = false;
+  await page.route("**/WebAuthnAuthenticationStart", async (route) => {
+    const body = route.request().postDataBuffer() ?? Buffer.alloc(0);
+    const sent = [body, Buffer.from(body.toString("latin1"), "base64")];
+    if (sent.some((message) => message.includes(who.login))) {
+      forLogin = true;
+      await confirms(true);
+    }
+    await route.continue();
+  });
   await page.locator('[data-test="passkey"]').click();
   await signedIn;
+  stand.expect("the ceremony is for the login typed", forLogin, true);
   const byName = new URL(page.url());
   stand.expect("the named passkey sign-in completes the request", byName.searchParams.has("code"), true);
   stand.expect("the named sign-in's state", byName.searchParams.get("state"), named.state);
