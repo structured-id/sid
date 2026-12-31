@@ -104,12 +104,20 @@ impl CeremonyStateStore for Down {
     ) -> sid_core::Result<bool> {
         Err(down())
     }
-    async fn count_in_window(
+    async fn count_event(
         &self,
         _: &str,
         _: &sid_core::models::CeremonyKey<'_>,
         _: Duration,
-    ) -> sid_core::Result<u64> {
+    ) -> sid_core::Result<sid_plugin::CountedEvent> {
+        Err(down())
+    }
+    async fn uncount_event(
+        &self,
+        _: &str,
+        _: &sid_core::models::CeremonyKey<'_>,
+        _: &sid_plugin::CountedEvent,
+    ) -> sid_core::Result<()> {
         Err(down())
     }
     async fn read_count(

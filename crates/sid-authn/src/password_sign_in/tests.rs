@@ -20,11 +20,21 @@ use crate::opaque::{DefaultCipherSuite, RistrettoOpaque};
 use crate::test_support::key_manager;
 
 const PASSWORD: &[u8] = b"correct horse battery staple";
+const HERE: IpAddr = IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 1));
+const ELSEWHERE: IpAddr = IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 2));
+/// The limit of the default configuration.
+const LIMIT: u64 = 5;
 
 #[derive(Debug)]
 enum HostError {
     SignIn(PasswordSignInError),
-    Locked,
+    Refused(SignInRefusal),
+}
+
+impl From<SignInRefusal> for HostError {
+    fn from(e: SignInRefusal) -> Self {
+        Self::Refused(e)
+    }
 }
 
 impl From<PasswordSignInError> for HostError {
@@ -33,16 +43,18 @@ impl From<PasswordSignInError> for HostError {
     }
 }
 
-/// A host over an in-memory SQLite store: principals map to Profiles,
-/// lockout and failures are recorded in memory.
+/// A host over an in-memory SQLite store: principals map to Profiles, wrong
+/// passwords are recorded in memory.
 struct Host {
     store: SqliteBackend,
     router: OpaqueRouter,
     pending: ChallengeStore<PendingSignIn<ProfileId>>,
     principals: Mutex<HashMap<String, ProfileId>>,
-    locked: Mutex<HashSet<String>>,
-    /// Each failed attempt: its lockout key and the account it was against.
-    failures: Mutex<Vec<(String, Option<ProfileId>)>>,
+    anomaly: AnomalyDetector,
+    /// The address requests come from.
+    client: Mutex<Option<IpAddr>>,
+    /// Each wrong password: the account it was given for.
+    failures: Mutex<Vec<Option<ProfileId>>>,
     gone: Mutex<HashSet<ProfileId>>,
     /// Opening a password writes it back in this new stored form, as a
     /// reseal under a newer key version does.
@@ -69,21 +81,14 @@ impl PasswordSignInHost for Host {
     async fn resolve(&self, principal: &str) -> Result<Option<ProfileId>, HostError> {
         Ok(self.principals.lock().unwrap().get(principal).copied())
     }
-    async fn refuse_if_locked(&self, identity: &str) -> Result<(), HostError> {
-        if self.locked.lock().unwrap().contains(identity) {
-            return Err(HostError::Locked);
-        }
-        Ok(())
+    fn anomaly(&self) -> &AnomalyDetector {
+        &self.anomaly
     }
-    async fn record_failure(
-        &self,
-        identity: &str,
-        owner: Option<&ProfileId>,
-    ) -> Result<(), HostError> {
-        self.failures
-            .lock()
-            .unwrap()
-            .push((identity.to_string(), owner.copied()));
+    fn client_address(&self) -> Option<IpAddr> {
+        *self.client.lock().unwrap()
+    }
+    async fn record_wrong_password(&self, owner: Option<&ProfileId>) -> Result<(), HostError> {
+        self.failures.lock().unwrap().push(owner.copied());
         Ok(())
     }
     async fn stored_password(
@@ -139,7 +144,8 @@ async fn host() -> Host {
             Duration::from_secs(60),
         ),
         principals: Mutex::default(),
-        locked: Mutex::default(),
+        anomaly: AnomalyDetector::ce_default(ceremonies.clone()),
+        client: Mutex::new(Some(HERE)),
         failures: Mutex::default(),
         gone: Mutex::default(),
         reseal_to: Mutex::default(),
@@ -200,13 +206,13 @@ async fn with_password(h: &Host, owner: ProfileId) -> Credential<ProfileId> {
     password
 }
 
-/// A client's sign-in with `password`: the start, then the finalization
+/// An answered start as its client holds it: the login and the finalization
 /// the client derives (garbage when the password does not open the record).
-async fn sign_in(
+async fn begin(
     h: &Host,
     principal: &str,
     password: &[u8],
-) -> Result<Verified<ProfileId>, HostError> {
+) -> Result<(OpaqueLoginId, Vec<u8>), HostError> {
     let mut rng = UnwrapErr(SysRng);
     let client = ClientLogin::<DefaultCipherSuite>::start(&mut rng, password).unwrap();
     let started = start(h, principal, &client.message.serialize()).await?;
@@ -224,7 +230,192 @@ async fn sign_in(
                 .ok()
         })
         .map_or_else(|| vec![0u8; 64], |f| f.message.serialize().to_vec());
-    finish(h, &started.login_id, &finalization).await
+    Ok((started.login_id, finalization))
+}
+
+/// A client's whole sign-in with `password`.
+async fn sign_in(
+    h: &Host,
+    principal: &str,
+    password: &[u8],
+) -> Result<Verified<ProfileId>, HostError> {
+    let (login, finalization) = begin(h, principal, password).await?;
+    finish(h, &login, &finalization).await
+}
+
+/// The attempts counted against `identity` and against the address `ip`.
+async fn counted(h: &Host, identity: &str, ip: IpAddr) -> (u64, u64) {
+    let read = |namespace, key| {
+        let store = h.ceremonies.clone();
+        async move { store.read_count(namespace, &key).await.unwrap() }
+    };
+    (
+        read(
+            "anomaly-attempts",
+            sid_core::models::CeremonyKey::from(identity.to_owned()),
+        )
+        .await,
+        read(crate::anomaly::IP_ATTEMPTS, crate::anomaly::ip_key(ip)).await,
+    )
+}
+
+/// Some counted attempt, for a stored state.
+async fn attempt() -> OpenAttempt {
+    AnomalyDetector::ce_default(Arc::new(InProcessCeremonyState::new()))
+        .open_attempt("nobody", Some(HERE), uuid::Uuid::now_v7())
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+fn too_many(e: &HostError) -> bool {
+    matches!(e, HostError::Refused(SignInRefusal::TooManyAttempts(_)))
+}
+
+fn wrong_password(e: &HostError) -> bool {
+    matches!(
+        e,
+        HostError::SignIn(PasswordSignInError::AuthenticationFailed)
+    )
+}
+
+/// An answer is one attempt whether or not its finish comes, for an account,
+/// an account without a password and a principal nobody holds alike; a wrong
+/// finish adds none, and only it reaches the host's history. The limit
+/// admits five answers and refuses the sixth, leaving nothing counted for it.
+/// Bug prevented: a client testing passwords against the answer without ever
+/// finishing.
+#[tokio::test]
+async fn each_answer_is_one_attempt() {
+    let h = host().await;
+    let owner = account(&h, "with-password").await;
+    with_password(&h, owner).await;
+    let without = account(&h, "without-password").await;
+    for (round, (principal, holder)) in [
+        ("with-password", Some(owner)),
+        ("without-password", Some(without)),
+        ("nobody", None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let identity = holder.map_or_else(|| principal.to_owned(), |o| o.to_string());
+        let from = IpAddr::from([198, 51, 100, u8::try_from(round).unwrap()]);
+        *h.client.lock().unwrap() = Some(from);
+        h.failures.lock().unwrap().clear();
+        for n in 1..=LIMIT {
+            let (login, finalization) = begin(&h, principal, b"a guess").await.unwrap();
+            assert_eq!(counted(&h, &identity, from).await, (n, n), "{principal}");
+            assert!(h.failures.lock().unwrap().is_empty(), "not proven wrong");
+            if n == LIMIT {
+                // The last admitted attempt is judged like the others.
+                let e = refused(finish(&h, &login, &finalization).await);
+                assert!(wrong_password(&e), "{principal}: {e:?}");
+            }
+        }
+        assert_eq!(*h.failures.lock().unwrap(), vec![holder], "{principal}");
+        let e = begin(&h, principal, b"a guess").await.err().unwrap();
+        assert!(too_many(&e), "{principal}: {e:?}");
+        assert_eq!(counted(&h, &identity, from).await, (LIMIT, LIMIT));
+    }
+}
+
+/// A right password takes back its own attempt alone, from the address it
+/// started at, so signing in any number of times never locks an account and
+/// never excuses the guesses of others.
+#[tokio::test]
+async fn a_right_password_takes_back_its_own_attempt() {
+    let h = host().await;
+    let owner = account(&h, "ivan").await;
+    with_password(&h, owner).await;
+    let identity = owner.to_string();
+    for _ in 0..LIMIT - 1 {
+        begin(&h, "ivan", b"a guess").await.unwrap();
+    }
+    for _ in 0..2 * LIMIT {
+        let (login, finalization) = begin(&h, "ivan", PASSWORD).await.unwrap();
+        assert_eq!(counted(&h, &identity, HERE).await, (LIMIT, LIMIT));
+        // The completion comes from another address.
+        *h.client.lock().unwrap() = Some(ELSEWHERE);
+        finish(&h, &login, &finalization).await.unwrap();
+        *h.client.lock().unwrap() = Some(HERE);
+        assert_eq!(counted(&h, &identity, HERE).await, (LIMIT - 1, LIMIT - 1));
+        assert_eq!(counted(&h, &identity, ELSEWHERE).await.1, 0);
+        assert!(!h.anomaly.lockout_active(&identity).await.unwrap());
+        // A repeated finish takes nothing more back.
+        assert!(finish(&h, &login, &finalization).await.is_err());
+        assert_eq!(counted(&h, &identity, HERE).await, (LIMIT - 1, LIMIT - 1));
+    }
+}
+
+/// The attempt that reaches the limit locks every other one out, those in
+/// flight and those not started, and still completes itself; a lockout that
+/// proven failures start meanwhile stops it like any other.
+#[tokio::test]
+async fn the_attempt_at_the_limit_completes_itself_alone() {
+    for proven_failure in [false, true] {
+        let h = host().await;
+        let owner = account(&h, "judy").await;
+        with_password(&h, owner).await;
+        let identity = owner.to_string();
+        let mut open = Vec::new();
+        for _ in 0..LIMIT {
+            open.push(begin(&h, "judy", PASSWORD).await.unwrap());
+        }
+        let (last, finalization) = open.pop().unwrap();
+        let (earlier, its_finalization) = open.pop().unwrap();
+        let e = refused(finish(&h, &earlier, &its_finalization).await);
+        assert!(too_many(&e), "{e:?}");
+        assert!(too_many(&begin(&h, "judy", PASSWORD).await.err().unwrap()));
+
+        if proven_failure {
+            h.anomaly.record_failed_attempt(&identity).await.unwrap();
+            let e = refused(finish(&h, &last, &finalization).await);
+            assert!(too_many(&e), "{e:?}");
+            assert!(h.anomaly.lockout_active(&identity).await.unwrap());
+        } else {
+            finish(&h, &last, &finalization).await.unwrap();
+            assert!(!h.anomaly.lockout_active(&identity).await.unwrap());
+            assert_eq!(counted(&h, &identity, HERE).await.0, LIMIT - 1);
+        }
+    }
+}
+
+/// Of starts made at once over the shared store the limit admits exactly
+/// five, and refused ones leave nothing counted.
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_starts_share_one_budget() {
+    let h = host().await;
+    let owner = account(&h, "mallory").await;
+    with_password(&h, owner).await;
+    let h = Arc::new(h);
+    let mut starts = tokio::task::JoinSet::new();
+    for _ in 0..20 {
+        let h = h.clone();
+        starts.spawn(async move { begin(&h, "mallory", b"a guess").await });
+    }
+    let answers = starts.join_all().await;
+    let (answered, refused): (Vec<_>, Vec<_>) = answers.into_iter().partition(Result::is_ok);
+    assert_eq!(answered.len(), 5);
+    assert!(refused.into_iter().all(|r| too_many(&r.err().unwrap())));
+    assert_eq!(counted(&h, &owner.to_string(), HERE).await, (LIMIT, LIMIT));
+}
+
+/// An attempt that cannot be counted gets no answer, for a real and an
+/// unknown principal alike.
+#[tokio::test]
+async fn an_unavailable_attempt_store_answers_no_start() {
+    let mut h = host().await;
+    let owner = account(&h, "niaj").await;
+    with_password(&h, owner).await;
+    h.anomaly = AnomalyDetector::ce_default(Arc::new(crate::test_support::DownCeremonies));
+    for principal in ["niaj", "nobody"] {
+        let e = begin(&h, principal, PASSWORD).await.err().unwrap();
+        assert!(
+            matches!(e, HostError::Refused(SignInRefusal::Unavailable(_))),
+            "{principal}: {e:?}"
+        );
+    }
 }
 
 fn refused(r: Result<Verified<ProfileId>, HostError>) -> HostError {
@@ -376,10 +567,8 @@ async fn wrong_password_counts_against_the_account() {
         ),
         "{e:?}"
     );
-    assert_eq!(
-        *h.failures.lock().unwrap(),
-        vec![(owner.to_string(), Some(owner))]
-    );
+    assert_eq!(*h.failures.lock().unwrap(), vec![Some(owner)]);
+    assert_eq!(counted(&h, &owner.to_string(), HERE).await, (1, 1));
 }
 
 /// An unknown principal gets a decoy answered like a real start; the finish
@@ -395,10 +584,8 @@ async fn unknown_principal_gets_a_decoy() {
         ),
         "{e:?}"
     );
-    assert_eq!(
-        *h.failures.lock().unwrap(),
-        vec![("nobody".to_string(), None)]
-    );
+    assert_eq!(*h.failures.lock().unwrap(), vec![None]);
+    assert_eq!(counted(&h, "nobody", HERE).await, (1, 1));
 }
 
 /// An account without a password is answered like an unknown principal,
@@ -418,10 +605,8 @@ async fn account_without_password_gets_a_decoy() {
         ),
         "{e:?}"
     );
-    assert_eq!(
-        *h.failures.lock().unwrap(),
-        vec![(owner.to_string(), Some(owner))]
-    );
+    assert_eq!(*h.failures.lock().unwrap(), vec![Some(owner)]);
+    assert_eq!(counted(&h, &owner.to_string(), HERE).await, (1, 1));
 }
 
 /// An account holding only an imported password hash is sent to migration.
@@ -445,27 +630,25 @@ async fn lockout_refuses_start_and_finish() {
     let h = host().await;
     let owner = account(&h, "erin").await;
     with_password(&h, owner).await;
-    h.locked.lock().unwrap().insert(owner.to_string());
-    assert!(matches!(
-        refused(sign_in(&h, "erin", PASSWORD).await),
-        HostError::Locked
-    ));
-
-    h.locked.lock().unwrap().clear();
-    let mut rng = UnwrapErr(SysRng);
-    let client = ClientLogin::<DefaultCipherSuite>::start(&mut rng, PASSWORD).unwrap();
-    let started = start(&h, "erin", &client.message.serialize())
-        .await
-        .unwrap();
-    h.locked.lock().unwrap().insert(owner.to_string());
-    let e = finish(&h, &started.login_id, &[0u8; 64])
-        .await
-        .err()
-        .unwrap();
-    assert!(matches!(e, HostError::Locked), "{e:?}");
+    let (login, right) = begin(&h, "erin", PASSWORD).await.unwrap();
+    let (other, _) = begin(&h, "erin", PASSWORD).await.unwrap();
+    // Failures of another method (a passkey, a second factor) lock it.
+    for _ in 0..LIMIT - 2 {
+        h.anomaly
+            .record_failed_attempt(&owner.to_string())
+            .await
+            .unwrap();
+    }
+    let e = refused(sign_in(&h, "erin", PASSWORD).await);
+    assert!(too_many(&e), "{e:?}");
+    // A right and a wrong password are answered alike.
+    for (login, finalization) in [(login, right), (other, vec![0u8; 64])] {
+        let e = refused(finish(&h, &login, &finalization).await);
+        assert!(too_many(&e), "{e:?}");
+    }
     assert!(
         h.failures.lock().unwrap().is_empty(),
-        "a locked attempt was counted"
+        "a refused attempt was recorded as a wrong password"
     );
 }
 
@@ -588,13 +771,14 @@ async fn account_gone_in_flight_signs_nobody_in() {
 /// A password state is stored under the tag `PasswordFenced`: a build that
 /// does not fence its session (it knows only `Password`) cannot read it and
 /// so cannot finish it unfenced. The owner keeps its field name `profile_id`.
-#[test]
-fn a_fenced_state_is_unreadable_to_an_unfenced_build() {
+#[tokio::test]
+async fn a_fenced_state_is_unreadable_to_an_unfenced_build() {
     let json = serde_json::to_value(PendingSignIn::Password {
         state: LoginState(vec![1]),
         owner: ProfileId::generate(),
         credential_id: CredentialId::new(),
         credential_data: sid_core::models::CredentialData::new(vec![2]),
+        attempt: attempt().await,
     })
     .unwrap();
     assert!(json.get("Password").is_none(), "{json}");
@@ -602,8 +786,8 @@ fn a_fenced_state_is_unreadable_to_an_unfenced_build() {
     // A decoy moves with it: across builds a real and a decoy state answer
     // alike, so the answer does not tell whether the account exists.
     let decoy = serde_json::to_value(PendingSignIn::<ProfileId>::Decoy {
-        identity: "nobody".into(),
         owner: None,
+        attempt: attempt().await,
     })
     .unwrap();
     assert!(decoy.get("Decoy").is_none(), "{decoy}");
@@ -638,14 +822,15 @@ async fn an_earlier_decoy_state_is_an_expired_sign_in() {
 
 /// The stored state names the owner `profile_id`, the field name its states
 /// have always carried.
-#[test]
-fn stored_state_names_the_owner_profile_id() {
+#[tokio::test]
+async fn stored_state_names_the_owner_profile_id() {
     let owner = ProfileId::generate();
     let json = serde_json::to_value(PendingSignIn::Password {
         state: LoginState(vec![1]),
         owner,
         credential_id: CredentialId::new(),
         credential_data: sid_core::models::CredentialData::new(vec![2]),
+        attempt: attempt().await,
     })
     .unwrap();
     assert_eq!(

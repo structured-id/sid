@@ -525,12 +525,12 @@ impl CeremonyStateStore for ResendDuringVerify {
             .replace_ceremony_state_owing(n, k, expected, v, ttl, owed)
             .await
     }
-    async fn count_in_window(
+    async fn count_event(
         &self,
         n: &str,
         k: &sid_core::models::CeremonyKey<'_>,
         window: Duration,
-    ) -> sid_core::Result<u64> {
+    ) -> sid_core::Result<sid_plugin::CountedEvent> {
         if n == ATTEMPTS
             && let Some((other, session)) = self.resend.lock().await.take()
         {
@@ -541,7 +541,15 @@ impl CeremonyStateStore for ResendDuringVerify {
                 .unwrap();
             *self.resent.lock().await = Some(code);
         }
-        self.inner.count_in_window(n, k, window).await
+        self.inner.count_event(n, k, window).await
+    }
+    async fn uncount_event(
+        &self,
+        n: &str,
+        k: &sid_core::models::CeremonyKey<'_>,
+        event: &sid_plugin::CountedEvent,
+    ) -> sid_core::Result<()> {
+        self.inner.uncount_event(n, k, event).await
     }
     async fn read_count(
         &self,
@@ -710,13 +718,21 @@ impl CeremonyStateStore for LateAttempt {
             .replace_ceremony_state_owing(n, k, expected, v, ttl, owed)
             .await
     }
-    async fn count_in_window(
+    async fn count_event(
         &self,
         n: &str,
         k: &sid_core::models::CeremonyKey<'_>,
         window: Duration,
-    ) -> sid_core::Result<u64> {
-        self.inner.count_in_window(n, k, window).await
+    ) -> sid_core::Result<sid_plugin::CountedEvent> {
+        self.inner.count_event(n, k, window).await
+    }
+    async fn uncount_event(
+        &self,
+        n: &str,
+        k: &sid_core::models::CeremonyKey<'_>,
+        event: &sid_plugin::CountedEvent,
+    ) -> sid_core::Result<()> {
+        self.inner.uncount_event(n, k, event).await
     }
     async fn read_count(
         &self,

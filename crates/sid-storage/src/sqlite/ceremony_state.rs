@@ -11,7 +11,8 @@ use jiff::Timestamp;
 use sid_core::models::CeremonyKey;
 use sid_core::{Error as SidError, Result as SidResult};
 use sid_plugin::{
-    CeremonyCount, CeremonyEntry, CeremonyRecords, CeremonyStateStore, SingleUseAdmissions,
+    CeremonyCount, CeremonyEntry, CeremonyRecords, CeremonyStateStore, CountedEvent,
+    SingleUseAdmissions,
 };
 use uuid::Uuid;
 
@@ -73,7 +74,8 @@ fn replace_sql(key: &CeremonyKey<'_>) -> &'static str {
 }
 
 /// Count one event in its window, opening a new one when none is open
-/// (bound: namespace, key, window end, now, now); returns the count.
+/// (bound: namespace, key, window end, now, now); returns the count and the
+/// window's end.
 fn count_sql(key: &CeremonyKey<'_>) -> &'static str {
     keyed!(
         key,
@@ -85,7 +87,7 @@ fn count_sql(key: &CeremonyKey<'_>) -> &'static str {
              window_ends_ms = CASE WHEN ceremony_counts.window_ends_ms <= ?
                                    THEN excluded.window_ends_ms
                                    ELSE ceremony_counts.window_ends_ms END
-         RETURNING count"
+         RETURNING count, window_ends_ms"
     )
 }
 
@@ -385,16 +387,36 @@ impl CeremonyStateStore for SqliteBackend {
         Ok(replaced == 1)
     }
 
-    async fn count_in_window(
+    async fn uncount_event(
+        &self,
+        namespace: &str,
+        key: &CeremonyKey<'_>,
+        event: &CountedEvent,
+    ) -> SidResult<()> {
+        self.ceremony_write("uncount event", |_| {
+            Ok(sqlx::query(keyed!(
+                key,
+                "UPDATE ceremony_counts SET count = count - 1
+                 WHERE namespace = ? AND " KEY " = ? AND count > 0 AND window_ends_ms = ?"
+            ))
+            .bind(namespace)
+            .bind(KeyParam(key))
+            .bind(event.window_ends.as_millisecond()))
+        })
+        .await?;
+        Ok(())
+    }
+
+    async fn count_event(
         &self,
         namespace: &str,
         key: &CeremonyKey<'_>,
         window: Duration,
-    ) -> SidResult<u64> {
+    ) -> SidResult<CountedEvent> {
         let mut tx = self.begin_write().await?;
         // Read holding the write lock, as `ceremony_write` does.
         let now = now_ms();
-        let count: i64 = sqlx::query_scalar(count_sql(key))
+        let (count, window_ends): (i64, i64) = sqlx::query_as(count_sql(key))
             .bind(namespace)
             .bind(KeyParam(key))
             .bind(deadline(now, window)?)
@@ -402,9 +424,12 @@ impl CeremonyStateStore for SqliteBackend {
             .bind(now)
             .fetch_one(&mut *tx)
             .await
-            .map_err(failure("count in window"))?;
-        tx.commit().await.map_err(failure("count in window"))?;
-        count_of(key, count)
+            .map_err(failure("count event"))?;
+        tx.commit().await.map_err(failure("count event"))?;
+        Ok(CountedEvent {
+            count: count_of(key, count)?,
+            window_ends: instant(window_ends)?,
+        })
     }
 
     async fn read_count(&self, namespace: &str, key: &CeremonyKey<'_>) -> SidResult<u64> {

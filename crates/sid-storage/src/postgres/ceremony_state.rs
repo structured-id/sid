@@ -13,7 +13,8 @@ use async_trait::async_trait;
 use sid_core::models::CeremonyKey;
 use sid_core::{Error as SidError, Result as SidResult};
 use sid_plugin::{
-    CeremonyCount, CeremonyEntry, CeremonyRecords, CeremonyStateStore, SingleUseAdmissions,
+    CeremonyCount, CeremonyEntry, CeremonyRecords, CeremonyStateStore, CountedEvent,
+    SingleUseAdmissions,
 };
 use uuid::Uuid;
 
@@ -71,7 +72,7 @@ fn replace_sql(key: &CeremonyKey<'_>) -> &'static str {
 }
 
 /// Count one event under namespace $1 and key $2 in its window, opening one
-/// of $3 seconds when none is open; returns the count.
+/// of $3 seconds when none is open; returns the count and the window's end.
 fn count_sql(key: &CeremonyKey<'_>) -> &'static str {
     keyed!(
         key,
@@ -83,7 +84,7 @@ fn count_sql(key: &CeremonyKey<'_>) -> &'static str {
              window_ends = CASE WHEN ceremony_counts.window_ends <= clock_timestamp()
                                 THEN clock_timestamp() + make_interval(secs => $3)
                                 ELSE ceremony_counts.window_ends END
-         RETURNING count"
+         RETURNING count, date_trunc('milliseconds', window_ends)"
     )
 }
 
@@ -407,22 +408,46 @@ impl CeremonyStateStore for PostgresBackend {
         Ok(replaced == 1)
     }
 
-    async fn count_in_window(
+    async fn count_event(
         &self,
         namespace: &str,
         key: &CeremonyKey<'_>,
         window: Duration,
-    ) -> SidResult<u64> {
+    ) -> SidResult<CountedEvent> {
         // Concurrent upserts of the key serialize on its row, so each event
         // adds exactly one.
-        let count: i64 = sqlx::query_scalar(count_sql(key))
+        let (count, window_ends): (i64, PgTime) = sqlx::query_as(count_sql(key))
             .bind(namespace)
             .bind(KeyParam(key))
             .bind(seconds(window))
             .fetch_one(&self.pool)
             .await
-            .map_err(failure("count in window"))?;
-        count_of(key, count)
+            .map_err(failure("count event"))?;
+        Ok(CountedEvent {
+            count: count_of(key, count)?,
+            window_ends: window_ends.jiff(),
+        })
+    }
+
+    async fn uncount_event(
+        &self,
+        namespace: &str,
+        key: &CeremonyKey<'_>,
+        event: &CountedEvent,
+    ) -> SidResult<()> {
+        sqlx::query(keyed!(
+            key,
+            "UPDATE ceremony_counts SET count = count - 1
+             WHERE namespace = $1 AND " KEY " = $2 AND count > 0
+               AND date_trunc('milliseconds', window_ends) = $3"
+        ))
+        .bind(namespace)
+        .bind(KeyParam(key))
+        .bind(event.window_ends.pg())
+        .execute(&self.pool)
+        .await
+        .map_err(failure("uncount event"))?;
+        Ok(())
     }
 
     async fn read_count(&self, namespace: &str, key: &CeremonyKey<'_>) -> SidResult<u64> {

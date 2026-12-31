@@ -1090,8 +1090,9 @@ impl SignIn {
     }
 
     /// Start a password sign-in of `principal` from `client_ip` with the
-    /// client's OPAQUE credential request. A principal nobody holds, or one
-    /// without a password, is answered alike (RFC 9807 §10.9).
+    /// client's OPAQUE credential request, counted as an attempt before the
+    /// answer leaves. A principal nobody holds, or one without a password, is
+    /// answered alike (RFC 9807 §10.9).
     pub async fn password_start(
         &self,
         principal: &str,
@@ -1106,9 +1107,9 @@ impl SignIn {
     }
 
     /// Finish the password sign-in `login` with the client's credential
-    /// finalization: the active account whose password it proved, or one
-    /// refusal for a wrong password and an unknown account alike, counted
-    /// against the lockout.
+    /// finalization: the active account whose password it proved, whose
+    /// attempt is then no longer counted, or one refusal for a wrong password
+    /// and an unknown account alike.
     pub async fn password_finish(
         &self,
         login: &OpaqueLoginId,
@@ -2135,20 +2136,19 @@ impl PasswordSignInHost for Passwords<'_> {
         Ok(self.sign_in.resolve_profile(principal).await?.map(|p| p.id))
     }
 
-    async fn refuse_if_locked(&self, identity: &str) -> Result<(), SignInError> {
-        self.sign_in.refuse_if_locked(identity).await
+    fn anomaly(&self) -> &AnomalyDetector {
+        &self.sign_in.shared.anomaly
     }
 
-    /// CE counts the attempt for the lockout; it keeps no per-account
-    /// activity, so the account is not needed here.
-    async fn record_failure(
-        &self,
-        identity: &str,
-        _owner: Option<&ProfileId>,
-    ) -> Result<(), SignInError> {
-        self.sign_in
-            .record_failed_login(identity, self.client_ip)
-            .await
+    fn client_address(&self) -> Option<IpAddr> {
+        self.client_ip
+    }
+
+    /// CE keeps no per-account activity: a wrong password shows in the
+    /// address's reputation alone.
+    async fn record_wrong_password(&self, _owner: Option<&ProfileId>) -> Result<(), SignInError> {
+        self.sign_in.record_failed_reputation(self.client_ip).await;
+        Ok(())
     }
 
     async fn stored_password(
