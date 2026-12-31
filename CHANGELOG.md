@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.144](https://github.com/structured-id/sid/compare/v0.2.143...v0.2.144) - 2026-12-31
+
+### Other
+
+- update Cargo.lock dependencies
+- update Cargo.toml dependencies
+- *(deps)* bump the cargo group with 4 updates ([#1364](https://github.com/structured-id/sid/pull/1364))
+
 ## [0.2.143](https://github.com/structured-id/sid/compare/v0.2.142...v0.2.143) - 2026-12-31
 
 ### Fixed
