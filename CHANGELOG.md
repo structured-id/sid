@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.143](https://github.com/structured-id/sid/compare/v0.2.142...v0.2.143) - 2026-12-31
+
+### Fixed
+
+- *(authn)* account a password sign-in at one point of the ceremony ([#1362](https://github.com/structured-id/sid/pull/1362))
+
 ## [0.2.142](https://github.com/structured-id/sid/compare/v0.2.141...v0.2.142) - 2026-12-30
 
 ### Fixed
