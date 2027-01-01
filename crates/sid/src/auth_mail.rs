@@ -213,7 +213,6 @@ impl WorkHandler for ResetMail {
 }
 
 mod standard;
-pub(crate) use standard::html;
 pub use standard::{HostChannel, MailTransport, StandardMail};
 
 #[cfg(test)]

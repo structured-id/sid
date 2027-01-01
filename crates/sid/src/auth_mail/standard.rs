@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use secrecy::ExposeSecret;
 use sid_core::models::event::event_types;
 use sid_plugin::notification::{
-    NotificationChannel, NotificationPriority, Recipient, RenderedMessage,
+    NotificationChannel, NotificationPriority, Recipient, RenderedMessage, html,
 };
 
 use sid_authn::auth_mail::{AuthMailDelivery, AuthMessage, MailError, OwedMail};
@@ -171,23 +171,6 @@ fn code(code: &str, minutes: i64, purpose: &str) -> (String, String, String, &'s
         ),
         event_types::OTP_REQUESTED,
     )
-}
-
-/// `text` as HTML text or a quoted attribute value: a link's query joins
-/// its pairs with `&`, which HTML reads as the start of a reference.
-pub(crate) fn html(text: &str) -> String {
-    let mut escaped = String::with_capacity(text.len());
-    for c in text.chars() {
-        match c {
-            '&' => escaped.push_str("&amp;"),
-            '<' => escaped.push_str("&lt;"),
-            '>' => escaped.push_str("&gt;"),
-            '"' => escaped.push_str("&quot;"),
-            '\'' => escaped.push_str("&#39;"),
-            c => escaped.push(c),
-        }
-    }
-    escaped
 }
 
 #[cfg(test)]

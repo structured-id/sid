@@ -78,6 +78,24 @@ pub struct RenderedMessage {
     pub event_type: String,
 }
 
+/// `text` as HTML text or a quoted attribute value of a message's body: a
+/// name somebody chose stays text, and a link's query joins its pairs with
+/// `&`, which HTML reads as the start of a reference.
+pub fn html(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            '"' => escaped.push_str("&quot;"),
+            '\'' => escaped.push_str("&#39;"),
+            c => escaped.push(c),
+        }
+    }
+    escaped
+}
+
 /// Notification priority levels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

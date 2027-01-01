@@ -411,7 +411,7 @@ impl WorkHandler for InvitationDelivery {
 
 /// The subject, HTML and text of the standard invitation `mail`.
 pub(crate) fn standard_text(mail: &InvitationMail) -> (String, String, String) {
-    let html = crate::auth_mail::html;
+    use sid_plugin::notification::html;
     let link = mail.link.expose_secret();
     let (subject, to) = match &mail.application {
         Some(name) => (
