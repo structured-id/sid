@@ -125,32 +125,6 @@ fn test_policy_from_proto_refuses_defaults() {
     ));
 }
 
-/// Page tokens are offsets this engine issued: empty is the first page,
-/// anything negative, past BIGINT or not a number is refused; a full page
-/// has a next token unless it would leave BIGINT.
-#[test]
-fn test_paging() {
-    assert_eq!(page_offset("").unwrap(), 0);
-    assert_eq!(page_offset("50").unwrap(), 50);
-    for bad in ["-1", "x", "9223372036854775808"] {
-        assert!(
-            matches!(
-                page_offset(bad),
-                Err(EnrollmentError::InvalidField {
-                    field: "page_token",
-                    ..
-                })
-            ),
-            "{bad:?} accepted"
-        );
-    }
-    assert_eq!(page_limit(0), DEFAULT_PAGE_SIZE);
-    assert_eq!(page_limit(10_000), MAX_PAGE_SIZE);
-    assert_eq!(next_page(0, 50, 50), "50");
-    assert_eq!(next_page(0, 50, 49), "");
-    assert_eq!(next_page(i64::MAX as u64, 50, 50), "");
-}
-
 /// An undefined status filter is refused, never read as "any status"; a
 /// blank search is no search.
 #[test]

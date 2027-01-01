@@ -32,6 +32,7 @@ pub mod login_settings;
 pub mod machines;
 pub mod maintenance;
 pub mod oauth;
+mod paging;
 pub mod passkey;
 pub mod password;
 pub mod password_operation;

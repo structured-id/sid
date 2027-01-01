@@ -44,6 +44,7 @@ use sid_proto::sid::v1::{
 };
 use tracing::{info, warn};
 
+use crate::paging::{next_page, page_limit, page_offset};
 use crate::wire::{FieldError, wire_id};
 
 mod mappings;
@@ -1057,17 +1058,15 @@ impl Projects {
         req: ListProjectsRequest,
     ) -> Result<ListProjectsResponse, ProjectError> {
         Self::admin(caller)?;
-        let limit = if req.page_size > 0 {
-            req.page_size as u64
-        } else {
-            50
-        };
+        // A negative size asks for the default, as an absent one does.
+        let limit = page_limit(u32::try_from(req.page_size).unwrap_or(0));
+        let offset = page_offset(&req.page_token)?;
 
-        let projects = self.storage.list_projects(0, limit).await?;
+        let projects = self.storage.list_projects(offset, limit).await?;
 
         Ok(ListProjectsResponse {
             projects: projects.iter().map(project_to_proto).collect(),
-            next_page_token: String::new(),
+            next_page_token: next_page(offset, limit, projects.len()),
         })
     }
 
@@ -1215,15 +1214,13 @@ impl Projects {
     ) -> Result<ListApplicationsResponse, ProjectError> {
         Self::admin(caller)?;
         let project_id = wire_id(req.project_id.as_ref(), "project_id")?;
-        let limit = if req.page_size > 0 {
-            req.page_size as u64
-        } else {
-            50
-        };
+        // A negative size asks for the default, as an absent one does.
+        let limit = page_limit(u32::try_from(req.page_size).unwrap_or(0));
+        let offset = page_offset(&req.page_token)?;
 
         let apps = self
             .storage
-            .list_applications_by_project(project_id, 0, limit)
+            .list_applications_by_project(project_id, offset, limit)
             .await?;
 
         let mut applications = Vec::with_capacity(apps.len());
@@ -1232,7 +1229,7 @@ impl Projects {
         }
         Ok(ListApplicationsResponse {
             applications,
-            next_page_token: String::new(),
+            next_page_token: next_page(offset, limit, apps.len()),
         })
     }
 

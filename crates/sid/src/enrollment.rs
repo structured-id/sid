@@ -21,13 +21,11 @@ use sid_proto::sid::v1::admin as v1;
 use tracing::info;
 
 use crate::action_pages::{ActionPages, PageError};
+use crate::paging::{next_page, page_limit, page_offset};
 use crate::wire::{FieldError, stored_id, to_timestamp, wire_id};
 
 /// Invites one bulk request creates at most.
 const MAX_BULK_INVITES: u32 = 100;
-/// Invites one listing page holds by default, and at most.
-const DEFAULT_PAGE_SIZE: u64 = 50;
-const MAX_PAGE_SIZE: u64 = 500;
 
 /// The largest use limit an invite stores (a signed 32-bit column).
 pub const MAX_INVITE_USES: u32 = i32::MAX as u32;
@@ -247,37 +245,6 @@ fn invite_filter(status: i32, search: &str) -> Result<InviteFilter, EnrollmentEr
         status,
         search: (!search.is_empty()).then(|| search.to_string()),
     })
-}
-
-/// The offset a page token names: empty is the first page; any other token
-/// is one this engine issued, bounded to i64 (the stores take a BIGINT).
-fn page_offset(token: &str) -> Result<u64, EnrollmentError> {
-    if token.is_empty() {
-        return Ok(0);
-    }
-    token
-        .parse::<i64>()
-        .ok()
-        .and_then(|o| u64::try_from(o).ok())
-        .ok_or_else(|| invalid_field("page_token", "not a token this service issued"))
-}
-
-/// AIP-158: a page size above the maximum is coerced to it.
-fn page_limit(size: u32) -> u64 {
-    match u64::from(size) {
-        0 => DEFAULT_PAGE_SIZE,
-        n => n.min(MAX_PAGE_SIZE),
-    }
-}
-
-/// The token of the page after `offset`: a full page may have a next one; an
-/// offset past BIGINT has none.
-fn next_page(offset: u64, limit: u64, returned: usize) -> String {
-    offset
-        .checked_add(limit)
-        .filter(|next| returned as u64 == limit && i64::try_from(*next).is_ok())
-        .map(|next| next.to_string())
-        .unwrap_or_default()
 }
 
 /// The enrollment of one installation.

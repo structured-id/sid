@@ -118,7 +118,16 @@ address. Headers of a request never choose it.
 
 An application can have its own pages for these links. Register them in the
 console with the application: the address of its frontend and the path of each
-page.
+page. Which page a link opens depends on how it was requested:
+
+| Request | The link opens |
+|---|---|
+| Your application calls the API with its `client_id` | The application's page for this action. Without that page the call fails with `FAILED_PRECONDITION`, reason `FEATURE_NOT_CONFIGURED`, for any account, and nothing is sent |
+| The user came to the installation's sign-in page from your application | The application's page if it has one, otherwise the installation's page |
+| The user recovers the account on the installation's own pages | The installation's page |
+
+After a reset on the installation's page that began at your application, the
+user can return to the application if it registered a return page.
 
 ## Variables
 
