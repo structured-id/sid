@@ -782,11 +782,12 @@ impl<'a> PasswordResets<'a> {
     /// the account ends. The account is signed in to `client` only when the
     /// password alone protects it and its login requirements admit the
     /// sign-in; `None` says the password is replaced and the client signs in.
+    /// No `client` is one that cannot keep a session: nobody is signed in.
     /// A retry of a completed reset gets no session either, nor the way back.
     pub async fn complete(
         &self,
         zkpp: Arc<ZkppOpaqueServer>,
-        client: CeremonyClient,
+        client: Option<CeremonyClient>,
         client_ip: Option<std::net::IpAddr>,
         user_agent: Option<&str>,
         request: CompletePasswordResetRequest,
@@ -882,16 +883,19 @@ impl<'a> PasswordResets<'a> {
         // The password is replaced and the reset is done, whatever follows:
         // the sign-in after it is optional. A refusal of it is a decision,
         // and a failure to make it is reported as one, never as the reset's.
-        let signed_in = self
-            .sign_in_after_reset(profile_id, &new_password, (client, client_ip, user_agent))
-            .await
-            .unwrap_or_else(|failed| {
-                warn!(
-                    "Password reset completed for profile {}; its sign-in could not be made: {}",
-                    profile_id, failed
-                );
-                None
-            });
+        let signed_in = match client {
+            Some(client) => self
+                .sign_in_after_reset(profile_id, &new_password, (client, client_ip, user_agent))
+                .await
+                .unwrap_or_else(|failed| {
+                    warn!(
+                        "Password reset completed for profile {}; its sign-in could not be made: {}",
+                        profile_id, failed
+                    );
+                    None
+                }),
+            None => None,
+        };
         Ok(ResetCompleted {
             signed_in,
             return_url: self.return_url(&session).await,

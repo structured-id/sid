@@ -2460,11 +2460,7 @@ impl AuthService for AuthServiceImpl {
         let client = self
             .page_client(request.metadata(), request.extensions().get())
             .await?;
-        if let (Some(pages), Some(origin)) = (
-            &self.action_pages,
-            sid_infra::authn::ceremony::page_origin(request.metadata()),
-        ) && pages.drops_session(origin).await.map_err(storage_failure)?
-        {
+        if self.page_drops_session(request.metadata()).await? {
             return Err(page_refusal(PageError::NotRegistered(
                 PagePurpose::MagicLink,
             )));
@@ -3545,6 +3541,10 @@ impl AuthService for AuthServiceImpl {
             .await?;
         self.admit_local_branch(request.metadata(), request.extensions().get())
             .await?;
+        // A page on another site may replace the password, but its browser
+        // would drop the session cookie: the reset signs nobody in there.
+        let drops_session = self.page_drops_session(request.metadata()).await?;
+        let client = (!drops_session).then_some(client);
         let client_ip = self.client_ip(&request)?;
         let user_agent = extract_user_agent(request.metadata());
         let zkpp = self.require_zkpp()?;

@@ -96,15 +96,17 @@ async fn complete_as(
     profile: &Profile,
     device: bool,
 ) -> tonic::Response<CompletePasswordResetResponse> {
-    complete_at(svc, profile, device, common::own_page("reset/new")).await
+    complete_at(svc, profile, device, common::own_page("reset/new"), None).await
 }
 
-/// The reset of `complete_as`, whose link opened `page`.
+/// The reset of `complete_as`, whose link opened `page`, completed by the
+/// browser page at `origin` when one is named.
 async fn complete_at(
     svc: &TestServices,
     profile: &Profile,
     device: bool,
     page: BoundPage,
+    origin: Option<&'static str>,
 ) -> tonic::Response<CompletePasswordResetResponse> {
     let context = verified_reset(svc, profile, page).await;
     let started = client::start(NEW_PASSWORD);
@@ -120,19 +122,25 @@ async fn complete_at(
         .await
         .expect("the OPAQUE start of the replacement password")
         .into_inner();
+    let mut completion = request(
+        CompletePasswordResetRequest {
+            operation_id: context.operation_id,
+            registration_record: client::finish(
+                started,
+                NEW_PASSWORD,
+                &executed.registration_response,
+            ),
+            proof: None,
+        },
+        device,
+    );
+    if let Some(origin) = origin {
+        completion
+            .metadata_mut()
+            .insert("origin", origin.parse().unwrap());
+    }
     svc.auth
-        .complete_password_reset(request(
-            CompletePasswordResetRequest {
-                operation_id: context.operation_id,
-                registration_record: client::finish(
-                    started,
-                    NEW_PASSWORD,
-                    &executed.registration_response,
-                ),
-                proof: None,
-            },
-            device,
-        ))
+        .complete_password_reset(completion)
         .await
         .expect("the reset completes")
 }
@@ -287,8 +295,75 @@ async fn a_completed_reset_names_the_applications_return_page() {
             .create_profile(&profile, AuditEntry::system("test", "profile").into())
             .await
             .unwrap();
-        let done = complete_at(&svc, &profile, false, page).await.into_inner();
+        let done = complete_at(&svc, &profile, false, page, None)
+            .await
+            .into_inner();
         assert_eq!(done.return_url.as_deref(), returns);
+    }
+}
+
+/// A reset completed on an application's page signs in only where the browser
+/// keeps the session cookie: on the site of the public URL. On another site
+/// the password is replaced and the answer names no session. Bug prevented: a
+/// user told they are signed in by a session their browser dropped.
+#[tokio::test]
+async fn a_reset_on_another_sites_page_signs_nobody_in() {
+    let svc = TestServices::new(MockStorage::new().with_system_project());
+    let now = jiff::Timestamp::now();
+    // Both registered before the first request reads the frontends.
+    let mut resets = Vec::new();
+    for (user, frontend, signs_in) in [
+        ("same_site", "https://shop.example.com", true),
+        ("other_site", "https://shop.example.net", false),
+    ] {
+        let paths = [(PagePurpose::PasswordReset, "/reset".to_owned())];
+        let app = Application {
+            id: ApplicationId::generate(),
+            project_id: ProjectId::SYSTEM,
+            name: user.to_owned(),
+            system: None,
+            operated_by_organization: false,
+            pages: Some(ApplicationPages::register(frontend, paths, None).unwrap()),
+            revision: 0,
+            created_at: now,
+            updated_at: now,
+        };
+        svc.storage
+            .create_application(&app, None, None, AuditEntry::system("test", "app").into())
+            .await
+            .unwrap();
+        let page = app
+            .pages
+            .as_ref()
+            .and_then(|pages| pages.bind(PagePurpose::PasswordReset, app.id))
+            .unwrap();
+        resets.push((user, frontend, page, signs_in));
+    }
+    for (user, frontend, page, signs_in) in resets {
+        let profile = Profile::new(Some(user));
+        svc.storage
+            .create_profile(&profile, AuditEntry::system("test", "profile").into())
+            .await
+            .unwrap();
+
+        let done = complete_at(&svc, &profile, false, page, Some(frontend)).await;
+
+        assert_eq!(
+            done.metadata().get("set-cookie").is_some(),
+            signs_in,
+            "{user}"
+        );
+        let done = done.into_inner();
+        assert_eq!(done.session_id.is_some(), signs_in, "{user}");
+        assert_eq!(done.expires_in.is_some(), signs_in, "{user}");
+        let sessions = svc.storage.list_sessions(&profile.id).await.unwrap();
+        assert_eq!(!sessions.is_empty(), signs_in, "{user}");
+        let passwords = svc
+            .storage
+            .get_credentials_by_profile(profile.id, Some(CredentialType::Opaque))
+            .await
+            .unwrap();
+        assert_eq!(passwords.len(), 1, "{user}: the password was not replaced");
     }
 }
 

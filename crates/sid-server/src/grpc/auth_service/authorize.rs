@@ -444,6 +444,21 @@ impl AuthServiceImpl {
         pages.serves(origin).await.map_err(storage_failure)
     }
 
+    /// Whether `metadata` came from an application's page whose browser drops
+    /// the session cookie an answer sets (see
+    /// [`sid::action_pages::ActionPages::drops_session`]).
+    pub(crate) async fn page_drops_session(&self, metadata: &MetadataMap) -> Result<bool, Status> {
+        match (
+            &self.action_pages,
+            sid_infra::authn::ceremony::page_origin(metadata),
+        ) {
+            (Some(pages), Some(origin)) => {
+                pages.drops_session(origin).await.map_err(storage_failure)
+            }
+            _ => Ok(false),
+        }
+    }
+
     /// Who completes a ceremony sent with `metadata`, addressed as
     /// `addressed` names: a native client, this authority's sign-in page, or
     /// another page that may run the issuer's local sign-in

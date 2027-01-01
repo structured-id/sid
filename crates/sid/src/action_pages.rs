@@ -257,9 +257,10 @@ impl ActionPages {
     }
 
     /// Whether the page at `origin`, as a browser sends it, is an
-    /// application's whose browser would drop the session a mailed sign-in
-    /// link ends with: the link is then refused before it is spent. The
-    /// public URL may have moved since the link was mailed.
+    /// application's whose browser would drop the session an answer sets. A
+    /// mailed sign-in link is then refused before it is spent (the public URL
+    /// may have moved since it was mailed), and a completed password reset
+    /// signs nobody in.
     pub async fn drops_session(&self, origin: &str) -> Result<bool, SidError> {
         let Ok(page) = Url::parse(origin) else {
             return Ok(false);
@@ -432,6 +433,8 @@ fn own_page_of(pages: &AccountPages, purpose: PagePurpose) -> Option<Url> {
 }
 
 /// Whether `purpose` is completed by a response that sets the session cookie.
+/// A password reset is not: the sign-in after it is optional, and left out
+/// where the cookie would be dropped ([`ActionPages::drops_session`]).
 fn sets_session(purpose: PagePurpose) -> bool {
     match purpose {
         PagePurpose::SignIn | PagePurpose::MagicLink => true,
