@@ -164,19 +164,24 @@ copies the links. You deliver them: SID sends no mail for an invitation.
 An invitation leads to the installation's own registration page or to an
 application's. For the second, register the application's pages in the console
 with the application, the address of its frontend and the path of its
-invitation page, then choose the application in the invitation. Any
-application of the installation can be chosen. The page registers the user
-through the API and needs the code from the link.
+invitation page, then choose the application in the invitation. Any active
+application of the installation that has an invitation page can be chosen,
+whichever project it is in. The page registers the user through the API and
+needs the code from the link.
 
 A service of yours can invite as well: `EnrollmentService.CreateInvite`, or
-`BulkCreateInvites`, with a machine user's token that carries the scope
-`enrollment.invite.create`. Name the application in `application_id` and
-deliver `Invite.link` exactly as the answer gives it. Both calls need an
-`idempotency-key` and the `sid-operation-period` that
+`BulkCreateInvites`, with a machine user's own token. The token carries the
+scope `enrollment.invite.create`, and a role assigned to the machine user
+permits that action on the installation's API: the scope alone is not enough.
+Name the application in `application_id` and deliver `Invite.link` exactly as
+the answer gives it. Both calls need an `idempotency-key` and the
+`sid-operation-period` that
 `OperationService.GetOperationPeriod` returns: repeat a call whose answer was
-lost with the same pair, and it creates no second invitation. The call fails with
-`FAILED_PRECONDITION`, reason `FEATURE_NOT_CONFIGURED`, and creates nothing
-when the application has no invitation page.
+lost with the same pair, and it creates no second invitation.
+
+A refused call creates nothing. An unknown or inactive application is
+`NOT_FOUND`; an active one without an invitation page is
+`FAILED_PRECONDITION`, reason `FEATURE_NOT_CONFIGURED`.
 
 ### The addresses behind a proxy
 
