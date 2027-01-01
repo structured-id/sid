@@ -1946,6 +1946,18 @@ CREATE INDEX IF NOT EXISTS idx_invite_redemptions_order
     ON invite_redemptions (invite_id, redeemed_at, profile_id);
 CREATE INDEX IF NOT EXISTS idx_invite_redemptions_profile ON invite_redemptions (profile_id);
 
+-- The invites delivered to Profiles by their usernames, and which of them
+-- the Profile took off its list.
+CREATE TABLE IF NOT EXISTS received_invitations (
+    profile_id  BLOB NOT NULL CHECK (length(profile_id) = 16) REFERENCES profiles(id) ON DELETE CASCADE,
+    invite_id   BLOB NOT NULL CHECK (length(invite_id) = 16) REFERENCES invites(id) ON DELETE CASCADE,
+    received_at TEXT NOT NULL,
+    dismissed   INTEGER NOT NULL,
+    PRIMARY KEY (profile_id, invite_id)
+) STRICT;
+
+CREATE INDEX IF NOT EXISTS idx_received_invitations_invite ON received_invitations (invite_id);
+
 CREATE TABLE IF NOT EXISTS registration_sources (
     profile_id      BLOB PRIMARY KEY CHECK (length(profile_id) = 16) REFERENCES profiles(id) ON DELETE CASCADE,
     source_type     TEXT NOT NULL CHECK (source_type IN (

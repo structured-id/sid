@@ -3004,6 +3004,42 @@ impl StorageBackend for CoordinodeBackend {
         CoordinodeBackend::import_invite_redemption(self, id, redemption, ctx).await
     }
 
+    async fn receive_invitation(
+        &self,
+        received: &sid_core::models::ReceivedInvitation,
+        ctx: MutationContext,
+    ) -> Result<bool> {
+        CoordinodeBackend::receive_invitation(self, received, ctx).await
+    }
+
+    async fn list_received_invitations(
+        &self,
+        profile: ProfileId,
+        offset: u64,
+        limit: u64,
+    ) -> Result<Vec<(sid_core::models::ReceivedInvitation, Invite)>> {
+        CoordinodeBackend::list_received_invitations(self, profile, offset, limit).await
+    }
+
+    async fn dismiss_received_invitation(
+        &self,
+        profile: ProfileId,
+        id: InviteId,
+        ctx: MutationContext,
+    ) -> Result<bool> {
+        CoordinodeBackend::dismiss_received_invitation(self, profile, id, ctx).await
+    }
+
+    async fn export_received_invitations(
+        &self,
+    ) -> Result<Vec<sid_core::models::ReceivedInvitation>> {
+        CoordinodeBackend::export_received_invitations(self).await
+    }
+
+    async fn purge_ended_received_invitations(&self) -> Result<u64> {
+        CoordinodeBackend::purge_ended_received_invitations(self).await
+    }
+
     async fn try_use_invite(&self, id: InviteId, ctx: MutationContext) -> Result<Option<Invite>> {
         CoordinodeBackend::try_use_invite(self, id, ctx).await
     }

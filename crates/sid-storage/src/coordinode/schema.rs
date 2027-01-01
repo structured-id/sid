@@ -132,6 +132,7 @@ const UNIQUE: &[(&str, &str, &str)] = &[
     ("sid_invite_id", "SidInvite", "id"),
     ("sid_invite_code", "SidInvite", "code_key"),
     ("sid_invite_redemption", "SidInviteRedemption", "pair"),
+    ("sid_received_invitation", "SidReceivedInvitation", "pair"),
     (
         "sid_registration_source",
         "SidRegistrationSource",
@@ -326,6 +327,7 @@ const INDEXES: &[&str] = &[
     "CREATE INDEX sid_access_request_project ON :SidAccessRequest(project_id)",
     "CREATE INDEX sid_invite_redemption_invite ON :SidInviteRedemption(invite_id)",
     "CREATE INDEX sid_invite_redemption_profile ON :SidInviteRedemption(profile_id)",
+    "CREATE INDEX sid_received_invitation_profile ON :SidReceivedInvitation(profile_id)",
     "CREATE INDEX sid_registration_source_created ON :SidRegistrationSource(created_at)",
     "CREATE INDEX sid_machine_user_project ON :SidMachineUser(project_id)",
     "CREATE INDEX sid_machine_credential_user ON :SidMachineCredential(machine_user_id)",

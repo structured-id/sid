@@ -632,6 +632,8 @@ pub mod event_types {
     pub const OTP_REQUESTED: &str = "sid.auth.otp_requested.v1";
     /// The event a sign-in link mail renders from; never published.
     pub const MAGIC_LINK_REQUESTED: &str = "sid.auth.magic_link_requested.v1";
+    /// The event an invitation's mail renders from; never published.
+    pub const INVITATION_OWED: &str = "sid.auth.invitation_owed.v1";
 
     // Organization (SaaS)
     pub const ORG_TRIAL_ACTIVATED: &str = "sid.organization.trial_activated.v1";

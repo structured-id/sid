@@ -10871,6 +10871,142 @@ impl StorageBackend for PostgresBackend {
         Ok(true)
     }
 
+    async fn receive_invitation(
+        &self,
+        received: &sid_core::models::ReceivedInvitation,
+        ctx: MutationContext,
+    ) -> SidResult<bool> {
+        let storage = |e: sqlx::Error| SidError::Storage(format!("receive invitation: {e}"));
+        let mut tx = self.pool.begin().await.map_err(storage)?;
+        let stored = sqlx::query(
+            "INSERT INTO received_invitations (profile_id, invite_id, received_at, dismissed)
+             VALUES ($1, $2, $3, $4) ON CONFLICT (profile_id, invite_id) DO NOTHING",
+        )
+        .bind(received.profile_id)
+        .bind(received.invite_id)
+        .bind(received.received_at.pg())
+        .bind(received.dismissed)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| insert_error("received invitation", e))?;
+        if stored.rows_affected() == 0 {
+            return Ok(false);
+        }
+        Self::audit_in_tx(&mut tx, &format!("invite:{}", received.invite_id), ctx).await?;
+        tx.commit().await.map_err(storage)?;
+        Ok(true)
+    }
+
+    async fn list_received_invitations(
+        &self,
+        profile: ProfileId,
+        offset: u64,
+        limit: u64,
+    ) -> SidResult<Vec<(sid_core::models::ReceivedInvitation, Invite)>> {
+        use sqlx::{FromRow as _, Row as _};
+        let storage = |e: sqlx::Error| SidError::Storage(format!("list received invitations: {e}"));
+        let rows = sqlx::query(concat!(
+            "SELECT r.received_at, ",
+            invite_columns!(),
+            " FROM received_invitations r JOIN invites ON invites.id = r.invite_id
+              WHERE r.profile_id = $1 AND NOT r.dismissed AND ",
+            invite_status_sql!(),
+            " = 'active' ORDER BY r.received_at DESC, r.invite_id DESC LIMIT $2 OFFSET $3"
+        ))
+        .bind(profile)
+        .bind(i64::try_from(limit).map_err(|e| SidError::Storage(e.to_string()))?)
+        .bind(i64::try_from(offset).map_err(|e| SidError::Storage(e.to_string()))?)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(storage)?;
+        rows.iter()
+            .map(|row| {
+                let received_at: PgTime = row.try_get("received_at").map_err(storage)?;
+                let invite = crate::pg_row::InviteRow::from_row(row)
+                    .map_err(storage)?
+                    .into_domain()?;
+                let received = sid_core::models::ReceivedInvitation {
+                    invite_id: invite.id,
+                    profile_id: profile,
+                    received_at: received_at.jiff(),
+                    dismissed: false,
+                };
+                Ok((received, invite))
+            })
+            .collect()
+    }
+
+    async fn dismiss_received_invitation(
+        &self,
+        profile: ProfileId,
+        id: InviteId,
+        ctx: MutationContext,
+    ) -> SidResult<bool> {
+        let storage =
+            |e: sqlx::Error| SidError::Storage(format!("dismiss received invitation: {e}"));
+        let mut tx = self.pool.begin().await.map_err(storage)?;
+        let changed = sqlx::query(
+            "UPDATE received_invitations SET dismissed = true
+             WHERE profile_id = $1 AND invite_id = $2 AND NOT dismissed",
+        )
+        .bind(profile)
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .map_err(storage)?;
+        if changed.rows_affected() == 0 {
+            // Dismissed before, or never delivered.
+            return sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM received_invitations
+                                WHERE profile_id = $1 AND invite_id = $2)",
+            )
+            .bind(profile)
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(storage);
+        }
+        Self::audit_in_tx(&mut tx, &format!("profile:{profile}"), ctx).await?;
+        tx.commit().await.map_err(storage)?;
+        Ok(true)
+    }
+
+    async fn export_received_invitations(
+        &self,
+    ) -> SidResult<Vec<sid_core::models::ReceivedInvitation>> {
+        let rows: Vec<(ProfileId, InviteId, PgTime, bool)> = sqlx::query_as(
+            "SELECT profile_id, invite_id, received_at, dismissed FROM received_invitations
+             ORDER BY profile_id, invite_id",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| SidError::Storage(format!("export received invitations: {e}")))?;
+        Ok(rows
+            .into_iter()
+            .map(|(profile_id, invite_id, received_at, dismissed)| {
+                sid_core::models::ReceivedInvitation {
+                    invite_id,
+                    profile_id,
+                    received_at: received_at.jiff(),
+                    dismissed,
+                }
+            })
+            .collect())
+    }
+
+    async fn purge_ended_received_invitations(&self) -> SidResult<u64> {
+        let purged = sqlx::query(concat!(
+            "DELETE FROM received_invitations WHERE invite_id IN
+             (SELECT id FROM invites WHERE ",
+            invite_status_sql!(),
+            " <> 'active')"
+        ))
+        .execute(&self.pool)
+        .await
+        .map_err(|e| SidError::Storage(format!("purge received invitations: {e}")))?;
+        Ok(purged.rows_affected())
+    }
+
     async fn try_use_invite(
         &self,
         id: InviteId,

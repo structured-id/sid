@@ -1069,6 +1069,18 @@ async fn activity(source: &SqliteBackend, installation: &Installation, profile: 
         invite: Some(sid_core::models::PresentedInvite::Code(invite.code.clone())),
     });
     source.register_profile(&registration, ctx()).await.unwrap();
+    source
+        .receive_invitation(
+            &sid_core::models::ReceivedInvitation {
+                invite_id: invite.id,
+                profile_id: profile.id,
+                received_at: now,
+                dismissed: true,
+            },
+            ctx(),
+        )
+        .await
+        .unwrap();
 
     let mut consent = ConsentRecord::new(profile.id, installation.client.client_id.clone());
     consent.status = ConsentStatus::Active;

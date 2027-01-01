@@ -1880,6 +1880,18 @@ CREATE TABLE invite_redemptions (
     CONSTRAINT invite_redemptions_profile_id_fkey FOREIGN KEY (profile_id) REFERENCES profiles(id) ON DELETE CASCADE
 );
 
+-- The invites delivered to Profiles by their usernames, and which of them
+-- the Profile took off its list.
+CREATE TABLE received_invitations (
+    profile_id uuid NOT NULL,
+    invite_id uuid NOT NULL,
+    received_at timestamp with time zone NOT NULL,
+    dismissed boolean NOT NULL,
+    CONSTRAINT received_invitations_pkey PRIMARY KEY (profile_id, invite_id),
+    CONSTRAINT received_invitations_invite_id_fkey FOREIGN KEY (invite_id) REFERENCES invites(id) ON DELETE CASCADE,
+    CONSTRAINT received_invitations_profile_id_fkey FOREIGN KEY (profile_id) REFERENCES profiles(id) ON DELETE CASCADE
+);
+
 CREATE TABLE oauth2_clients (
     client_id character varying(255) NOT NULL,
     client_secret_hash bytea,
@@ -2221,6 +2233,8 @@ CREATE INDEX idx_initial_access_tokens_project ON initial_access_tokens USING bt
 CREATE INDEX idx_invite_redemptions_order ON invite_redemptions USING btree (invite_id, redeemed_at, profile_id);
 
 CREATE INDEX idx_invite_redemptions_profile ON invite_redemptions USING btree (profile_id);
+
+CREATE INDEX idx_received_invitations_invite ON received_invitations USING btree (invite_id);
 
 CREATE INDEX idx_invites_active ON invites USING btree (active, created_at DESC);
 

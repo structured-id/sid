@@ -6,6 +6,7 @@
 //! commits its change, audit and completion together and answers a retry
 //! with what the first attempt recorded.
 
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -20,14 +21,16 @@ use sid_core::models::profile_email::{EmailLabel, ProfileEmailId};
 use sid_core::models::profile_phone::{PhoneLabel, ProfilePhoneId};
 use sid_core::models::session::AuthLevel;
 use sid_core::models::{
-    AuditEntry, EmailSettings, MutationContext, OperationContext, PhoneSettings, ProfileEmail,
-    ProfileId, ProfilePhone, Session,
+    AuditEntry, EmailSettings, InviteId, MutationContext, OperationContext, PhoneSettings,
+    ProfileEmail, ProfileId, ProfilePhone, Session,
 };
 use sid_plugin::storage::StorageBackend;
 use sid_proto::keyed::account::account_service as keyed;
 use sid_proto::sid::v1::{self, account as v1a};
 use tracing::info;
 
+use crate::action_pages::ActionPages;
+use crate::paging::{next_page, page_limit, page_offset};
 use crate::wire::{FieldError, stored_id, to_timestamp, wire_id};
 
 /// Why an account operation was refused or failed.
@@ -63,6 +66,9 @@ pub enum AccountError {
     /// The caller's Profile has no such email.
     #[error("email {} not found", .0.0)]
     EmailNotFound(ProfileEmailId),
+    /// No such invitation was delivered to the caller's Profile.
+    #[error("invitation {0} not found")]
+    InvitationNotFound(InviteId),
     /// The caller's sign-in may not change the account's contacts now.
     #[error(transparent)]
     Authority(#[from] EnrollmentError),
@@ -129,6 +135,8 @@ pub struct Account {
     /// The shared email code verifier, used with the contact-confirmation
     /// purpose.
     codes: Arc<OtpService>,
+    /// The pages received invitations open; without them none is listed.
+    pages: Option<Arc<ActionPages>>,
     /// The login requirements the installation's sign-ins follow: whether a
     /// passkey counts as a second factor decides the account's established
     /// assurance.
@@ -143,10 +151,18 @@ impl Account {
         Self {
             storage,
             codes,
+            pages: None,
             login_policy: Arc::new(sid_authn::login_policy::FixedLoginPolicy::of(
                 &sid_core::models::SecurityPolicy::ce_default(),
             )),
         }
+    }
+
+    /// The same account, its received invitations opening `pages`.
+    #[must_use]
+    pub fn with_pages(mut self, pages: Arc<ActionPages>) -> Self {
+        self.pages = Some(pages);
+        self
     }
 
     /// Read the login requirements from `source`, the host's policy, as the
@@ -434,6 +450,76 @@ impl Account {
             req.site_id
         );
         Ok(())
+    }
+
+    /// The invitations delivered to the caller that it can still accept,
+    /// newest first. One whose page no longer receives it is left out of its
+    /// page of the listing.
+    pub async fn received_invitations(
+        &self,
+        caller: &Caller,
+        req: v1a::ListReceivedInvitationsRequest,
+    ) -> Result<v1a::ListReceivedInvitationsResponse, AccountError> {
+        let offset = page_offset(&req.page_token)?;
+        let limit = page_limit(req.page_size);
+        let page = self
+            .storage
+            .list_received_invitations(caller.profile_id, offset, limit)
+            .await?;
+        let next_page_token = next_page(offset, limit, page.len());
+        let mut names: HashMap<_, String> = HashMap::new();
+        let mut invitations = Vec::with_capacity(page.len());
+        for (received, invite) in page {
+            let link = match &self.pages {
+                Some(pages) => pages.invite_link(&invite).await?,
+                None => None,
+            };
+            let Some(link) = link else { continue };
+            let application_name = match invite.page.as_ref().and_then(|page| page.application()) {
+                None => String::new(),
+                Some(id) => match names.entry(id) {
+                    Entry::Occupied(known) => known.get().clone(),
+                    Entry::Vacant(unread) => {
+                        let application = self.storage.get_application(id).await?;
+                        unread
+                            .insert(application.map(|a| a.name).unwrap_or_default())
+                            .clone()
+                    }
+                },
+            };
+            invitations.push(v1a::ReceivedInvitation {
+                invite_id: Some(invite.id.into()),
+                inviter_name: invite.created_by_name,
+                application_name,
+                open_url: link.into(),
+                received_at: Some(to_timestamp(received.received_at)),
+                expires_at: invite.expires_at.map(to_timestamp),
+            });
+        }
+        Ok(v1a::ListReceivedInvitationsResponse {
+            invitations,
+            next_page_token,
+        })
+    }
+
+    /// Take one invitation off the caller's list; the invitation itself
+    /// stays as it is at its inviter.
+    pub async fn dismiss_received_invitation(
+        &self,
+        caller: &Caller,
+        req: v1a::DismissReceivedInvitationRequest,
+    ) -> Result<(), AccountError> {
+        let id: InviteId = wire_id(req.invite_id.as_ref(), "invite_id")?;
+        let ctx = own_ctx(caller.profile_id, "invite.dismissed", id.to_string());
+        if self
+            .storage
+            .dismiss_received_invitation(caller.profile_id, id, ctx)
+            .await?
+        {
+            Ok(())
+        } else {
+            Err(AccountError::InvitationNotFound(id))
+        }
     }
 
     /// Remove the caller's consent for a site. A retry of a completed

@@ -211,6 +211,8 @@ pub struct CeComponents {
     pub code_mail: Arc<sid_authn::auth_mail::CodeMail>,
     /// Emails requested password reset links, when an account UI opens them.
     pub reset_mail: Option<Arc<sid::auth_mail::ResetMail>>,
+    /// Delivers invitations to whom their inviter names.
+    pub invitation_delivery: Arc<sid::invitation_delivery::InvitationDelivery>,
     /// The directory the SCIM endpoint serves.
     #[cfg(feature = "scim")]
     pub scim_directory: sid_scim::grpc::ScimDirectory,
@@ -1617,6 +1619,12 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
         otp_service.clone(),
         standard_mail(&mail_settings),
     ));
+    let invitation_delivery = Arc::new(sid::invitation_delivery::InvitationDelivery::new(
+        storage.clone(),
+        key_manager.clone(),
+        action_pages.clone(),
+        Arc::new(crate::auth_mail::standard_mail(&mail_settings)),
+    ));
 
     // ── IP Intelligence: configurable provider chain ──
     let enabled_providers = enabled_ip_providers(&settings)?;
@@ -1971,6 +1979,7 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
         )
         .with_invite_services(invite_services)
         .with_action_pages(action_pages.clone())
+        .with_mail(key_manager.clone(), mail_settings.clone())
         .projected_to(public_settings.clone()),
     );
     // A managing service administers the base issuer's signing keys with its
@@ -2010,7 +2019,8 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
         otp_service.clone(),
         tokens.clone(),
         revocation_cache.clone(),
-    );
+    )
+    .with_action_pages(action_pages.clone());
     // A contact change is authorized at the assurance the sign-ins judge.
     let account_svc = Arc::new(match host.login_policy.clone() {
         Some(source) => account_svc.with_login_policy(source),
@@ -2050,6 +2060,7 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
         magic_link_mail,
         code_mail,
         reset_mail,
+        invitation_delivery,
         audit_storage,
         migration_deadline_days,
         issuers,
@@ -2282,6 +2293,7 @@ pub fn engine(
             codes: c.code_mail.clone(),
             magic_links: c.magic_link_mail.clone(),
             resets: c.reset_mail.clone(),
+            invitations: Some(c.invitation_delivery.clone()),
         }),
         site_admissions: Some(Arc::new(sid::federation_site::AdmissionPublications::new(
             Arc::new(federation_site(c)),

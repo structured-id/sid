@@ -14,7 +14,8 @@ use sid_infra::authn::caller::authenticate;
 use sid_infra::authn::operation::context;
 use sid_infra::authn::own_token::authenticate_service;
 use sid_infra::grpc_error::refuse::{
-    dependency_unavailable, invalid_field, missing_field, not_found, storage_failure,
+    dependency_unavailable, invalid_field, missing_field, not_configured, not_found,
+    storage_failure,
 };
 use sid_infra::grpc_error::{ApiError, ErrorReason, IntoStatus};
 use sid_plugin::storage::StorageBackend;
@@ -34,6 +35,7 @@ pub(crate) fn refusal(e: EnrollmentError) -> Status {
         EnrollmentError::InviteNotFound(id) => {
             not_found(ErrorReason::InviteNotFound, "Invite", id.to_string())
         }
+        EnrollmentError::NotConfigured(feature) => not_configured(feature),
         EnrollmentError::Site(e) => crate::grpc::federation_site_service::refusal(e),
         EnrollmentError::Page(e) => crate::grpc::auth_service::page_refusal(e),
     }
@@ -111,6 +113,19 @@ impl EnrollmentServiceImpl {
     #[must_use]
     pub fn with_action_pages(mut self, pages: Arc<sid::action_pages::ActionPages>) -> Self {
         self.enrollment = self.enrollment.with_pages(pages);
+        self
+    }
+
+    /// Deliver an invite to whom its inviter names: an address through
+    /// `provider`, a username's holder in its account, its receiver sealed
+    /// with `keys` until then.
+    #[must_use]
+    pub fn with_mail(
+        mut self,
+        keys: Arc<dyn sid_keys::KeyManager>,
+        provider: sid::email_provider::MailSettings,
+    ) -> Self {
+        self.enrollment = self.enrollment.with_mail(keys, provider);
         self
     }
 

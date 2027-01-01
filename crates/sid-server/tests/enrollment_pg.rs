@@ -81,11 +81,8 @@ async fn test_pg_enrollment_create_list_revoke_lifecycle() {
     let create_req = authed_request(
         sid_proto::sid::v1::admin::CreateInviteRequest {
             max_uses: 3,
-            metadata: Default::default(),
             expires_at: None,
-            never_expires: false,
-            unlimited_uses: false,
-            application_id: None,
+            ..Default::default()
         },
         &bearer,
     );
@@ -377,11 +374,8 @@ async fn test_pg_enrollment_rpcs_require_a_token() {
         .create_invite(authed_request(
             sid_proto::sid::v1::admin::CreateInviteRequest {
                 max_uses: 1,
-                metadata: Default::default(),
                 expires_at: None,
-                never_expires: false,
-                unlimited_uses: false,
-                application_id: None,
+                ..Default::default()
             },
             &bearer,
         ))
@@ -518,11 +512,8 @@ async fn test_pg_enrollment_refuses_values_it_would_replace() {
             .create_invite(authed_request(
                 sid_proto::sid::v1::admin::CreateInviteRequest {
                     max_uses: 1,
-                    metadata: Default::default(),
                     expires_at: Some(expires_at),
-                    never_expires: false,
-                    unlimited_uses: false,
-                    application_id: None,
+                    ..Default::default()
                 },
                 &bearer,
             ))
@@ -635,11 +626,8 @@ async fn test_pg_enrollment_rpcs_refuse_a_non_admin() {
         .create_invite(authed_request(
             sid_proto::sid::v1::admin::CreateInviteRequest {
                 max_uses: 0,
-                metadata: Default::default(),
                 expires_at: None,
-                never_expires: false,
-                unlimited_uses: false,
-                application_id: None,
+                ..Default::default()
             },
             &token,
         ))

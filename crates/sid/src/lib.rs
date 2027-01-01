@@ -27,6 +27,7 @@ pub mod flows;
 pub mod held_freshness;
 pub mod identity;
 pub mod installation;
+pub mod invitation_delivery;
 pub mod lifecycle;
 pub mod login_settings;
 pub mod machines;

@@ -14,6 +14,16 @@ impl AuthMailDelivery for Unused {
     }
 }
 
+#[async_trait::async_trait]
+impl crate::invitation_delivery::InvitationMailer for Unused {
+    async fn invite(
+        &self,
+        _: &crate::invitation_delivery::InvitationMail,
+    ) -> Result<String, MailError> {
+        unreachable!("assembling the work sends no mail")
+    }
+}
+
 /// The TLS provider the logout client is built with, selected as a host
 /// selects it; each test runs in its own process.
 fn select_tls() {
@@ -53,6 +63,14 @@ fn parts(storage: Arc<dyn StorageBackend>, links: bool) -> CeWorkParts {
                 )),
                 pages.clone(),
                 delivery.clone(),
+            ))
+        }),
+        invitations: links.then(|| {
+            Arc::new(InvitationDelivery::new(
+                storage.clone(),
+                keys(),
+                pages.clone(),
+                Arc::new(Unused),
             ))
         }),
     };
@@ -129,6 +147,7 @@ async fn every_owed_kind_has_its_handler() {
     let mut all: BTreeSet<String> = always.iter().map(|k| k.to_string()).collect();
     all.insert(MAGIC_LINK_EMAIL_KIND.into());
     all.insert(PASSWORD_RESET_EMAIL_KIND.into());
+    all.insert(crate::invitation_delivery::INVITE_DELIVERY_KIND.into());
     assert_eq!(kinds(&with), all);
     assert_eq!(with.handlers.len(), all.len(), "a kind has two handlers");
 }

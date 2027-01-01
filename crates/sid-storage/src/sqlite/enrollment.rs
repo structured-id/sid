@@ -6,8 +6,8 @@ use sid_core::{
     Error as SidError, Result as SidResult,
     models::{
         CredentialId, Invite, InviteCreator, InviteFilter, InviteId, InviteRedemption,
-        MachineUserId, MutationContext, ProfileId, RegistrationSource, RegistrationSourceType,
-        UtmParams,
+        MachineUserId, MutationContext, ProfileId, ReceivedInvitation, RegistrationSource,
+        RegistrationSourceType, UtmParams,
     },
 };
 
@@ -296,6 +296,135 @@ impl SqliteBackend {
             .await
             .map_err(|e| SidError::Storage(format!("Revoke invite failed: {e}")))?;
         Self::commit_mutation(tx, &format!("invite:{id}"), audit).await
+    }
+
+    pub(crate) async fn receive_invitation_impl(
+        &self,
+        received: &ReceivedInvitation,
+        ctx: MutationContext,
+    ) -> SidResult<bool> {
+        let mut tx = self.begin_write().await?;
+        let stored = sqlx::query(
+            "INSERT INTO received_invitations (profile_id, invite_id, received_at, dismissed) \
+             VALUES (?, ?, ?, ?) ON CONFLICT (profile_id, invite_id) DO NOTHING",
+        )
+        .bind(received.profile_id)
+        .bind(received.invite_id)
+        .bind(fmt_dt(&received.received_at))
+        .bind(received.dismissed)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| insert_error("received invitation", e))?;
+        if stored.rows_affected() == 0 {
+            return Ok(false);
+        }
+        Self::commit_mutation(tx, &format!("invite:{}", received.invite_id), ctx).await?;
+        Ok(true)
+    }
+
+    pub(crate) async fn list_received_invitations_impl(
+        &self,
+        profile: ProfileId,
+        offset: u64,
+        limit: u64,
+    ) -> SidResult<Vec<(ReceivedInvitation, Invite)>> {
+        let rows = sqlx::query(concat!(
+            "SELECT r.received_at, ",
+            invite_columns!(),
+            " FROM received_invitations r JOIN invites ON invites.id = r.invite_id \
+             WHERE r.profile_id = ?1 AND r.dismissed = 0 AND ",
+            invite_status_sql!(),
+            " = 'active' ORDER BY r.received_at DESC, r.invite_id DESC LIMIT ?3 OFFSET ?4"
+        ))
+        .bind(profile)
+        .bind(fmt_dt(&jiff::Timestamp::now()))
+        .bind(i64::try_from(limit).map_err(|e| SidError::Storage(e.to_string()))?)
+        .bind(i64::try_from(offset).map_err(|e| SidError::Storage(e.to_string()))?)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| SidError::Storage(format!("list received invitations: {e}")))?;
+        rows.iter()
+            .map(|row| {
+                let invite = row_to_invite(row)?;
+                let received = ReceivedInvitation {
+                    invite_id: invite.id,
+                    profile_id: profile,
+                    received_at: dt_col(row, "received_at")?,
+                    dismissed: false,
+                };
+                Ok((received, invite))
+            })
+            .collect()
+    }
+
+    pub(crate) async fn dismiss_received_invitation_impl(
+        &self,
+        profile: ProfileId,
+        id: InviteId,
+        ctx: MutationContext,
+    ) -> SidResult<bool> {
+        let storage = |e| SidError::Storage(format!("dismiss received invitation: {e}"));
+        let mut tx = self.begin_write().await?;
+        let dismissed: Option<bool> = sqlx::query_scalar(
+            "SELECT dismissed FROM received_invitations WHERE profile_id = ? AND invite_id = ?",
+        )
+        .bind(profile)
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(storage)?;
+        match dismissed {
+            None => return Ok(false),
+            Some(true) => return Ok(true),
+            Some(false) => {}
+        }
+        sqlx::query(
+            "UPDATE received_invitations SET dismissed = 1 WHERE profile_id = ? AND invite_id = ?",
+        )
+        .bind(profile)
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .map_err(storage)?;
+        Self::commit_mutation(tx, &format!("profile:{profile}"), ctx).await?;
+        Ok(true)
+    }
+
+    pub(crate) async fn export_received_invitations_impl(
+        &self,
+    ) -> SidResult<Vec<ReceivedInvitation>> {
+        let rows = sqlx::query(
+            "SELECT profile_id, invite_id, received_at, dismissed FROM received_invitations \
+             ORDER BY profile_id, invite_id",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| SidError::Storage(format!("export received invitations: {e}")))?;
+        rows.iter()
+            .map(|row| {
+                Ok(ReceivedInvitation {
+                    invite_id: col(row, "invite_id")?,
+                    profile_id: col(row, "profile_id")?,
+                    received_at: dt_col(row, "received_at")?,
+                    dismissed: col(row, "dismissed")?,
+                })
+            })
+            .collect()
+    }
+
+    pub(crate) async fn purge_ended_received_invitations_impl(&self) -> SidResult<u64> {
+        let purged = sqlx::query(concat!(
+            "DELETE FROM received_invitations WHERE invite_id IN \
+             (SELECT id FROM invites WHERE ",
+            invite_status_sql!(),
+            " <> ?1)"
+        ))
+        .bind(sid_core::models::InviteStatus::Active.as_str())
+        .bind(fmt_dt(&jiff::Timestamp::now()))
+        .execute(&self.pool)
+        .await
+        .map_err(|e| SidError::Storage(format!("purge received invitations: {e}")))?;
+        Ok(purged.rows_affected())
     }
 
     pub(crate) async fn get_registration_source_impl(

@@ -2770,6 +2770,43 @@ pub trait StorageBackend:
     /// Revoke an invite (set active = false).
     async fn revoke_invite(&self, id: InviteId, ctx: MutationContext) -> Result<()>;
 
+    /// Record an invite as delivered to a Profile. One recorded before,
+    /// dismissed or not, is `false` with nothing written.
+    async fn receive_invitation(
+        &self,
+        received: &sid_core::models::ReceivedInvitation,
+        ctx: MutationContext,
+    ) -> Result<bool>;
+
+    /// The invites delivered to `profile` that can still be used and were not
+    /// dismissed, each with its invite, newest delivery first in one total
+    /// order (time, then invite id), a page of `limit` from `offset`.
+    async fn list_received_invitations(
+        &self,
+        profile: ProfileId,
+        offset: u64,
+        limit: u64,
+    ) -> Result<Vec<(sid_core::models::ReceivedInvitation, Invite)>>;
+
+    /// Take invite `id` off `profile`'s list; `false` when it was never
+    /// delivered to it. One dismissed before is `true` with nothing written.
+    async fn dismiss_received_invitation(
+        &self,
+        profile: ProfileId,
+        id: InviteId,
+        ctx: MutationContext,
+    ) -> Result<bool>;
+
+    /// Every delivery recorded, dismissed ones included, for a transfer;
+    /// [`Self::receive_invitation`] stores each as it was.
+    async fn export_received_invitations(
+        &self,
+    ) -> Result<Vec<sid_core::models::ReceivedInvitation>>;
+
+    /// Drop the deliveries of invites that can no longer be used; returns
+    /// how many.
+    async fn purge_ended_received_invitations(&self) -> Result<u64>;
+
     // === REGISTRATION SOURCE OPERATIONS ===
 
     /// Get the registration source for a profile.

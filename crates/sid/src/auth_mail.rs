@@ -31,7 +31,7 @@ use crate::action_pages::ActionPages;
 
 /// How long an ended authentication mail keeps its record (its outcome, a
 /// failure to review): the record holds only session and issue ids, and its
-/// session is long gone by then.
+/// session is long gone by then; an invitation's also its sealed address.
 pub const MAIL_RECORD_RETENTION: SignedDuration = SignedDuration::from_hours(7 * 24);
 
 /// Drop the authentication mails that ended (sent, failed, expired) more than
@@ -47,6 +47,7 @@ pub async fn purge_ended_mail(
         MAGIC_LINK_EMAIL_KIND,
         OTP_EMAIL_KIND,
         PASSWORD_RESET_EMAIL_KIND,
+        crate::invitation_delivery::INVITE_DELIVERY_KIND,
     ] {
         let kind = WorkKind::new(kind).expect("the mail kinds are valid");
         dropped += store
@@ -212,6 +213,7 @@ impl WorkHandler for ResetMail {
 }
 
 mod standard;
+pub(crate) use standard::html;
 pub use standard::{HostChannel, MailTransport, StandardMail};
 
 #[cfg(test)]

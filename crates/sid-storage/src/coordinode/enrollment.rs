@@ -16,15 +16,16 @@ use sid_core::models::{
     AuditEntry, BootstrapPolicy, CentralAdoption, CredentialId, EnrollmentGate, EnrollmentPolicy,
     InstanceSecret, Invite, InviteConfig, InviteCreator, InviteFilter, InviteId, InviteRedemption,
     MachineUserId, MutationContext, NewRegistration, PresentedInvite, ProfileId,
-    RegistrationSource, RegistrationSourceType, RegistrationTarget, SourceRecording, UtmParams,
+    ReceivedInvitation, RegistrationSource, RegistrationSourceType, RegistrationTarget,
+    SourceRecording, UtmParams,
 };
 use sid_core::{Error as SidError, Result as SidResult};
 
 use super::{
-    CoordinodeBackend, Decision, Params, Row, Statements, finalize, get_bool, get_bytes, get_id,
-    get_int, get_opt_bytes, get_opt_id, get_opt_text, get_opt_time, get_opt_uuid, get_parsed,
-    get_text, get_texts, get_time, hold_first, key, opt_text, opt_time, opt_uuid, sorted_page,
-    texts, time, uuid,
+    CoordinodeBackend, Decision, Params, Row, Statements, finalize, get_bool, get_bytes, get_count,
+    get_id, get_int, get_opt_bytes, get_opt_id, get_opt_text, get_opt_time, get_opt_uuid,
+    get_parsed, get_text, get_texts, get_time, hold_first, key, opt_text, opt_time, opt_uuid,
+    sorted_page, texts, time, uuid,
 };
 
 /// The scope both installation policies are recorded under.
@@ -41,6 +42,18 @@ const SOURCE: &str = "s.profile_id AS profile_id, s.source_type AS source_type,
     s.source_id AS source_id, s.referrer_id AS referrer_id, s.utm_source AS utm_source,
     s.utm_medium AS utm_medium, s.utm_campaign AS utm_campaign, s.utm_term AS utm_term,
     s.utm_content AS utm_content, s.client_id AS client_id, s.created_at AS created_at";
+
+const RECEIVED: &str = "r.profile_id AS profile_id, r.invite_id AS invite_id,
+    r.received_at AS received_at, r.dismissed AS dismissed";
+
+fn received(row: &Row) -> SidResult<ReceivedInvitation> {
+    Ok(ReceivedInvitation {
+        invite_id: get_id(row, "invite_id")?,
+        profile_id: get_id(row, "profile_id")?,
+        received_at: get_time(row, "received_at")?,
+        dismissed: get_bool(row, "dismissed")?,
+    })
+}
 
 fn scope() -> Value {
     Value::String(SCOPE.into())
@@ -465,6 +478,7 @@ pub(super) fn delete_profile_records(tx: &Statements<'_>, profile: ProfileId) ->
     for query in [
         "MATCH (s:SidRegistrationSource) WHERE s.profile_id = $id DETACH DELETE s",
         "MATCH (r:SidInviteRedemption) WHERE r.profile_id = $id DETACH DELETE r",
+        "MATCH (r:SidReceivedInvitation) WHERE r.profile_id = $id DETACH DELETE r",
     ] {
         tx.run(query, Params::default().with("id", bin(profile.as_bytes())))?;
     }
@@ -1074,6 +1088,165 @@ impl CoordinodeBackend {
             Ok(())
         })
         .await
+    }
+
+    // === Received invitations ===
+
+    pub(super) async fn receive_invitation(
+        &self,
+        received: &ReceivedInvitation,
+        ctx: MutationContext,
+    ) -> SidResult<bool> {
+        let r = received.clone();
+        self.transaction(move |tx| {
+            let pair = key(&[r.profile_id.as_bytes(), r.invite_id.as_bytes()])?;
+            let held = tx.run(
+                "MATCH (r:SidReceivedInvitation) WHERE r.pair = $pair RETURN r.pair AS pair",
+                Params::default().with("pair", pair.clone()),
+            )?;
+            if !held.is_empty() {
+                return Ok(Decision::Abandon(false));
+            }
+            super::profile::claim_profile(tx, r.profile_id)?;
+            let invite = tx.run(
+                "MATCH (i:SidInvite) WHERE i.id = $id RETURN i.id AS id",
+                Params::default().with("id", uuid(r.invite_id.as_uuid())),
+            )?;
+            if invite.is_empty() {
+                return Err(SidError::NotFound(
+                    "the received invitation's invite".into(),
+                ));
+            }
+            tx.run(
+                "CREATE (r:SidReceivedInvitation {pair: $pair, profile_id: $profile,
+                    invite_id: $invite, received_at: $at, dismissed: $dismissed})",
+                Params::default()
+                    .with("pair", pair)
+                    .with("profile", bin(r.profile_id.as_bytes()))
+                    .with("invite", uuid(r.invite_id.as_uuid()))
+                    .with("at", time(r.received_at))
+                    .with("dismissed", Value::Bool(r.dismissed)),
+            )?;
+            finalize(tx, &format!("invite:{}", r.invite_id), ctx.clone())?;
+            Ok(Decision::Commit(true))
+        })
+        .await
+    }
+
+    pub(super) async fn list_received_invitations(
+        &self,
+        profile: ProfileId,
+        offset: u64,
+        limit: u64,
+    ) -> SidResult<Vec<(ReceivedInvitation, Invite)>> {
+        self.read(move |tx| {
+            let rows = tx.run(
+                &format!(
+                    "MATCH (r:SidReceivedInvitation) WHERE r.profile_id = $id RETURN {RECEIVED}"
+                ),
+                Params::default().with("id", bin(profile.as_bytes())),
+            )?;
+            let mut listed = Vec::with_capacity(rows.len());
+            for row in &rows {
+                let received = received(row)?;
+                if received.dismissed {
+                    continue;
+                }
+                let found = tx.run(
+                    &format!("MATCH (i:SidInvite) WHERE i.id = $id RETURN {INVITE}"),
+                    Params::default().with("id", uuid(received.invite_id.as_uuid())),
+                )?;
+                if let Some(invite) = found.first().map(invite).transpose()?
+                    && invite.is_usable()
+                {
+                    listed.push((received, invite));
+                }
+            }
+            Ok(sorted_page(
+                listed,
+                |(r, _)| {
+                    (
+                        std::cmp::Reverse(r.received_at),
+                        std::cmp::Reverse(r.invite_id),
+                    )
+                },
+                offset,
+                limit,
+            ))
+        })
+        .await
+    }
+
+    pub(super) async fn dismiss_received_invitation(
+        &self,
+        profile: ProfileId,
+        id: InviteId,
+        ctx: MutationContext,
+    ) -> SidResult<bool> {
+        self.transaction(move |tx| {
+            let pair = key(&[profile.as_bytes(), id.as_bytes()])?;
+            let held = tx.run(
+                &format!("MATCH (r:SidReceivedInvitation) WHERE r.pair = $pair RETURN {RECEIVED}"),
+                Params::default().with("pair", pair.clone()),
+            )?;
+            let Some(row) = held.first() else {
+                return Ok(Decision::Abandon(false));
+            };
+            if received(row)?.dismissed {
+                return Ok(Decision::Abandon(true));
+            }
+            tx.run(
+                "MATCH (r:SidReceivedInvitation) WHERE r.pair = $pair SET r.dismissed = true",
+                Params::default().with("pair", pair),
+            )?;
+            finalize(tx, &format!("profile:{profile}"), ctx.clone())?;
+            Ok(Decision::Commit(true))
+        })
+        .await
+    }
+
+    pub(super) async fn export_received_invitations(&self) -> SidResult<Vec<ReceivedInvitation>> {
+        self.read(|tx| {
+            let rows = tx.run(
+                &format!("MATCH (r:SidReceivedInvitation) RETURN {RECEIVED}"),
+                Params::default(),
+            )?;
+            let all = rows.iter().map(received).collect::<SidResult<Vec<_>>>()?;
+            Ok(sorted_page(
+                all,
+                |r| (r.profile_id, r.invite_id),
+                0,
+                u64::MAX,
+            ))
+        })
+        .await
+    }
+
+    pub(super) async fn purge_ended_received_invitations(&self) -> SidResult<u64> {
+        let received = self.export_received_invitations().await?;
+        let mut purged = 0;
+        for r in received {
+            // An ended invite never becomes usable again.
+            if self
+                .get_invite(r.invite_id)
+                .await?
+                .is_some_and(|invite| invite.is_usable())
+            {
+                continue;
+            }
+            purged += self
+                .transaction(move |tx| {
+                    let pair = key(&[r.profile_id.as_bytes(), r.invite_id.as_bytes()])?;
+                    let gone = get_count(&tx.run(
+                        "MATCH (r:SidReceivedInvitation) WHERE r.pair = $pair DETACH DELETE r
+                         RETURN count(*) AS n",
+                        Params::default().with("pair", pair),
+                    )?)?;
+                    Ok(Decision::Commit(gone))
+                })
+                .await?;
+        }
+        Ok(purged)
     }
 
     // === Registration sources ===

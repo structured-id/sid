@@ -7595,6 +7595,42 @@ impl StorageBackend for MockStorage {
     ) -> SidResult<bool> {
         unimplemented!("instance transfer is tested against the real backends")
     }
+    async fn receive_invitation(
+        &self,
+        _: &sid_core::models::ReceivedInvitation,
+        _: MutationContext,
+    ) -> SidResult<bool> {
+        unimplemented!("received invitations are tested against the real backends")
+    }
+    async fn list_received_invitations(
+        &self,
+        _: ProfileId,
+        _: u64,
+        _: u64,
+    ) -> SidResult<
+        Vec<(
+            sid_core::models::ReceivedInvitation,
+            sid_core::models::Invite,
+        )>,
+    > {
+        unimplemented!("received invitations are tested against the real backends")
+    }
+    async fn dismiss_received_invitation(
+        &self,
+        _: ProfileId,
+        _: sid_core::models::InviteId,
+        _: MutationContext,
+    ) -> SidResult<bool> {
+        unimplemented!("received invitations are tested against the real backends")
+    }
+    async fn export_received_invitations(
+        &self,
+    ) -> SidResult<Vec<sid_core::models::ReceivedInvitation>> {
+        unimplemented!("instance transfer is tested against the real backends")
+    }
+    async fn purge_ended_received_invitations(&self) -> SidResult<u64> {
+        unimplemented!("received invitations are tested against the real backends")
+    }
     async fn import_invite_redemption(
         &self,
         _: sid_core::models::InviteId,

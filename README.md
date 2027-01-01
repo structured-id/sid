@@ -159,7 +159,20 @@ and evaluates neither rule.
 
 With the enrollment mode **Invite Only**, a registration needs an invitation.
 The console creates one (**Create Invite**) or many (**Bulk Generate**) and
-copies the links. You deliver them: SID sends no mail for an invitation.
+copies the links for you to deliver.
+
+SID can also deliver a single invitation itself. Name its receiver in
+`CreateInviteRequest.destination`:
+
+- `email`: SID mails the link through the installation's mail provider. Without
+  a provider the call is refused with `FAILED_PRECONDITION`.
+- `local_username`: the invitation appears in the account of the user who holds
+  that username here. No email address is needed; when the user has a confirmed
+  primary one and a mail provider is set up, SID mails the link there too.
+
+The answer is the same whether or not anyone holds the username, and neither
+the answer nor the list of invitations shows the receiver. An invitation that
+is revoked, used up or expired before SID delivers it is not delivered.
 
 An invitation leads to the installation's own registration page or to an
 application's. For the second, register the application's pages in the console
@@ -173,8 +186,9 @@ A service of yours can invite as well: `EnrollmentService.CreateInvite`, or
 `BulkCreateInvites`, with a machine user's own token. The token carries the
 scope `enrollment.invite.create`, and a role assigned to the machine user
 permits that action on the installation's API: the scope alone is not enough.
-Name the application in `application_id` and deliver `Invite.link` exactly as
-the answer gives it. Both calls need an `idempotency-key` and the
+Name the application in `application_id`, then either name the receiver in
+`destination` (`CreateInvite` only) or deliver `Invite.link` yourself, exactly
+as the answer gives it. Both calls need an `idempotency-key` and the
 `sid-operation-period` that
 `OperationService.GetOperationPeriod` returns: repeat a call whose answer was
 lost with the same pair, and it creates no second invitation.

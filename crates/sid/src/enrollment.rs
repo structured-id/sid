@@ -12,8 +12,8 @@ use sid_authn::operation::{CommandError, Effect, KeyedCommand, OperationError};
 use sid_core::Error as SidError;
 use sid_core::models::{
     AuditEntry, BoundPage, EnrollmentMode, EnrollmentPolicy, Invite, InviteCreator, InviteFilter,
-    InviteId, InviteStatus, MachineUserId, MutationContext, OperationContext, PagePurpose,
-    ProfileId, SecurityPolicy, generate_invite_code,
+    InviteId, InviteStatus, MachineUserId, MutationContext, NewWork, OperationContext, PagePurpose,
+    PrincipalType, ProfileId, SecurityPolicy, generate_invite_code,
 };
 use sid_plugin::storage::StorageBackend;
 use sid_proto::keyed::admin::enrollment_service as keyed;
@@ -21,6 +21,7 @@ use sid_proto::sid::v1::admin as v1;
 use tracing::info;
 
 use crate::action_pages::{ActionPages, PageError};
+use crate::email_provider::MailSettings;
 use crate::paging::{next_page, page_limit, page_offset};
 use crate::wire::{FieldError, stored_id, to_timestamp, wire_id};
 
@@ -131,6 +132,9 @@ pub enum EnrollmentError {
     InvalidField { field: &'static str, reason: String },
     #[error("invite {0} not found")]
     InviteNotFound(InviteId),
+    /// The named part of the installation the delivery needs is not set up.
+    #[error("{0} is not configured")]
+    NotConfigured(&'static str),
     /// No page opens the link of the invite a request asks for.
     #[error(transparent)]
     Page(#[from] PageError),
@@ -254,6 +258,16 @@ pub struct Enrollment {
     public: Option<Arc<crate::public_settings::PublicSettings>>,
     /// The pages invite links open; `None` where invites are codes only.
     pages: Option<Arc<ActionPages>>,
+    /// What delivers invites to the mailboxes inviters name; `None` where the
+    /// host sends no mail.
+    mail: Option<InviteMail>,
+}
+
+/// What an invite mailed to its receiver needs when it is created.
+struct InviteMail {
+    /// Seals the address until an attempt sends the mail.
+    keys: Arc<dyn sid_keys::KeyManager>,
+    provider: MailSettings,
 }
 
 impl Enrollment {
@@ -262,7 +276,22 @@ impl Enrollment {
             storage,
             public: None,
             pages: None,
+            mail: None,
         }
+    }
+
+    /// The same enrollment, delivering an invite to whom its inviter names:
+    /// a mailbox through `provider`, a username's holder in its account as
+    /// well, either sealed with `keys` until then.
+    /// The host runs [`crate::invitation_delivery::InvitationDelivery`].
+    #[must_use]
+    pub fn with_mail(
+        mut self,
+        keys: Arc<dyn sid_keys::KeyManager>,
+        provider: MailSettings,
+    ) -> Self {
+        self.mail = Some(InviteMail { keys, provider });
+        self
     }
 
     /// The same enrollment, its invites carrying links to `pages`.
@@ -482,9 +511,14 @@ impl Enrollment {
                     created_at: jiff::Timestamp::now(),
                 };
                 let response = invite_to_proto(&invite, None);
-                let ctx =
+                let mut ctx =
                     MutationContext::from(inviter.audit("invite.create", invite.id.to_string()))
                         .with_operation(command.completion(response.encode_to_vec()));
+                if let Some(destination) = &req.destination
+                    && let Some(delivery) = self.delivery(&invite, destination).await?
+                {
+                    ctx = ctx.with_work(delivery);
+                }
                 self.storage
                     .create_invites(std::slice::from_ref(&invite), ctx)
                     .await?;
@@ -496,6 +530,80 @@ impl Enrollment {
         self.link_created(std::slice::from_mut(&mut created))
             .await?;
         Ok(created)
+    }
+
+    /// The work delivering `invite` to `destination`; `None` when nobody holds
+    /// the username it names. Refused for what the request and this
+    /// installation alone decide, never for who is or is not reached.
+    async fn delivery(
+        &self,
+        invite: &Invite,
+        destination: &v1::InviteDestination,
+    ) -> Result<Option<NewWork>, EnrollmentError> {
+        use v1::invite_destination::To;
+        let to = destination
+            .to
+            .as_ref()
+            .ok_or(EnrollmentError::MissingField("destination.to"))?;
+        // An invitation is delivered as its link.
+        if invite.page.is_none() {
+            return Err(PageError::NotRegistered(PagePurpose::Invitation).into());
+        }
+        match to {
+            To::Email(address) => {
+                let refused = |reason: String| invalid_field("destination.email", reason);
+                let mailbox = sid_authn::normalize::normalize_principal(address)
+                    .map_err(|e| refused(e.to_string()))?
+                    .email
+                    .ok_or_else(|| refused("not an email address".to_owned()))?
+                    .delivery;
+                let mail = match &self.mail {
+                    Some(mail) if mail.provider.configured().await? => mail,
+                    _ => return Err(EnrollmentError::NotConfigured("email_provider")),
+                };
+                crate::invitation_delivery::to_mailbox(mail.keys.as_ref(), invite, mailbox)
+                    .await
+                    .map(Some)
+                    .map_err(|e| internal("seal an invitation's address", e))
+            }
+            To::LocalUsername(name) => {
+                let refused = |reason: String| invalid_field("destination.local_username", reason);
+                let name = sid_authn::normalize::normalize_principal(name)
+                    .map_err(|e| refused(e.to_string()))?;
+                // A qualified name is another authority's: never guessed
+                // to be the local one spelled alike.
+                if name.principal_type != sid_authn::normalize::LoginPrincipalType::Username
+                    || name.normalized.contains('#')
+                {
+                    return Err(refused("not a username of this installation".to_owned()));
+                }
+                let Some(mail) = &self.mail else {
+                    return Err(EnrollmentError::NotConfigured("invitation_delivery"));
+                };
+                let by_mail = mail.provider.configured().await?;
+                let holder = self
+                    .storage
+                    .get_principal_by_value(PrincipalType::Username, &name.normalized)
+                    .await?
+                    .and_then(|principal| principal.assigned_profile_id);
+                let Some(holder) = holder else {
+                    // The inviter is answered as for a name someone holds.
+                    info!("invite {} names a username nobody holds", invite.id);
+                    return Ok(None);
+                };
+                crate::invitation_delivery::to_holder(
+                    mail.keys.as_ref(),
+                    invite,
+                    holder,
+                    name.normalized,
+                    by_mail,
+                )
+                .await
+                .map(Some)
+                .map_err(|e| internal("seal an invitation's receiver", e))
+            }
+            To::FederatedUsername(_) => Err(EnrollmentError::NotConfigured("federation")),
+        }
     }
 
     /// Put into `created`, invites of one creation, the links they have now.

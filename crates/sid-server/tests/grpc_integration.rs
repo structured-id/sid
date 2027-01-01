@@ -8755,11 +8755,8 @@ async fn test_enrollment_create_invite_with_bearer_uses_real_profile_id() {
     let req = authed_request(
         sid_proto::sid::v1::admin::CreateInviteRequest {
             max_uses: 1,
-            metadata: Default::default(),
             expires_at: None,
-            never_expires: false,
-            unlimited_uses: false,
-            application_id: None,
+            ..Default::default()
         },
         &bearer,
     );
@@ -8790,11 +8787,8 @@ async fn test_enrollment_create_invite_without_bearer_is_rejected() {
     // An invite records who created it, so the caller must be authenticated.
     let req = Request::new(sid_proto::sid::v1::admin::CreateInviteRequest {
         max_uses: 5,
-        metadata: Default::default(),
         expires_at: None,
-        never_expires: false,
-        unlimited_uses: false,
-        application_id: None,
+        ..Default::default()
     });
     let err = svc.create_invite(req).await.unwrap_err();
     assert_eq!(err.code(), tonic::Code::Unauthenticated);
@@ -9940,11 +9934,8 @@ async fn test_enrollment_create_invite_returns_valid_response() {
     let req = authed_request(
         sid_proto::sid::v1::admin::CreateInviteRequest {
             max_uses: 3,
-            metadata: Default::default(),
             expires_at: None,
-            never_expires: false,
-            unlimited_uses: false,
-            application_id: None,
+            ..Default::default()
         },
         &token,
     );
@@ -9974,11 +9965,8 @@ async fn test_enrollment_create_invite_default_max_uses() {
     let req = authed_request(
         sid_proto::sid::v1::admin::CreateInviteRequest {
             max_uses: 0,
-            metadata: Default::default(),
             expires_at: None,
-            never_expires: false,
-            unlimited_uses: false,
-            application_id: None,
+            ..Default::default()
         },
         &token,
     );

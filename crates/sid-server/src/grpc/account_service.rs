@@ -44,6 +44,9 @@ fn refusal(e: AccountError) -> Status {
         AccountError::EmailNotFound(id) => {
             not_found(ErrorReason::EmailNotFound, "ProfileEmail", id.0.to_string())
         }
+        AccountError::InvitationNotFound(id) => {
+            not_found(ErrorReason::InviteNotFound, "Invite", id.to_string())
+        }
         AccountError::Authority(e) => e.into_status(),
         AccountError::Code(e) => super::auth_service::otp_refusal(e),
         AccountError::CodeInvalid => {
@@ -76,6 +79,13 @@ impl AccountServiceImpl {
             revocation,
             account: Account::new(storage, codes),
         }
+    }
+
+    /// The pages the caller's received invitations open.
+    #[must_use]
+    pub fn with_action_pages(mut self, pages: Arc<sid::action_pages::ActionPages>) -> Self {
+        self.account = self.account.with_pages(pages);
+        self
     }
 
     /// Read the login requirements from `source`, the host's policy, as the
@@ -142,6 +152,32 @@ impl AccountService for AccountServiceImpl {
         let operation = context(&request)?;
         self.account
             .disconnect_site(&caller, operation, request.into_inner())
+            .await
+            .map(Response::new)
+            .map_err(refusal)
+    }
+
+    // ── Received invitations ──
+
+    async fn list_received_invitations(
+        &self,
+        request: Request<ListReceivedInvitationsRequest>,
+    ) -> Result<Response<ListReceivedInvitationsResponse>, Status> {
+        let caller = self.caller(&request).await?;
+        self.account
+            .received_invitations(&caller, request.into_inner())
+            .await
+            .map(Response::new)
+            .map_err(refusal)
+    }
+
+    async fn dismiss_received_invitation(
+        &self,
+        request: Request<DismissReceivedInvitationRequest>,
+    ) -> Result<Response<()>, Status> {
+        let caller = self.caller(&request).await?;
+        self.account
+            .dismiss_received_invitation(&caller, request.into_inner())
             .await
             .map(Response::new)
             .map_err(refusal)

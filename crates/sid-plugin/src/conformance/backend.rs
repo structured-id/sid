@@ -1038,6 +1038,121 @@ pub async fn test_invite_list_pages_cover_each_invite_once(backend: &dyn Storage
     );
 }
 
+/// An invite delivered to a Profile is on its list alone, newest first and
+/// page by page, until the Profile dismisses it or it can no longer be used;
+/// a repeated delivery, one racing another included, lists it once and never
+/// brings a dismissed one back. Dismissing leaves the invite usable.
+pub async fn test_received_invitations(backend: &dyn StorageBackend) {
+    use sid_core::models::ReceivedInvitation;
+
+    let admin = create_test_profile("inviter");
+    let holder = create_test_profile("invited");
+    let other = create_test_profile("uninvited");
+    for profile in [&admin, &holder, &other] {
+        backend.create_profile(profile, test_audit()).await.unwrap();
+    }
+    let base: Timestamp = "2026-05-01T10:00:00Z".parse().unwrap();
+    let mut received = Vec::new();
+    for n in 0..3 {
+        let invite = test_invite(admin.id, 1);
+        backend
+            .create_invites(std::slice::from_ref(&invite), test_audit())
+            .await
+            .unwrap();
+        received.push(ReceivedInvitation {
+            invite_id: invite.id,
+            profile_id: holder.id,
+            received_at: base + Duration::from_secs(n),
+            dismissed: false,
+        });
+    }
+    let (first, second) = tokio::join!(
+        backend.receive_invitation(&received[0], test_audit()),
+        backend.receive_invitation(&received[0], test_audit()),
+    );
+    // A racing delivery may also be told to run again; one is recorded.
+    let recorded = [&first, &second]
+        .iter()
+        .filter(|r| matches!(r, Ok(true)))
+        .count();
+    assert_eq!(recorded, 1, "{first:?} {second:?}");
+    for one in &received[1..] {
+        assert!(backend.receive_invitation(one, test_audit()).await.unwrap());
+    }
+    let later = ReceivedInvitation {
+        received_at: base + Duration::from_secs(60),
+        ..received[0].clone()
+    };
+    assert!(
+        !backend
+            .receive_invitation(&later, test_audit())
+            .await
+            .unwrap()
+    );
+
+    let listed = async |profile, offset, limit| -> Vec<ReceivedInvitation> {
+        let page = backend
+            .list_received_invitations(profile, offset, limit)
+            .await
+            .unwrap();
+        for (received, invite) in &page {
+            assert_eq!(received.invite_id, invite.id);
+        }
+        page.into_iter().map(|(received, _)| received).collect()
+    };
+    let newest_first: Vec<_> = received.iter().rev().cloned().collect();
+    assert_eq!(listed(holder.id, 0, 10).await, newest_first);
+    assert_eq!(listed(holder.id, 1, 1).await, newest_first[1..2]);
+    assert!(listed(other.id, 0, 10).await.is_empty());
+
+    // Only its receiver dismisses it, once for good.
+    let dismiss = async |profile| {
+        backend
+            .dismiss_received_invitation(profile, received[0].invite_id, test_audit())
+            .await
+            .unwrap()
+    };
+    assert!(!dismiss(other.id).await);
+    assert!(dismiss(holder.id).await);
+    assert!(dismiss(holder.id).await);
+    assert!(
+        !backend
+            .receive_invitation(&received[0], test_audit())
+            .await
+            .unwrap()
+    );
+    assert_eq!(listed(holder.id, 0, 10).await, newest_first[..2]);
+
+    // A revoked invite leaves the list, and its record with the purge; the
+    // dismissed one's stays while its invite can be used.
+    backend
+        .revoke_invite(received[1].invite_id, test_audit())
+        .await
+        .unwrap();
+    assert_eq!(listed(holder.id, 0, 10).await, newest_first[..1]);
+    backend.purge_ended_received_invitations().await.unwrap();
+    let mut kept: Vec<_> = backend
+        .export_received_invitations()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.profile_id == holder.id)
+        .collect();
+    kept.sort_by_key(|r| r.received_at);
+    let dismissed = ReceivedInvitation {
+        dismissed: true,
+        ..received[0].clone()
+    };
+    assert_eq!(kept, [dismissed, received[2].clone()]);
+    assert!(
+        backend
+            .try_use_invite(received[0].invite_id, test_audit())
+            .await
+            .unwrap()
+            .is_some()
+    );
+}
+
 /// An invite is found by id and by its code in any case, is used at most
 /// `max_uses` times (once across concurrent registrations), never after it
 /// expired or was revoked (a repeated create does not bring it back), and a

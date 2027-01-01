@@ -193,7 +193,7 @@ pub use event::{
 pub use instance_secret::InstanceSecret;
 pub use invite::{
     INVITE_CODE_LENGTH, Invite, InviteCreator, InviteFilter, InviteId, InviteRedemption,
-    InviteStatus, generate_invite_code, normalize_invite_code,
+    InviteStatus, ReceivedInvitation, generate_invite_code, normalize_invite_code,
 };
 pub use ip_reputation::IpReputation;
 pub use login_settings::{

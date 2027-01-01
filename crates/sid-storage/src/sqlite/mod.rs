@@ -3927,6 +3927,44 @@ impl StorageBackend for SqliteBackend {
         self.import_invite_redemption_impl(id, redemption, ctx)
             .await
     }
+    async fn receive_invitation(
+        &self,
+        received: &sid_core::models::ReceivedInvitation,
+        ctx: MutationContext,
+    ) -> SidResult<bool> {
+        self.receive_invitation_impl(received, ctx).await
+    }
+    async fn list_received_invitations(
+        &self,
+        profile: sid_core::models::ProfileId,
+        offset: u64,
+        limit: u64,
+    ) -> SidResult<
+        Vec<(
+            sid_core::models::ReceivedInvitation,
+            sid_core::models::Invite,
+        )>,
+    > {
+        self.list_received_invitations_impl(profile, offset, limit)
+            .await
+    }
+    async fn dismiss_received_invitation(
+        &self,
+        profile: sid_core::models::ProfileId,
+        id: sid_core::models::InviteId,
+        ctx: MutationContext,
+    ) -> SidResult<bool> {
+        self.dismiss_received_invitation_impl(profile, id, ctx)
+            .await
+    }
+    async fn export_received_invitations(
+        &self,
+    ) -> SidResult<Vec<sid_core::models::ReceivedInvitation>> {
+        self.export_received_invitations_impl().await
+    }
+    async fn purge_ended_received_invitations(&self) -> SidResult<u64> {
+        self.purge_ended_received_invitations_impl().await
+    }
     async fn try_use_invite(
         &self,
         id: sid_core::models::InviteId,

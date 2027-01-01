@@ -113,6 +113,19 @@ pub struct InviteRedemption {
     pub redeemed_at: Timestamp,
 }
 
+/// An invite delivered to the Profile whose username its inviter named. It
+/// grants nothing: it only lists the invite to that Profile, and stays with
+/// it whoever holds the name later.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReceivedInvitation {
+    pub invite_id: InviteId,
+    pub profile_id: ProfileId,
+    pub received_at: Timestamp,
+    /// Taken off the Profile's list. Kept until the invite ends, so a
+    /// repeated delivery never lists it again.
+    pub dismissed: bool,
+}
+
 // ── Invite entity ───────────────────────────────────────────────
 
 /// Invite code for gated registration.

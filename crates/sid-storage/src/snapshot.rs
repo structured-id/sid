@@ -18,7 +18,8 @@ use sid_core::models::notification::NotificationPreferences;
 use sid_core::models::{
     AccessRequest, AnomalyEventRecord, BootstrapPolicy, EnrollmentPolicy, FlowAction, FlowConfig,
     Invite, InviteId, InviteRedemption, IpReputation, LoginSettings, PasswordResetSession,
-    ProfileId, ProvisioningConnector, ProvisioningCredential, RegistrationSource,
+    ProfileId, ProvisioningConnector, ProvisioningCredential, ReceivedInvitation,
+    RegistrationSource,
 };
 use sid_core::models::{
     Application, BrandingConfig, CedarPolicy, ClosureRequest, Credential, Device,
@@ -358,6 +359,9 @@ pub struct Snapshot {
     pub invites: Vec<Invite>,
     pub invite_redemptions: Vec<(InviteId, InviteRedemption)>,
 
+    /// The invites delivered to Profiles, dismissed ones included.
+    pub received_invitations: Vec<ReceivedInvitation>,
+
     /// Where each profile came from.
     pub registration_sources: Vec<(ProfileId, RegistrationSource)>,
 
@@ -464,7 +468,7 @@ pub struct SnapshotMetadata {
 
 /// The snapshot format this build writes and reads. A snapshot of another
 /// format is refused, never converted: its contents are not this format's.
-pub const FORMAT_VERSION: u32 = 30;
+pub const FORMAT_VERSION: u32 = 31;
 
 impl Snapshot {
     /// `json` as a snapshot of [`FORMAT_VERSION`]; another format is refused
@@ -598,6 +602,7 @@ impl Snapshot {
             flow_actions: Vec::new(),
             invites: Vec::new(),
             invite_redemptions: Vec::new(),
+            received_invitations: Vec::new(),
             registration_sources: Vec::new(),
             access_requests: Vec::new(),
             enrollment_policy: None,
@@ -708,6 +713,7 @@ impl Snapshot {
             self.flow_actions.len() as u64,
             self.invites.len() as u64,
             self.invite_redemptions.len() as u64,
+            self.received_invitations.len() as u64,
             self.registration_sources.len() as u64,
             self.access_requests.len() as u64,
             u64::from(self.enrollment_policy.is_some()),

@@ -1572,6 +1572,20 @@ pub async fn import(
             result.settings += 1;
         }
     }
+    for received in &snapshot.received_invitations {
+        if backend
+            .receive_invitation(
+                received,
+                audit(
+                    "import_received_invitation",
+                    &received.invite_id.to_string(),
+                ),
+            )
+            .await?
+        {
+            result.settings += 1;
+        }
+    }
 
     // Owed deliveries and dead letters: stored, not run. The restored
     // installation's workers take them when the host activates it.
