@@ -48,7 +48,9 @@ impl PublicUiSettingsService for PublicUiSettingsServiceImpl {
         Pin<Box<dyn Stream<Item = Result<PublicUiSettings, Status>> + Send>>;
 
     /// The current projection first, then each newer one; a reader that
-    /// falls behind receives the latest.
+    /// falls behind receives the latest. The installation's own choice, for
+    /// any page: the contract gives a page's own answer to
+    /// `GetPublicUiSettings` alone (`PublicUiSettings.sign_in_methods`).
     async fn watch_public_ui_settings(
         &self,
         _request: Request<()>,

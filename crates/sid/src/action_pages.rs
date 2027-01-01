@@ -161,7 +161,11 @@ impl ActionPages {
                     field: "client_id",
                     reason: "no active client of this issuer",
                 })?;
-            return bound(&app, purpose).ok_or(PageError::NotRegistered(purpose));
+            let page = bound(&app, purpose).ok_or(PageError::NotRegistered(purpose))?;
+            if !self.completes_at(purpose, &page.url).await? {
+                return Err(PageError::NotRegistered(purpose));
+            }
+            return Ok(page);
         }
         let continued = match selection.continued {
             // Verified when the request was read; a client or application
@@ -174,7 +178,9 @@ impl ActionPages {
             )?),
             None => None,
         };
-        if let Some(page) = continued.as_ref().and_then(|app| bound(app, purpose)) {
+        if let Some(page) = continued.as_ref().and_then(|app| bound(app, purpose))
+            && self.completes_at(purpose, &page.url).await?
+        {
             return Ok(page);
         }
         let own = self
@@ -234,11 +240,38 @@ impl ActionPages {
             let at_issuer = own_page_of(&mounted(self.web.own_url(), mount)?, purpose);
             return Ok(at_issuer.as_ref() == Some(&page.url));
         };
-        Ok(self
+        let registered = self
             .usable_application(application)
             .await?
             .and_then(|app| app.pages)
-            .is_some_and(|pages| pages.admits(purpose, registration)))
+            .is_some_and(|pages| pages.admits(purpose, registration));
+        Ok(registered && self.completes_at(purpose, &page.url).await?)
+    }
+
+    /// Whether `purpose` can be completed at an application's page at `page`
+    /// now. One that ends with the session cookie is, only on the site of
+    /// the public URL, whose host sets it: a browser keeps no cookie a
+    /// cross-site response sets (RFC 6265bis §5.7).
+    async fn completes_at(&self, purpose: PagePurpose, page: &Url) -> Result<bool, SidError> {
+        Ok(!sets_session(purpose) || same_site(page, &self.web.in_force().await?.public_url))
+    }
+
+    /// Whether the page at `origin`, as a browser sends it, is an
+    /// application's whose browser would drop the session a mailed sign-in
+    /// link ends with: the link is then refused before it is spent. The
+    /// public URL may have moved since the link was mailed.
+    pub async fn drops_session(&self, origin: &str) -> Result<bool, SidError> {
+        let Ok(page) = Url::parse(origin) else {
+            return Ok(false);
+        };
+        // The issuer's own address always serves the installation's pages,
+        // beside the host that answers them.
+        if page.origin() == self.web.own_url().origin()
+            || same_site(&page, &self.web.recent().await?.public_url)
+        {
+            return Ok(false);
+        }
+        Ok(self.recent_frontends().await?.origins.contains(origin))
     }
 
     /// The link of `invite`, while the page it was created for may still
@@ -293,19 +326,22 @@ impl ActionPages {
         Ok(None)
     }
 
-    /// Refuse `pages` whose sign-in page could not complete a sign-in (see
-    /// [`Self::sign_in_page`]).
+    /// Refuse `pages` with one whose purpose could not be completed there
+    /// (see [`Self::completes_at`]).
     pub async fn check(&self, pages: &ApplicationPages) -> Result<(), PageError> {
-        let Some(page) = pages.url(PagePurpose::SignIn) else {
-            return Ok(());
-        };
-        if same_site(&page, &self.web.in_force().await?.public_url) {
-            return Ok(());
+        for purpose in PagePurpose::ALL {
+            let Some(page) = pages.url(purpose) else {
+                continue;
+            };
+            if !self.completes_at(purpose, &page).await? {
+                return Err(PageError::InvalidSelection {
+                    field: purpose.field(),
+                    reason: "on the site of the installation's public URL, which sets the session \
+                             cookie",
+                });
+            }
         }
-        Err(PageError::InvalidSelection {
-            field: PagePurpose::SignIn.field(),
-            reason: "on the site of the installation's public URL, which sets the session cookie",
-        })
+        Ok(())
     }
 
     /// Read the origins the active applications' pages are open at now, for
@@ -392,6 +428,17 @@ fn own_page_of(pages: &AccountPages, purpose: PagePurpose) -> Option<Url> {
         PagePurpose::PasswordReset => Some(pages.password_reset_page()),
         PagePurpose::MagicLink => Some(pages.magic_link_page()),
         PagePurpose::Return => None,
+    }
+}
+
+/// Whether `purpose` is completed by a response that sets the session cookie.
+fn sets_session(purpose: PagePurpose) -> bool {
+    match purpose {
+        PagePurpose::SignIn | PagePurpose::MagicLink => true,
+        PagePurpose::Registration
+        | PagePurpose::PasswordReset
+        | PagePurpose::Invitation
+        | PagePurpose::Return => false,
     }
 }
 

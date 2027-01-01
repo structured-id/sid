@@ -2460,6 +2460,15 @@ impl AuthService for AuthServiceImpl {
         let client = self
             .page_client(request.metadata(), request.extensions().get())
             .await?;
+        if let (Some(pages), Some(origin)) = (
+            &self.action_pages,
+            sid_infra::authn::ceremony::page_origin(request.metadata()),
+        ) && pages.drops_session(origin).await.map_err(storage_failure)?
+        {
+            return Err(page_refusal(PageError::NotRegistered(
+                PagePurpose::MagicLink,
+            )));
+        }
         self.admit_local_branch(request.metadata(), request.extensions().get())
             .await?;
         let client_ip = self.client_ip(&request)?;

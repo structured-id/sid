@@ -6876,6 +6876,60 @@ async fn test_magic_link_verify_issues_provisional_session() {
     assert!(i64::from(resp.expires_in) <= 15 * 60);
 }
 
+/// A link opened at an application's page on another site than the public URL
+/// is refused unspent, and signs in at a page whose browser keeps the
+/// session. Bug prevented: a link mailed before the public URL moved, spent
+/// for a session cookie the browser drops.
+#[tokio::test]
+async fn test_magic_link_is_not_spent_where_its_session_is_dropped() {
+    use sid_core::models::{Application, ApplicationId, ApplicationPages, PagePurpose, ProjectId};
+    let email = "corp-elsewhere@sid.example.com";
+    let svc = TestServices::with_magic_links(MockStorage::new());
+    account_with_email(&svc, email, sid_core::models::ProfileType::Corporate).await;
+    let now = jiff::Timestamp::now();
+    for frontend in ["https://shop.example.net", "https://shop.example.com"] {
+        let paths = [(PagePurpose::MagicLink, "/link".to_owned())];
+        let app = Application {
+            id: ApplicationId::generate(),
+            project_id: ProjectId::SYSTEM,
+            name: frontend.into(),
+            system: None,
+            operated_by_organization: false,
+            pages: Some(ApplicationPages::register(frontend, paths, None).unwrap()),
+            revision: 0,
+            created_at: now,
+            updated_at: now,
+        };
+        svc.storage
+            .create_application(&app, None, None, AuditEntry::system("test", "pages").into())
+            .await
+            .unwrap();
+    }
+    let (link, token) = sid_authn::magic_link::MagicLinkService::new(
+        svc.storage.clone(),
+        common::test_key_manager(),
+    )
+    .request_magic_link(email, email, common::own_page("verify"))
+    .await
+    .unwrap();
+    let opened_at = async |origin: &'static str| {
+        let mut request = Request::new(VerifyMagicLinkRequest {
+            magic_link_id: common::magic_link(link.session_id),
+            token: token.clone(),
+        });
+        request
+            .metadata_mut()
+            .insert("origin", origin.parse().unwrap());
+        svc.auth.verify_magic_link(request).await
+    };
+
+    let refused = opened_at("https://shop.example.net").await.unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::FailedPrecondition);
+    opened_at("https://shop.example.com")
+        .await
+        .expect("the link is still unspent");
+}
+
 /// A link whose session cannot be read is an error: it once answered as an
 /// unknown link, which also counted a failed attempt against the caller's IP.
 #[tokio::test]

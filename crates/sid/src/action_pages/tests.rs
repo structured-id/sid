@@ -360,6 +360,52 @@ async fn a_sign_in_page_is_on_the_public_urls_site() {
     assert_eq!(replica.sign_in_page(&i.issuer, "shop").await.unwrap(), None);
 }
 
+/// An application's sign-in link ends with a session cookie, so its page is
+/// held to the public URL's site at registration, when a link is asked for
+/// and when it is mailed, while the same frontend's reset page, which ends
+/// with none, stays open. Bug prevented: a mailed link spent at a page whose
+/// browser drops the session.
+#[tokio::test]
+async fn a_sign_in_link_opens_only_where_its_session_is_kept() {
+    let i = installation().await;
+    let paths = [
+        (PagePurpose::MagicLink, "/link"),
+        (PagePurpose::PasswordReset, "/reset"),
+    ];
+    let elsewhere = registered("https://shop.example.net", &paths[..1]);
+    assert!(matches!(
+        i.pages.check(&elsewhere).await,
+        Err(PageError::InvalidSelection {
+            field: "pages.magic_link_path",
+            ..
+        })
+    ));
+    let reset_elsewhere = registered("https://shop.example.net", &paths[1..]);
+    i.pages.check(&reset_elsewhere).await.unwrap();
+
+    i.set_public_url("https://login.example.org").await;
+    let pages = registered("https://shop.example.org", &paths);
+    i.pages.check(&pages).await.unwrap();
+    i.application("shop", Some(pages)).await;
+    let link = async |selection| i.pages.select(PagePurpose::MagicLink, selection).await;
+    let asked = link(i.named("shop")).await.unwrap();
+    let reset = i.reset_page(i.named("shop")).await.unwrap();
+    let admits = async |purpose, page| i.pages.admits(purpose, page).await.unwrap();
+    assert!(admits(PagePurpose::MagicLink, &asked).await);
+
+    i.set_public_url("https://login.example.net").await;
+    assert!(!admits(PagePurpose::MagicLink, &asked).await);
+    assert!(admits(PagePurpose::PasswordReset, &reset).await);
+    assert!(matches!(
+        link(i.named("shop")).await,
+        Err(PageError::NotRegistered(PagePurpose::MagicLink))
+    ));
+    let own = link(i.continued("shop")).await.unwrap();
+    assert_eq!(own.url.host_str(), Some("login.example.net"));
+    assert_eq!(own.registration(), None);
+    i.reset_page(i.named("shop")).await.unwrap();
+}
+
 /// A browser page runs ceremonies here from the public URL or an active
 /// application's registered frontend, by its exact origin.
 #[tokio::test]

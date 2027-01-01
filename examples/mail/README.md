@@ -147,6 +147,13 @@ address, new links open at the new one. Links already sent, and the calls of the
 pages they open, work at the earlier address until you end it. Disabling the
 application's client closes both.
 
+A sign-in page and a page for emailed sign-in links must be on the same site as
+the public URL (`app.example.com` beside `id.example.com`): a browser keeps no
+session cookie from another site. After the public URL moves to another site,
+such links open the installation's page, or the call that names the application
+fails as in the table. Password reset, registration and invitation pages may be
+on any site.
+
 Passkeys work at one address, `SID_RP_ORIGIN`. Sign-in and registration pages
 your application serves at another address offer the password, and link to the
 installation's own page for a passkey when that page is at `SID_RP_ORIGIN`.
