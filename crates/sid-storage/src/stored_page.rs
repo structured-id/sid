@@ -3,9 +3,13 @@
 //! registration as its JSON, a bound page as its URL, application and the
 //! registration of that application it is.
 
-use sid_core::models::{
-    ApplicationId, ApplicationPages, BoundPage, PageRegistrationId, RequestedFor,
-};
+#[cfg(any(
+    feature = "storage-sqlite",
+    feature = "storage-coordinode",
+    feature = "storage-coordinode-network"
+))]
+use sid_core::models::ApplicationPages;
+use sid_core::models::{ApplicationId, BoundPage, PageRegistrationId, RequestedFor};
 use sid_core::{Error as SidError, Result as SidResult};
 use uuid::Uuid;
 

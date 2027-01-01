@@ -1,14 +1,16 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! [`CeremonyStateStore`] scenarios: state is taken once across concurrent
 //! callers, expires on the store's clock at use, is replaced only from what
-//! was read, and a key is admitted once while its admission lives.
+//! was read, and a key is admitted once while its admission lives. A store
+//! keeping durable work beside its states ([`WorkStore`]) commits a state
+//! with the work it owes, or neither.
 
 use std::time::Duration;
 
-use sid_core::models::CeremonyKey;
+use sid_core::models::{CeremonyKey, NewWork, WorkKind};
 use uuid::Uuid;
 
-use crate::CeremonyStateStore;
+use crate::{CeremonyStateStore, WorkStore};
 
 const LONG: Duration = Duration::from_secs(300);
 const SHORT: Duration = Duration::from_millis(1500);
@@ -19,6 +21,90 @@ fn namespace() -> String {
 
 fn key() -> CeremonyKey<'static> {
     Uuid::now_v7().into()
+}
+
+/// Work of a kind no other scenario owes, carrying `payload`.
+fn owed(payload: &[u8]) -> NewWork {
+    let kind = format!("test.ceremony_owing.{}", Uuid::now_v7().simple());
+    NewWork::new(WorkKind::new(&kind).unwrap(), payload.to_vec())
+}
+
+/// A state stored with the work it owes commits both; `works` is the durable
+/// work of the same store.
+pub async fn a_state_commits_with_its_owed_work(
+    states: &dyn CeremonyStateStore,
+    works: &dyn WorkStore,
+) {
+    let (ns, key, work) = (namespace(), key(), owed(b"mail"));
+    states
+        .put_ceremony_state_owing(&ns, &key, b"state", LONG, &work)
+        .await
+        .unwrap();
+    assert_eq!(
+        states.read_ceremony_state(&ns, &key).await.unwrap(),
+        Some(b"state".to_vec())
+    );
+    assert!(works.get_work(work.id).await.unwrap().is_some());
+}
+
+/// A replacement commits with its owed work; one from a state no longer
+/// held stores neither.
+pub async fn a_replacement_commits_with_its_owed_work(
+    states: &dyn CeremonyStateStore,
+    works: &dyn WorkStore,
+) {
+    let (ns, key) = (namespace(), key());
+    states
+        .put_ceremony_state(&ns, &key, b"first", LONG)
+        .await
+        .unwrap();
+    let (stale, work) = (owed(b""), owed(b"mail"));
+    assert!(
+        !states
+            .replace_ceremony_state_owing(&ns, &key, b"other", b"second", LONG, &stale)
+            .await
+            .unwrap()
+    );
+    assert!(works.get_work(stale.id).await.unwrap().is_none());
+    assert!(
+        states
+            .replace_ceremony_state_owing(&ns, &key, b"first", b"second", LONG, &work)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        states.read_ceremony_state(&ns, &key).await.unwrap(),
+        Some(b"second".to_vec())
+    );
+    assert!(works.get_work(work.id).await.unwrap().is_some());
+}
+
+/// Of two concurrent replacements of one state exactly one commits, with
+/// its own work: the other owes nothing.
+pub async fn concurrent_replacements_owe_once(
+    states: &dyn CeremonyStateStore,
+    works: &dyn WorkStore,
+) {
+    let (ns, key) = (namespace(), key());
+    states
+        .put_ceremony_state(&ns, &key, b"first", LONG)
+        .await
+        .unwrap();
+    let (a, b) = (owed(b"a"), owed(b"b"));
+    let (ra, rb) = futures::future::join(
+        states.replace_ceremony_state_owing(&ns, &key, b"first", b"a", LONG, &a),
+        states.replace_ceremony_state_owing(&ns, &key, b"first", b"b", LONG, &b),
+    )
+    .await;
+    let (ra, rb) = (ra.unwrap(), rb.unwrap());
+    assert!(ra ^ rb, "first: {ra}, second: {rb}");
+    let (winner, loser) = if ra { (&a, &b) } else { (&b, &a) };
+    assert_eq!(
+        states.read_ceremony_state(&ns, &key).await.unwrap(),
+        Some(winner.payload.clone())
+    );
+    assert!(works.get_work(winner.id).await.unwrap().is_some());
+    assert!(works.get_work(loser.id).await.unwrap().is_none());
 }
 
 /// Distinct keys of every kind, some sharing their characters or bytes: one
