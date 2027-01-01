@@ -7,7 +7,7 @@
 use crate::common;
 
 use common::mock_storage::MockStorage;
-use common::{issue_admin_token, issue_token, test_jwt, test_key_manager, test_revocation};
+use common::{issue_admin_token, issue_token, test_jwt, test_revocation};
 use sid::site::{Site, SiteBuild};
 use sid_core::models::{AuditEntry, Organization, Profile, ProfileId, ProfileType, Session};
 use sid_plugin::StorageBackend;
@@ -65,7 +65,7 @@ async fn services(admin_contact: Option<&str>) -> Services {
         storage.clone(),
         test_jwt().shared_verifier(),
         test_revocation(),
-        test_key_manager(),
+        common::test_mail_settings(storage.clone()),
         settings,
     );
     Services {

@@ -489,6 +489,7 @@ async fn new_invites_take_the_stored_defaults() {
         &admin,
         sid_proto::sid::v1::admin::CreateInviteRequest {
             unlimited_uses: true,
+            application_id: None,
             ..Default::default()
         },
     )
@@ -501,6 +502,7 @@ async fn new_invites_take_the_stored_defaults() {
         &admin,
         sid_proto::sid::v1::admin::CreateInviteRequest {
             unlimited_uses: true,
+            application_id: None,
             max_uses: 3,
             ..Default::default()
         },

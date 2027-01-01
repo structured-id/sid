@@ -2,8 +2,8 @@
 //! Applications, their protected-resource role and client-to-resource access.
 
 use sid_core::models::{
-    Application, ApplicationId, IssuerId, MutationContext, OAuth2Client, ProjectId,
-    ProtectedResource, ResourceAccess, ResourceId, ResourceIndicator, ResourceState,
+    Application, ApplicationId, ApplicationPages, IssuerId, MutationContext, OAuth2Client,
+    ProjectId, ProtectedResource, ResourceAccess, ResourceId, ResourceIndicator, ResourceState,
     SystemIntegration,
 };
 use sid_core::{Error as SidError, Result as SidResult};
@@ -54,8 +54,8 @@ impl PostgresBackend {
         sqlx::query(
             "INSERT INTO applications
                  (id, project_id, name, revision, created_at, updated_at, system_integration,
-                  operated_by_organization)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+                  operated_by_organization, pages, frontend_origin)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
         )
         .bind(app.id)
         .bind(app.project_id)
@@ -65,6 +65,8 @@ impl PostgresBackend {
         .bind(app.updated_at.pg())
         .bind(app.system.map(SystemIntegration::as_str))
         .bind(app.operated_by_organization)
+        .bind(app.pages.as_ref().map(sqlx::types::Json))
+        .bind(app.pages.as_ref().map(ApplicationPages::origin))
         .execute(&mut **tx)
         .await
         .map_err(|e| insert_error("application", e))?;
@@ -156,6 +158,22 @@ impl PostgresBackend {
         .transpose()
     }
 
+    pub(super) async fn applications_of_frontend_impl(
+        &self,
+        origin: &str,
+    ) -> SidResult<Vec<Application>> {
+        sqlx::query_as::<_, ApplicationRow>(
+            "SELECT * FROM applications WHERE frontend_origin = $1 ORDER BY id",
+        )
+        .bind(origin)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(failed("applications of a frontend"))?
+        .into_iter()
+        .map(ApplicationRow::into_domain)
+        .collect()
+    }
+
     pub(super) async fn list_applications_by_project_impl(
         &self,
         project_id: ProjectId,
@@ -185,7 +203,8 @@ impl PostgresBackend {
         let mut tx = self.begin().await?;
         let written = sqlx::query(
             "UPDATE applications SET name = $2, updated_at = $3,
-                 operated_by_organization = $7, revision = revision + 1
+                 operated_by_organization = $7, pages = $8, frontend_origin = $9,
+                 revision = revision + 1
              WHERE id = $1 AND revision = $4 AND project_id = $5 AND created_at = $6",
         )
         .bind(app.id)
@@ -195,6 +214,8 @@ impl PostgresBackend {
         .bind(app.project_id)
         .bind(app.created_at.pg())
         .bind(app.operated_by_organization)
+        .bind(app.pages.as_ref().map(sqlx::types::Json))
+        .bind(app.pages.as_ref().map(ApplicationPages::origin))
         .execute(&mut *tx)
         .await
         .map_err(failed("update application"))?

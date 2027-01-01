@@ -25,8 +25,8 @@ use sid_core::Error as SidError;
 use sid_core::models::principal::PrincipalType;
 use sid_core::models::{
     AuditEntry, Credential, CredentialFence, CredentialId, CredentialType, HistoryCommit,
-    MutationContext, PasswordResetSession, ProfileId, ResetSessionId, ResetSessionStatus,
-    SessionEnd,
+    MutationContext, PagePurpose, PasswordResetSession, ProfileId, ResetSessionId,
+    ResetSessionStatus, SessionEnd,
 };
 use sid_plugin::StoredCredential;
 use sid_plugin::storage::StorageBackend;
@@ -39,6 +39,8 @@ use sid_proto::sid::v1::{
 };
 use tracing::{info, warn};
 
+use crate::action_pages::{ActionPages, PageError, Selection};
+use crate::email_provider::MailSettings;
 use crate::password_operation::{Finish, OperationPurpose, PasswordOperations};
 use crate::sign_in::{AttemptContext, FirstFactorSignedIn, LoginMethod, SignIn, SignInError};
 use crate::wire::{FieldError, wire_id};
@@ -60,10 +62,13 @@ pub enum PasswordError {
     /// The current password did not prove, or the reset's account is gone.
     #[error("authentication failed")]
     AuthenticationFailed,
-    /// The installation cannot serve this at all: `password_reset` without
-    /// a page a link opens, `email_provider` without mail to send it.
+    /// The installation cannot serve this at all: `password_reset` where it
+    /// resets no passwords, `email_provider` without mail to send the link.
     #[error("{0} is not configured")]
     NotConfigured(&'static str),
+    /// No page opens the link a request asks for.
+    #[error(transparent)]
+    Page(#[from] PageError),
     /// The reset is unknown, expired or completed meanwhile; it starts again
     /// from the email.
     #[error("the password reset expired")]
@@ -548,6 +553,24 @@ fn reset_requested() -> RequestPasswordResetResponse {
     }
 }
 
+/// What starting a reset needs beyond the passwords themselves: its session,
+/// the page its link opens, and the mail that carries it.
+pub struct ResetLinks {
+    pub sessions: Arc<PasswordResetService>,
+    pub pages: Arc<ActionPages>,
+    pub mail: MailSettings,
+}
+
+/// A completed reset.
+pub struct ResetCompleted {
+    /// The session it signed in; `None` when the user signs in with the new
+    /// password.
+    pub signed_in: Option<SignedIn>,
+    /// Where the application the reset was requested for takes the user
+    /// back, when it registers such a page.
+    pub return_url: Option<url::Url>,
+}
+
 /// The reset of a forgotten password: a link mailed to the account's login
 /// mailbox, verified once, then a new password under the reset's own
 /// operation, which ends every session and signs the account in when the
@@ -556,9 +579,8 @@ pub struct PasswordResets<'a> {
     passwords: Passwords<'a>,
     /// The organization's login requirements a reset's sign-in passes.
     login_policy: &'a dyn LoginPolicySource,
-    /// The reset sessions and the mail delivering their links; `None` where
-    /// no page opens a link.
-    resets: Option<&'a PasswordResetService>,
+    /// `None` where this installation resets no passwords.
+    links: Option<&'a ResetLinks>,
 }
 
 impl<'a> PasswordResets<'a> {
@@ -566,12 +588,12 @@ impl<'a> PasswordResets<'a> {
         sign_in: &'a SignIn,
         operations: &'a PasswordOperations,
         login_policy: &'a dyn LoginPolicySource,
-        resets: Option<&'a PasswordResetService>,
+        links: Option<&'a ResetLinks>,
     ) -> Self {
         Self {
             passwords: Passwords::new(sign_in, operations, login_policy),
             login_policy,
-            resets,
+            links,
         }
     }
 
@@ -580,23 +602,29 @@ impl<'a> PasswordResets<'a> {
     }
 
     /// Start a reset for the account `principal` names, mailing its link to
-    /// the account's login mailbox. Refused alike for every address when the
-    /// installation cannot reset at all; otherwise the answer is the same
-    /// whether a reset started or not.
+    /// the account's login mailbox; the link opens the page `selection`
+    /// chooses. Refused alike for every address when that page or
+    /// mail is missing; otherwise the answer is the same whether a reset
+    /// started or not.
     pub async fn request(
         &self,
         principal: &str,
+        selection: Option<Selection<'_>>,
     ) -> Result<RequestPasswordResetResponse, PasswordError> {
         // Refused alike for every address, before any lookup: without the
         // page a link opens, or a provider to mail it, a reset could never
         // reach anyone.
-        let resets = self
-            .resets
+        let links = self
+            .links
             .ok_or(PasswordError::NotConfigured("password_reset"))?;
-        let storage = self.sign_in().storage();
-        if storage.get_email_provider_config().await?.is_none() {
+        let page = links
+            .pages
+            .select(PagePurpose::PasswordReset, selection)
+            .await?;
+        if !links.mail.configured().await? {
             return Err(PasswordError::NotConfigured("email_provider"));
         }
+        let storage = self.sign_in().storage();
 
         // A reset link goes to an email assignment's stored mailbox, so it is
         // requested by an email address, under its normalized key.
@@ -642,7 +670,11 @@ impl<'a> PasswordResets<'a> {
         // token leaves this service only inside that mail. A failure answers
         // like an unknown address: an error only for held addresses would
         // tell which accounts exist.
-        match resets.request(profile.id, &address, &destination).await {
+        match links
+            .sessions
+            .request(profile.id, &address, &destination, page)
+            .await
+        {
             Ok(session) => info!(reset_session = %session, "password reset requested"),
             Err(e) => tracing::error!(error = %e, "reset session not stored; no reset started"),
         }
@@ -750,7 +782,7 @@ impl<'a> PasswordResets<'a> {
     /// the account ends. The account is signed in to `client` only when the
     /// password alone protects it and its login requirements admit the
     /// sign-in; `None` says the password is replaced and the client signs in.
-    /// A retry of a completed reset gets no session either.
+    /// A retry of a completed reset gets no session either, nor the way back.
     pub async fn complete(
         &self,
         zkpp: Arc<ZkppOpaqueServer>,
@@ -758,7 +790,7 @@ impl<'a> PasswordResets<'a> {
         client_ip: Option<std::net::IpAddr>,
         user_agent: Option<&str>,
         request: CompletePasswordResetRequest,
-    ) -> Result<Option<SignedIn>, PasswordError> {
+    ) -> Result<ResetCompleted, PasswordError> {
         let id = sid_authn::password_operation::operation_id(request.operation_id.as_ref())?;
         let mut reset = None;
         let done = match self
@@ -781,7 +813,12 @@ impl<'a> PasswordResets<'a> {
             .await
             .map_err(StepError::refusal)?
         {
-            Finish::Completed(_) => return Ok(None),
+            Finish::Completed(_) => {
+                return Ok(ResetCompleted {
+                    signed_in: None,
+                    return_url: None,
+                });
+            }
             Finish::Ready(done) => *done,
         };
         let reset = reset.ok_or(PasswordOperationError::NotPending)?;
@@ -845,19 +882,34 @@ impl<'a> PasswordResets<'a> {
         // The password is replaced and the reset is done, whatever follows:
         // the sign-in after it is optional. A refusal of it is a decision,
         // and a failure to make it is reported as one, never as the reset's.
-        match self
+        let signed_in = self
             .sign_in_after_reset(profile_id, &new_password, (client, client_ip, user_agent))
             .await
-        {
-            Ok(signed_in) => Ok(signed_in),
-            Err(failed) => {
+            .unwrap_or_else(|failed| {
                 warn!(
                     "Password reset completed for profile {}; its sign-in could not be made: {}",
                     profile_id, failed
                 );
-                Ok(None)
-            }
-        }
+                None
+            });
+        Ok(ResetCompleted {
+            signed_in,
+            return_url: self.return_url(&session).await,
+        })
+    }
+
+    /// Where the user goes back to after the completed reset `session`; a
+    /// page that cannot be read now is left out, as the reset is done.
+    async fn return_url(&self, session: &PasswordResetSession) -> Option<url::Url> {
+        let application = session.page.application()?;
+        self.links?
+            .pages
+            .registered(PagePurpose::Return, application)
+            .await
+            .unwrap_or_else(|e| {
+                warn!("the application's return page not read: {e}");
+                None
+            })
     }
 
     /// The sign-in a completed reset of `profile_id` gives `client` with

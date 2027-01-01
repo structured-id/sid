@@ -196,6 +196,7 @@ async fn an_administrator_states_who_operates_an_application() {
                 resource: None,
                 org_id: None,
                 operated_by_organization: true,
+                pages: None,
             },
         )
         .await
@@ -211,6 +212,7 @@ async fn an_administrator_states_who_operates_an_application() {
             id: created.id.clone(),
             name: name.map(Into::into),
             operated_by_organization: operated,
+            ..Default::default()
         };
         let (projects, admin, storage) = (&projects, &admin, &storage);
         async move {
@@ -244,6 +246,7 @@ async fn an_administrator_states_who_operates_an_application() {
         id: ApplicationId::generate(),
         system: Some(model::SystemIntegration::Account),
         operated_by_organization: true,
+        pages: None,
         ..storage.get_application(id).await.unwrap().unwrap()
     };
     storage
@@ -263,6 +266,7 @@ async fn an_administrator_states_who_operates_an_application() {
                 id: Some(system.id.into()),
                 name: None,
                 operated_by_organization: Some(false),
+                ..Default::default()
             },
         )
         .await;
@@ -297,6 +301,7 @@ async fn a_client_agrees_only_an_algorithm_its_issuer_signs() {
                     operation(storage.as_ref(), name).await,
                     CreateApplicationRequest {
                         operated_by_organization: false,
+                        pages: None,
                         project_id: project,
                         name: name.into(),
                         client: Some(web_client(algorithm)),
@@ -346,6 +351,7 @@ async fn a_client_agrees_only_an_algorithm_its_issuer_signs() {
                 resource: None,
                 org_id: None,
                 operated_by_organization: false,
+                pages: None,
             },
         )
         .await;
@@ -389,6 +395,7 @@ async fn a_client_agrees_only_an_algorithm_its_issuer_signs() {
             operation(storage.as_ref(), "default").await,
             CreateApplicationRequest {
                 operated_by_organization: false,
+                pages: None,
                 project_id: project,
                 name: "default".into(),
                 client: Some(web_client(Alg::Unspecified)),

@@ -40,6 +40,7 @@ fn make_test_invite() -> Invite {
         use_count: 0,
         expires_at: None,
         active: true,
+        page: None,
         created_at: Timestamp::now(),
     }
 }

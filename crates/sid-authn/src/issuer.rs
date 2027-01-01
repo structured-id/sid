@@ -414,6 +414,7 @@ pub async fn ensure_issuer_resource(
         system: None,
         // The installation serves it itself.
         operated_by_organization: true,
+        pages: None,
         revision: 0,
         created_at: now,
         updated_at: now,

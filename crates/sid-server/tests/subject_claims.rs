@@ -124,7 +124,7 @@ async fn a_moved_sign_in_address_keeps_the_applications_account() {
         svc.mock_storage.clone(),
         common::test_jwt().shared_verifier(),
         common::test_revocation(),
-        common::test_key_manager(),
+        common::test_mail_settings(svc.mock_storage.clone()),
         common::test_web_settings(svc.mock_storage.clone()),
     );
     let mut moving = Request::new(UpdateInstallationAddressesRequest {

@@ -1,0 +1,337 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! Which page a sign-in, an emailed link or an invite opens: the one the
+//! application it is for registered, else the installation's own. The page
+//! is bound when the operation is requested and only checked afterwards, so
+//! a later change never moves a proof to another page. Nothing of a request
+//! but the application it names selects one: no Host, no URL, no redirect
+//! URI.
+
+use std::sync::Arc;
+
+use sid_authn::browser_session::same_site;
+use sid_authn::system_integration::AccountPages;
+use sid_core::Error as SidError;
+use sid_core::models::{
+    Application, ApplicationId, ApplicationPages, BoundPage, Invite, OidcIssuer, PagePurpose,
+};
+use sid_plugin::storage::StorageBackend;
+use url::Url;
+
+use crate::web_settings::WebSettingsAdmin;
+
+/// Why no page is chosen. Decided by the request and the registration alone,
+/// before any account is looked up.
+#[derive(Debug, thiserror::Error)]
+pub enum PageError {
+    /// The named application, or the installation when none is named, serves
+    /// no page for this.
+    #[error("no {} page is registered", .0.name())]
+    NotRegistered(PagePurpose),
+    /// The request's selection names nothing usable here.
+    #[error("{field}: {reason}")]
+    InvalidSelection {
+        field: &'static str,
+        reason: &'static str,
+    },
+    #[error("application {0} not found")]
+    ApplicationNotFound(ApplicationId),
+    #[error("store: {0}")]
+    Store(#[from] SidError),
+}
+
+/// The installation's own account pages.
+#[derive(Debug, Clone)]
+pub enum OwnPages {
+    /// At the path `mount` of the public URL in force: a changed public URL
+    /// moves them.
+    Installation { mount: String },
+    /// Where the deployment's configuration places them.
+    Placed(AccountPages),
+}
+
+/// The application a request selects, whose page it opens; a request that
+/// names none opens the installation's own.
+#[derive(Debug, Clone, Copy)]
+pub struct Selection<'a> {
+    /// The issuer the request was made to, which serves the client.
+    pub issuer: &'a OidcIssuer,
+    /// The client the request names as the one whose page it wants; empty
+    /// for none.
+    pub client_id: &'a str,
+    /// The client of the authorization request the user is signing in for,
+    /// verified at the issuer.
+    pub continued: Option<&'a str>,
+}
+
+/// The action pages of one installation.
+pub struct ActionPages {
+    storage: Arc<dyn StorageBackend>,
+    web: Arc<WebSettingsAdmin>,
+    own: Option<OwnPages>,
+}
+
+impl ActionPages {
+    /// `own` is `None` where the installation serves no account pages, or
+    /// none that may open an emailed link.
+    pub fn new(
+        storage: Arc<dyn StorageBackend>,
+        web: Arc<WebSettingsAdmin>,
+        own: Option<OwnPages>,
+    ) -> Self {
+        Self { storage, web, own }
+    }
+
+    /// The installation's own page for `purpose` now.
+    async fn own_page(&self, purpose: PagePurpose) -> Result<Option<Url>, SidError> {
+        Ok(match &self.own {
+            None => None,
+            Some(OwnPages::Placed(pages)) => own_page_of(pages, purpose),
+            Some(OwnPages::Installation { mount }) => {
+                let public = self.web.in_force().await?.public_url;
+                own_page_of(&mounted(&public, mount)?, purpose)
+            }
+        })
+    }
+
+    /// The application of the active client `client_id` of `issuer`.
+    async fn application_of_client(
+        &self,
+        issuer: &OidcIssuer,
+        client_id: &str,
+    ) -> Result<Option<Application>, SidError> {
+        let Some(client) = self.storage.get_oauth2_client(client_id).await? else {
+            return Ok(None);
+        };
+        if !client.active || !issuer.serves(client.org_id) {
+            return Ok(None);
+        }
+        self.storage.get_application(client.application_id).await
+    }
+
+    /// The page a requested operation opens. A client named outright must
+    /// serve the page itself; the application of a continued authorization
+    /// request receives it when it registers one, and the installation's own
+    /// page does otherwise.
+    pub async fn select(
+        &self,
+        purpose: PagePurpose,
+        selection: Option<Selection<'_>>,
+    ) -> Result<BoundPage, PageError> {
+        let Some(selection) = selection else {
+            let own = self.own_page(purpose).await?;
+            return own
+                .map(BoundPage::own)
+                .ok_or(PageError::NotRegistered(purpose));
+        };
+        let issuer = selection.issuer;
+        if !selection.client_id.is_empty() {
+            if selection
+                .continued
+                .is_some_and(|client_id| client_id != selection.client_id)
+            {
+                return Err(PageError::InvalidSelection {
+                    field: "continuation",
+                    reason: "of another client than client_id",
+                });
+            }
+            let app = self
+                .application_of_client(issuer, selection.client_id)
+                .await?
+                .ok_or(PageError::InvalidSelection {
+                    field: "client_id",
+                    reason: "no active client of this issuer",
+                })?;
+            return bound(&app, purpose).ok_or(PageError::NotRegistered(purpose));
+        }
+        let continued = match selection.continued {
+            // Verified when the request was read; a client or application
+            // gone since is a lost choice, not the absence of one.
+            Some(client_id) => Some(self.application_of_client(issuer, client_id).await?.ok_or(
+                PageError::InvalidSelection {
+                    field: "continuation",
+                    reason: "its client is no longer active at this issuer",
+                },
+            )?),
+            None => None,
+        };
+        if let Some(page) = continued.as_ref().and_then(|app| bound(app, purpose)) {
+            return Ok(page);
+        }
+        let own = self
+            .own_page(purpose)
+            .await?
+            .ok_or(PageError::NotRegistered(purpose))?;
+        Ok(match continued {
+            Some(app) => BoundPage::own_for(own, app.id),
+            None => BoundPage::own(own),
+        })
+    }
+
+    /// The page an invite to `application` opens, or to the installation
+    /// itself without one: `None` then where it serves no account pages and
+    /// the invite is its code.
+    pub async fn for_invite(
+        &self,
+        application: Option<ApplicationId>,
+    ) -> Result<Option<BoundPage>, PageError> {
+        let purpose = PagePurpose::Invitation;
+        let Some(id) = application else {
+            return Ok(self.own_page(purpose).await?.map(BoundPage::own));
+        };
+        let app = self
+            .usable_application(id)
+            .await?
+            .ok_or(PageError::ApplicationNotFound(id))?;
+        bound(&app, purpose)
+            .map(Some)
+            .ok_or(PageError::NotRegistered(purpose))
+    }
+
+    /// The application `id`, unless its client was disabled.
+    async fn usable_application(&self, id: ApplicationId) -> Result<Option<Application>, SidError> {
+        let Some(app) = self.storage.get_application(id).await? else {
+            return Ok(None);
+        };
+        let client = self.storage.oauth2_client_of_application(id).await?;
+        Ok(client.is_none_or(|c| c.active).then_some(app))
+    }
+
+    /// Whether a link bound to `page` when it was requested may still go
+    /// there. An installation's own page is open while the installation is
+    /// configured to be there or at its issuer's own address, which it
+    /// always serves.
+    pub async fn admits(&self, purpose: PagePurpose, page: &BoundPage) -> Result<bool, SidError> {
+        let Some((application, registration)) = page
+            .requested_for
+            .and_then(|of| Some((of.application, of.registration?)))
+        else {
+            if self.own_page(purpose).await?.as_ref() == Some(&page.url) {
+                return Ok(true);
+            }
+            let Some(OwnPages::Installation { mount }) = &self.own else {
+                return Ok(false);
+            };
+            let at_issuer = own_page_of(&mounted(self.web.own_url(), mount)?, purpose);
+            return Ok(at_issuer.as_ref() == Some(&page.url));
+        };
+        Ok(self
+            .usable_application(application)
+            .await?
+            .and_then(|app| app.pages)
+            .is_some_and(|pages| pages.admits(purpose, registration)))
+    }
+
+    /// The link of `invite`, while the page it was created for may still
+    /// receive it.
+    pub async fn invite_link(&self, invite: &Invite) -> Result<Option<Url>, SidError> {
+        let Some(page) = &invite.page else {
+            return Ok(None);
+        };
+        let open = self.admits(PagePurpose::Invitation, page).await?;
+        Ok(open.then(|| invite.link()).flatten())
+    }
+
+    /// The page of `application` for `purpose` it registers now: where a
+    /// user returns after an issuer's own action, or registers.
+    pub async fn registered(
+        &self,
+        purpose: PagePurpose,
+        application: ApplicationId,
+    ) -> Result<Option<Url>, SidError> {
+        Ok(self
+            .usable_application(application)
+            .await?
+            .and_then(|app| app.pages)
+            .and_then(|pages| pages.url(purpose)))
+    }
+
+    /// The sign-in page the application of `issuer`'s client `client_id`
+    /// serves itself: only on the site of the host whose ceremony endpoint
+    /// sets the session cookie, as a browser keeps no cookie a cross-site
+    /// response sets (RFC 6265bis §5.7). That host is the public one,
+    /// whatever the issuer is named.
+    pub async fn sign_in_page(
+        &self,
+        issuer: &OidcIssuer,
+        client_id: &str,
+    ) -> Result<Option<Url>, SidError> {
+        let Some(app) = self.application_of_client(issuer, client_id).await? else {
+            return Ok(None);
+        };
+        let Some(page) = app.pages.as_ref().and_then(|p| p.url(PagePurpose::SignIn)) else {
+            return Ok(None);
+        };
+        if same_site(&page, &self.web.recent().await?.public_url) {
+            return Ok(Some(page));
+        }
+        // Accepted when it was registered; the public URL moved since.
+        tracing::warn!(
+            application = %app.id,
+            "the application's sign-in page is on another site than the public URL: the \
+             installation's own is used"
+        );
+        Ok(None)
+    }
+
+    /// Refuse `pages` whose sign-in page could not complete a sign-in (see
+    /// [`Self::sign_in_page`]).
+    pub async fn check(&self, pages: &ApplicationPages) -> Result<(), PageError> {
+        let Some(page) = pages.url(PagePurpose::SignIn) else {
+            return Ok(());
+        };
+        if same_site(&page, &self.web.in_force().await?.public_url) {
+            return Ok(());
+        }
+        Err(PageError::InvalidSelection {
+            field: PagePurpose::SignIn.field(),
+            reason: "on the site of the installation's public URL, which sets the session cookie",
+        })
+    }
+
+    /// Whether `origin`, as a browser sends it, is one a page of this
+    /// installation is served at: its public URL, or the frontend of an
+    /// application.
+    pub async fn serves(&self, origin: &str) -> Result<bool, SidError> {
+        if matches!(self.own, Some(OwnPages::Installation { .. })) {
+            let public = &self.web.recent().await?.public_url;
+            if public.origin().ascii_serialization() == origin {
+                return Ok(true);
+            }
+        }
+        for app in self.storage.applications_of_frontend(origin).await? {
+            let client = self.storage.oauth2_client_of_application(app.id).await?;
+            if client.is_none_or(|c| c.active) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
+/// The account pages at `mount` of `public`.
+fn mounted(public: &Url, mount: &str) -> Result<AccountPages, SidError> {
+    let mut url = public.clone();
+    url.set_path(mount);
+    AccountPages::new(url.as_str())
+        .map_err(|e| SidError::InvalidState(format!("the account pages' address: {e}")))
+}
+
+/// The page of `pages` for `purpose`; an installation's own action returns
+/// nowhere.
+fn own_page_of(pages: &AccountPages, purpose: PagePurpose) -> Option<Url> {
+    match purpose {
+        PagePurpose::SignIn => Some(pages.sign_in_page()),
+        PagePurpose::Registration | PagePurpose::Invitation => Some(pages.registration_page()),
+        PagePurpose::PasswordReset => Some(pages.password_reset_page()),
+        PagePurpose::MagicLink => Some(pages.magic_link_page()),
+        PagePurpose::Return => None,
+    }
+}
+
+/// `app`'s page for `purpose`, bound to it.
+fn bound(app: &Application, purpose: PagePurpose) -> Option<BoundPage> {
+    app.pages.as_ref()?.bind(purpose, app.id)
+}
+
+#[cfg(test)]
+mod tests;

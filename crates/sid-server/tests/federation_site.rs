@@ -387,6 +387,7 @@ async fn a_revoked_site_starts_no_authorization() {
         name: "Site B".into(),
         system: None,
         operated_by_organization: false,
+        pages: None,
         revision: 0,
         created_at: now,
         updated_at: now,

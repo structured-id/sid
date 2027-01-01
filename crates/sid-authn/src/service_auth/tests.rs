@@ -88,6 +88,7 @@ async fn fixture() -> Fixture {
         name: "Orders PDP".into(),
         system: None,
         operated_by_organization: false,
+        pages: None,
         revision: 0,
         created_at: now,
         updated_at: now,

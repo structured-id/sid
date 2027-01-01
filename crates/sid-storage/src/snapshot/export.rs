@@ -401,6 +401,11 @@ pub async fn export(store: Store<'_>, rules: &dyn SnapshotRules) -> Result<Snaps
     snapshot.administrative_work = backend.administrative_work().await?;
     snapshot.login_settings = backend.login_settings().await?;
     snapshot.web_settings = backend.web_settings().await?;
+    snapshot.email_provider = backend
+        .get_email_provider_config()
+        .await?
+        .as_ref()
+        .map(sid_core::models::SealedEmailProvider::of);
     snapshot.site_enrollment = backend.site_enrollment().await?;
     snapshot.login_policy_epoch = backend.export_login_policy_epoch().await?;
     snapshot.platform_cas = backend.export_platform_cas().await?;

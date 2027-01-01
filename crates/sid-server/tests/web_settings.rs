@@ -8,7 +8,7 @@
 use crate::common;
 
 use common::mock_storage::MockStorage;
-use common::{issue_admin_token, issue_token, test_jwt, test_key_manager, test_revocation};
+use common::{issue_admin_token, issue_token, test_jwt, test_revocation};
 use sid_core::models::{BrowserSecretHash, Profile, ProfileId, Session};
 use sid_infra::grpc_error::extract_error_info;
 use sid_plugin::{GrantStore, StorageBackend};
@@ -27,7 +27,7 @@ fn services() -> (RealmServiceImpl, Arc<MockStorage>) {
         storage.clone(),
         test_jwt().shared_verifier(),
         test_revocation(),
-        test_key_manager(),
+        common::test_mail_settings(storage.clone()),
         common::test_web_settings(storage.clone()),
     );
     (svc, storage)
@@ -341,7 +341,7 @@ async fn the_settings_snapshot_follows_changes() {
         storage.clone(),
         test_jwt().shared_verifier(),
         test_revocation(),
-        test_key_manager(),
+        common::test_mail_settings(storage.clone()),
         web.clone(),
     );
     assert!(web.last().is_none());
@@ -406,7 +406,7 @@ async fn cors_admits_the_console_on_a_sibling_host() {
         storage.clone(),
         test_jwt().shared_verifier(),
         test_revocation(),
-        test_key_manager(),
+        common::test_mail_settings(storage.clone()),
         web.clone(),
     );
     let cors = sid_server::serve::ConsoleOrigin(web.clone());
@@ -442,7 +442,7 @@ async fn the_browser_session_admits_only_the_installations_own_origins() {
         storage.clone(),
         test_jwt().shared_verifier(),
         test_revocation(),
-        test_key_manager(),
+        common::test_mail_settings(storage.clone()),
         web.clone(),
     );
     let pages = sid_server::serve::InstallationPages(web.clone());

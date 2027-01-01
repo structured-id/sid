@@ -50,6 +50,13 @@ impl ProjectServiceImpl {
         }
     }
 
+    /// Check registered action pages against the placement `pages` knows.
+    #[must_use]
+    pub fn with_action_pages(mut self, pages: Arc<sid::action_pages::ActionPages>) -> Self {
+        self.projects = self.projects.with_action_pages(pages);
+        self
+    }
+
     /// The authenticated administrator making the call. Checked here, before
     /// the operation context, so a caller without the right learns that
     /// first; each operation checks it again for every other entry point.

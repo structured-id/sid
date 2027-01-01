@@ -64,6 +64,36 @@ pub(crate) fn web_client() -> sid_core::models::OAuth2Client {
     }
 }
 
+/// The action pages of an installation at `https://id.sid.example.com`, its
+/// own account pages under `/account/` of its public URL.
+pub(crate) fn action_pages(
+    storage: Arc<dyn StorageBackend>,
+) -> Arc<crate::action_pages::ActionPages> {
+    let own = url::Url::parse("https://id.sid.example.com/").unwrap();
+    let web = crate::web_settings::WebSettingsAdmin::new(storage.clone(), &own);
+    Arc::new(crate::action_pages::ActionPages::new(
+        storage,
+        Arc::new(web),
+        Some(crate::action_pages::OwnPages::Installation {
+            mount: "/account/".to_owned(),
+        }),
+    ))
+}
+
+/// The installation's base issuer, which serves the clients of its own
+/// organization.
+pub(crate) async fn base_issuer(storage: &dyn StorageBackend) -> sid_core::models::OidcIssuer {
+    let org = sid_authn::instance_org::ensure(storage).await.unwrap();
+    sid_authn::issuer::ensure_local_issuer(
+        storage,
+        keys().as_ref(),
+        &url::Url::parse("https://id.sid.example.com").unwrap(),
+        org.id,
+    )
+    .await
+    .unwrap()
+}
+
 pub(crate) async fn storage() -> Arc<sid_storage::sqlite::SqliteBackend> {
     Arc::new(
         sid_storage::sqlite::SqliteBackend::new_in_memory()

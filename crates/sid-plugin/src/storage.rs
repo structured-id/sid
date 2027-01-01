@@ -937,6 +937,13 @@ pub trait StorageBackend:
         kind: sid_core::models::SystemIntegration,
     ) -> Result<Option<sid_core::models::Application>>;
 
+    /// The applications whose registered frontend is at `origin`, compared
+    /// whole as [`sid_core::models::ApplicationPages::origin`] writes it.
+    async fn applications_of_frontend(
+        &self,
+        origin: &str,
+    ) -> Result<Vec<sid_core::models::Application>>;
+
     /// Applications of a project, oldest first.
     async fn list_applications_by_project(
         &self,

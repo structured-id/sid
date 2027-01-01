@@ -24,7 +24,7 @@ fn select_tls() {
 
 fn parts(storage: Arc<dyn StorageBackend>, links: bool) -> CeWorkParts {
     let delivery: Arc<dyn AuthMailDelivery> = Arc::new(Unused);
-    let page = url::Url::parse("https://id.sid.example.com/account/verify").unwrap();
+    let pages = crate::test_support::action_pages(storage.clone());
     let revocation = Arc::new(RevocationCache::new(
         Duration::from_secs(900),
         Arc::new(sid_plugin::cache::InMemoryCacheBackend::new()),
@@ -41,7 +41,7 @@ fn parts(storage: Arc<dyn StorageBackend>, links: bool) -> CeWorkParts {
                     storage.clone(),
                     keys(),
                 )),
-                page.clone(),
+                pages.clone(),
                 delivery.clone(),
             ))
         }),
@@ -51,7 +51,7 @@ fn parts(storage: Arc<dyn StorageBackend>, links: bool) -> CeWorkParts {
                     storage.clone(),
                     keys(),
                 )),
-                page.clone(),
+                pages.clone(),
                 delivery.clone(),
             ))
         }),

@@ -377,12 +377,13 @@ CREATE TABLE email_policy_activations (
 
 CREATE TABLE email_provider_config (
     id uuid NOT NULL,
-    smtp_host text DEFAULT ''::text NOT NULL,
-    smtp_port integer DEFAULT 587 NOT NULL,
+    provider text NOT NULL,
+    smtp_host text,
+    smtp_port integer,
+    encryption text,
     from_address text DEFAULT ''::text NOT NULL,
     from_display_name text DEFAULT ''::text NOT NULL,
     reply_to text DEFAULT ''::text NOT NULL,
-    encryption text DEFAULT 'starttls'::text NOT NULL,
     auth_type text DEFAULT 'none'::text NOT NULL,
     username text DEFAULT ''::text NOT NULL,
     password_enc text DEFAULT ''::text NOT NULL,
@@ -394,7 +395,8 @@ CREATE TABLE email_provider_config (
     oauth2_client_secret text,
     oauth2_service_account_key text,
     oauth2_token_endpoint text,
-    CONSTRAINT email_provider_config_pkey PRIMARY KEY (id)
+    CONSTRAINT email_provider_config_pkey PRIMARY KEY (id),
+    CONSTRAINT email_provider_config_server_check CHECK ((num_nonnulls(smtp_host, smtp_port, encryption) = CASE provider WHEN 'custom'::text THEN 3 ELSE 0 END))
 );
 
 CREATE TABLE enrollment_policy (
@@ -652,6 +654,11 @@ CREATE TABLE magic_link_sessions (
     id uuid NOT NULL,
     email text NOT NULL,
     destination text NOT NULL,
+    -- The page the link opens, and the application whose page it is. No
+    -- foreign key: a link of an application since removed is not sent.
+    page_url text NOT NULL,
+    application_id uuid,
+    page_registration uuid,
     token_hash text NOT NULL,
     sealed_token bytea NOT NULL,
     consumed boolean DEFAULT false NOT NULL,
@@ -971,6 +978,10 @@ CREATE TABLE password_reset_sessions (
     profile_id uuid NOT NULL,
     email character varying(255) NOT NULL,
     destination text NOT NULL,
+    -- As in magic_link_sessions.
+    page_url text NOT NULL,
+    application_id uuid,
+    page_registration uuid,
     token_hash bytea NOT NULL,
     sealed_token bytea NOT NULL,
     status character varying(20) DEFAULT 'pending'::character varying NOT NULL,
@@ -1386,6 +1397,11 @@ CREATE TABLE applications (
     updated_at timestamp with time zone NOT NULL,
     system_integration text,
     operated_by_organization boolean NOT NULL,
+    -- The pages the application's frontend serves, read and written whole,
+    -- and that frontend's origin, by which a browser's request finds them.
+    pages jsonb,
+    frontend_origin text,
+    CONSTRAINT applications_frontend_check CHECK (((pages IS NULL) = (frontend_origin IS NULL))),
     CONSTRAINT applications_revision_check CHECK ((revision >= 0)),
     CONSTRAINT applications_id_project_id_key UNIQUE (id, project_id),
     CONSTRAINT applications_pkey PRIMARY KEY (id),
@@ -1635,6 +1651,10 @@ CREATE TABLE invites (
     active boolean DEFAULT true NOT NULL,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     created_by_machine uuid,
+    -- The page the invite's link opens; null for a code without a link.
+    page_url text,
+    application_id uuid,
+    page_registration uuid,
     CONSTRAINT invites_one_creator CHECK (((created_by IS NULL) <> (created_by_machine IS NULL))),
     CONSTRAINT invites_pkey PRIMARY KEY (id),
     CONSTRAINT invites_created_by_fkey FOREIGN KEY (created_by) REFERENCES profiles(id),
@@ -2131,6 +2151,8 @@ CREATE INDEX idx_anomaly_events_rule_id ON anomaly_events USING btree (rule_id);
 CREATE INDEX idx_anomaly_events_timestamp ON anomaly_events USING btree ("timestamp" DESC);
 
 CREATE INDEX idx_applications_project ON applications USING btree (project_id);
+
+CREATE INDEX idx_applications_frontend ON applications USING btree (frontend_origin) WHERE (frontend_origin IS NOT NULL);
 
 CREATE INDEX idx_auth_codes_expires ON authorization_codes USING btree (expires_at);
 

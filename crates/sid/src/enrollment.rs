@@ -11,15 +11,16 @@ use sid_authn::caller::{Caller, CallerError};
 use sid_authn::operation::{CommandError, Effect, KeyedCommand, OperationError};
 use sid_core::Error as SidError;
 use sid_core::models::{
-    AuditEntry, EnrollmentMode, EnrollmentPolicy, Invite, InviteCreator, InviteFilter, InviteId,
-    InviteStatus, MachineUserId, MutationContext, OperationContext, ProfileId, SecurityPolicy,
-    generate_invite_code,
+    AuditEntry, BoundPage, EnrollmentMode, EnrollmentPolicy, Invite, InviteCreator, InviteFilter,
+    InviteId, InviteStatus, MachineUserId, MutationContext, OperationContext, PagePurpose,
+    ProfileId, SecurityPolicy, generate_invite_code,
 };
 use sid_plugin::storage::StorageBackend;
 use sid_proto::keyed::admin::enrollment_service as keyed;
 use sid_proto::sid::v1::admin as v1;
 use tracing::info;
 
+use crate::action_pages::{ActionPages, PageError};
 use crate::wire::{FieldError, stored_id, to_timestamp, wire_id};
 
 /// Invites one bulk request creates at most.
@@ -132,6 +133,9 @@ pub enum EnrollmentError {
     InvalidField { field: &'static str, reason: String },
     #[error("invite {0} not found")]
     InviteNotFound(InviteId),
+    /// No page opens the link of the invite a request asks for.
+    #[error(transparent)]
+    Page(#[from] PageError),
     /// The installation's federation site could not invite.
     #[error(transparent)]
     Site(#[from] crate::federation_site::FederationSiteError),
@@ -281,6 +285,8 @@ pub struct Enrollment {
     storage: Arc<dyn StorageBackend>,
     /// The public projection that follows the policy, when the host serves one.
     public: Option<Arc<crate::public_settings::PublicSettings>>,
+    /// The pages invite links open; `None` where invites are codes only.
+    pages: Option<Arc<ActionPages>>,
 }
 
 impl Enrollment {
@@ -288,7 +294,15 @@ impl Enrollment {
         Self {
             storage,
             public: None,
+            pages: None,
         }
+    }
+
+    /// The same enrollment, its invites carrying links to `pages`.
+    #[must_use]
+    pub fn with_pages(mut self, pages: Arc<ActionPages>) -> Self {
+        self.pages = Some(pages);
+        self
     }
 
     /// The same enrollment, serving `public` each policy it commits at once
@@ -477,7 +491,7 @@ impl Enrollment {
         req: v1::CreateInviteRequest,
     ) -> Result<v1::Invite, EnrollmentError> {
         let command = inviter.command::<keyed::CreateInvite>(operation, &req);
-        command
+        let mut created = command
             .execute(&*self.storage, || async {
                 let (max_uses, expires_at) = self
                     .invite_terms(
@@ -497,9 +511,10 @@ impl Enrollment {
                     use_count: 0,
                     expires_at,
                     active: true,
+                    page: self.invite_page(req.application_id.as_ref()).await?,
                     created_at: jiff::Timestamp::now(),
                 };
-                let response = invite_to_proto(&invite);
+                let response = invite_to_proto(&invite, None);
                 let ctx =
                     MutationContext::from(inviter.audit("invite.create", invite.id.to_string()))
                         .with_operation(command.completion(response.encode_to_vec()));
@@ -510,7 +525,54 @@ impl Enrollment {
                 Ok(response)
             })
             .await
-            .map_err(CommandError::refusal)
+            .map_err(CommandError::refusal)?;
+        self.link_created(std::slice::from_mut(&mut created))
+            .await?;
+        Ok(created)
+    }
+
+    /// Put into `created`, invites of one creation, the links they have now.
+    /// The recorded answer of a creation holds none: a retry must not hand
+    /// out the link of a page ended since.
+    async fn link_created(&self, created: &mut [v1::Invite]) -> Result<(), EnrollmentError> {
+        let Some(first) = created.first() else {
+            return Ok(());
+        };
+        let mut invite = self.stored_invite(first.id.as_ref()).await?;
+        if self.link(&invite).await?.is_none() {
+            return Ok(());
+        }
+        // They share the page of the creation and differ in their codes.
+        for answered in created {
+            invite.code.clone_from(&answered.code);
+            answered.link = invite.link().map(String::from);
+        }
+        Ok(())
+    }
+
+    /// The link of `invite` while its page may still receive it.
+    async fn link(&self, invite: &Invite) -> Result<Option<url::Url>, EnrollmentError> {
+        match &self.pages {
+            Some(pages) => Ok(pages.invite_link(invite).await?),
+            None => Ok(None),
+        }
+    }
+
+    /// The page an invite a request creates opens: its application's, or the
+    /// installation's own.
+    async fn invite_page(
+        &self,
+        application: Option<&sid_proto::sid::v1::ids::ApplicationId>,
+    ) -> Result<Option<BoundPage>, EnrollmentError> {
+        let application = match application {
+            Some(id) => Some(wire_id(Some(id), "application_id")?),
+            None => None,
+        };
+        match (&self.pages, application) {
+            (Some(pages), application) => Ok(pages.for_invite(application).await?),
+            (None, None) => Ok(None),
+            (None, Some(_)) => Err(PageError::NotRegistered(PagePurpose::Invitation).into()),
+        }
     }
 
     /// Invite one visitor who came through the installation's entry
@@ -558,9 +620,9 @@ impl Enrollment {
         &self,
         req: v1::GetInviteRequest,
     ) -> Result<v1::Invite, EnrollmentError> {
-        Ok(invite_to_proto(
-            &self.stored_invite(req.invite_id.as_ref()).await?,
-        ))
+        let invite = self.stored_invite(req.invite_id.as_ref()).await?;
+        let link = self.link(&invite).await?;
+        Ok(invite_to_proto(&invite, link))
     }
 
     pub async fn list_invite_redemptions(
@@ -603,9 +665,27 @@ impl Enrollment {
         let filter = invite_filter(req.status, &req.search)?;
         let invites = self.storage.list_invites(&filter, offset, limit).await?;
         let total_count = self.storage.count_invites(&filter).await?;
+        // Invites share few pages: each is checked once.
+        let mut pages: Vec<(&BoundPage, bool)> = Vec::new();
+        let mut answered = Vec::with_capacity(invites.len());
+        for invite in &invites {
+            let open = match &invite.page {
+                None => false,
+                Some(page) => match pages.iter().find(|(known, _)| *known == page) {
+                    Some((_, open)) => *open,
+                    None => {
+                        let open = self.link(invite).await?.is_some();
+                        pages.push((page, open));
+                        open
+                    }
+                },
+            };
+            let link = if open { invite.link() } else { None };
+            answered.push(invite_to_proto(invite, link));
+        }
         Ok(v1::ListInvitesResponse {
             next_page_token: next_page(offset, limit, invites.len()),
-            invites: invites.iter().map(invite_to_proto).collect(),
+            invites: answered,
             // The field is uint32: a larger count is reported as its maximum
             // rather than wrapped to a small number.
             total_count: u32::try_from(total_count).unwrap_or(u32::MAX),
@@ -647,7 +727,7 @@ impl Enrollment {
             ));
         }
         let command = inviter.command::<keyed::BulkCreateInvites>(operation, &req);
-        command
+        let mut created = command
             .execute(&*self.storage, || async {
                 let (max_uses, expires_at) = self
                     .invite_terms(
@@ -658,6 +738,7 @@ impl Enrollment {
                     )
                     .await?;
                 let created_by_name = self.inviter_name(inviter).await?;
+                let page = self.invite_page(req.application_id.as_ref()).await?;
                 let now = jiff::Timestamp::now();
                 let invites: Vec<Invite> = (0..count)
                     .map(|_| Invite {
@@ -670,11 +751,12 @@ impl Enrollment {
                         use_count: 0,
                         expires_at,
                         active: true,
+                        page: page.clone(),
                         created_at: now,
                     })
                     .collect();
                 let response = v1::BulkCreateInvitesResponse {
-                    invites: invites.iter().map(invite_to_proto).collect(),
+                    invites: invites.iter().map(|i| invite_to_proto(i, None)).collect(),
                 };
                 let ids: Vec<String> = invites.iter().map(|i| i.id.to_string()).collect();
                 let ctx = MutationContext::from(inviter.audit("invite.bulk_create", ids.join(",")))
@@ -684,7 +766,9 @@ impl Enrollment {
                 Ok(response)
             })
             .await
-            .map_err(CommandError::refusal)
+            .map_err(CommandError::refusal)?;
+        self.link_created(&mut created.invites).await?;
+        Ok(created)
     }
 
     /// Registrations by source and the top referrers over the last
@@ -812,8 +896,9 @@ fn source_type_to_proto(
 }
 
 /// `invite` as the API returns it: `created_by` names only a Profile creator,
-/// a machine user creator has its own field.
-fn invite_to_proto(invite: &Invite) -> v1::Invite {
+/// a machine user creator has its own field. `link` is its link while it has
+/// one.
+fn invite_to_proto(invite: &Invite, link: Option<url::Url>) -> v1::Invite {
     use v1::invite::CreatedBy;
     let created_by = match invite.created_by {
         InviteCreator::Profile(id) => CreatedBy::CreatedByProfileId(id.into()),
@@ -831,6 +916,12 @@ fn invite_to_proto(invite: &Invite) -> v1::Invite {
         active: invite.active,
         status: invite_status_to_proto(&invite.status()) as i32,
         created_at: Some(to_timestamp(invite.created_at)),
+        application_id: invite
+            .page
+            .as_ref()
+            .and_then(BoundPage::application)
+            .map(Into::into),
+        link: link.map(String::from),
     }
 }
 

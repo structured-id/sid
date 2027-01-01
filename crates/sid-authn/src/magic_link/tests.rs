@@ -30,6 +30,7 @@ fn test_magic_link_session_model() {
     let session = MagicLinkSession::new(
         "alice@sid.example.com",
         "alice@sid.example.com",
+        sid_core::models::BoundPage::own("https://sid.example.com/account/verify".parse().unwrap()),
         "hash".to_string(),
     );
     assert_eq!(session.email, "alice@sid.example.com");

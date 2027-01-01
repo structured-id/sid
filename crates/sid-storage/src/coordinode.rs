@@ -36,6 +36,7 @@ mod consent;
 mod credential;
 mod device;
 mod directory;
+mod email_provider;
 mod enrollment;
 mod entry_connection;
 mod flow;

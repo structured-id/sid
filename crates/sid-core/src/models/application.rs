@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 
 pub use sid_ids::{ApplicationId, ResourceId};
 
-use super::{IssuerId, ProjectId};
+use super::{ApplicationPages, IssuerId, ProjectId};
 
 /// A managed application: the container of its client and resource roles.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -33,6 +33,10 @@ pub struct Application {
     /// False for an outside application and wherever nothing was declared:
     /// membership in a project or organization never implies it.
     pub operated_by_organization: bool,
+    /// The sign-in and account pages the application's own frontend serves;
+    /// `None` when its users see the issuer's own.
+    #[serde(default)]
+    pub pages: Option<ApplicationPages>,
     /// Stored revision: 0 for a new application, moved on by every update.
     pub revision: u64,
     pub created_at: Timestamp,

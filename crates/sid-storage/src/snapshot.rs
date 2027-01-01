@@ -386,6 +386,10 @@ pub struct Snapshot {
     #[serde(default)]
     pub web_settings: Option<sid_core::models::WebSettings>,
 
+    /// The installation's email provider, when an administrator stored one,
+    /// its credentials as the source sealed them.
+    pub email_provider: Option<sid_core::models::SealedEmailProvider>,
+
     /// The installation's enrollment as a site of the federation, when it
     /// holds one: the moved installation is the same site.
     #[serde(default)]
@@ -460,7 +464,7 @@ pub struct SnapshotMetadata {
 
 /// The snapshot format this build writes and reads. A snapshot of another
 /// format is refused, never converted: its contents are not this format's.
-pub const FORMAT_VERSION: u32 = 29;
+pub const FORMAT_VERSION: u32 = 30;
 
 impl Snapshot {
     /// `json` as a snapshot of [`FORMAT_VERSION`]; another format is refused
@@ -601,6 +605,7 @@ impl Snapshot {
             administrative_work: None,
             login_settings: None,
             web_settings: None,
+            email_provider: None,
             site_enrollment: None,
             admitted_disclosures: Vec::new(),
             binding_disclosures: Vec::new(),
@@ -710,6 +715,7 @@ impl Snapshot {
             u64::from(self.administrative_work.is_some()),
             u64::from(self.login_settings.is_some()),
             u64::from(self.web_settings.is_some()),
+            u64::from(self.email_provider.is_some()),
             u64::from(self.site_enrollment.is_some()),
             self.admitted_disclosures.len() as u64,
             self.binding_disclosures.len() as u64,

@@ -8,7 +8,6 @@ use async_nats::jetstream;
 use sid_core::models::WorkState;
 use sid_core::models::event::{Event, WorkRecipient, event_types};
 use sid_infra::{NatsEventBus, Topology, TopologyRole};
-use sid_notify::channels::smtp::SmtpConfig;
 use sid_notify::delivery::{self, route_job_id};
 use sid_notify::{NotifyConfig, NotifyServer};
 use sid_plugin::WorkStore;
@@ -850,8 +849,16 @@ async fn test_notify_server_init() {
         grpc_bind: "127.0.0.1:0".parse().unwrap(),
         receiver: receiver(),
         event_receivers: Vec::new(),
-        smtp: SmtpConfig::default(),
-        smtp_enabled: true,
+        email: sid_core::models::email_provider::environment::from_environment(|name| {
+            Ok::<_, std::convert::Infallible>(match name {
+                "SID_SMTP_PROVIDER" => Some("google-relay".to_owned()),
+                "SID_SMTP_AUTH" => Some("app-password".to_owned()),
+                "SID_SMTP_USERNAME" => Some("noreply@sid.example.com".to_owned()),
+                "SID_SMTP_PASSWORD" => Some("not-a-password".to_owned()),
+                _ => None,
+            })
+        })
+        .unwrap(),
         webhook_enabled: false,
         vapid: None,
         web_push_reach: sid_notify::channels::web_push::PushReach::Public,

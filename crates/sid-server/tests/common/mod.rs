@@ -11,6 +11,7 @@ pub mod mock_storage;
 pub mod native_client;
 pub mod oauth_client;
 pub mod opaque_client;
+pub mod smtp_relay;
 pub mod zkpp_client;
 
 #[path = "../../../../tests/support/crypto.rs"]
@@ -515,6 +516,7 @@ pub async fn store_client(
         name: client.client_name.clone(),
         system: None,
         operated_by_organization: false,
+        pages: None,
         revision: 0,
         created_at: client.created_at,
         updated_at: client.created_at,
@@ -941,6 +943,14 @@ pub fn test_web_settings(
     ))
 }
 
+/// The mail settings of a test installation over `storage`, whose
+/// environment configures no mail.
+pub fn test_mail_settings(
+    storage: Arc<dyn sid_plugin::StorageBackend>,
+) -> sid::email_provider::MailSettings {
+    sid::email_provider::MailSettings::new(storage, test_key_manager(), None)
+}
+
 /// A key manager over the server's own selection, aws-lc, which also
 /// generates the issuers' RSA keys.
 pub fn test_key_manager() -> Arc<dyn sid_keys::KeyManager> {
@@ -974,12 +984,14 @@ pub async fn configure_email_provider(storage: &dyn StorageBackend) {
     storage
         .upsert_email_provider_config(
             &sid_core::models::EmailProviderConfig {
-                smtp_host: "smtp.sid.example.com".into(),
-                smtp_port: 25,
+                server: sid_core::models::MailServer::Custom {
+                    host: "smtp.sid.example.com".into(),
+                    port: 25,
+                    encryption: sid_core::models::SmtpEncryption::None,
+                },
                 from_address: "noreply@sid.example.com".into(),
                 from_display_name: String::new(),
                 reply_to: String::new(),
-                encryption: sid_core::models::SmtpEncryption::None,
                 auth_type: sid_core::models::SmtpAuthMethod::None,
                 username: String::new(),
                 password: secrecy::SecretBox::new(Box::new(String::new())),
@@ -1238,10 +1250,15 @@ fn build_auth_service(
             keys: test_key_manager(),
         },
     ));
-    let resets = Arc::new(sid_authn::password_reset::PasswordResetService::new(
-        storage.clone(),
-        test_key_manager(),
-    ));
+    let pages = action_pages(storage.clone());
+    let resets = sid::password::ResetLinks {
+        sessions: Arc::new(sid_authn::password_reset::PasswordResetService::new(
+            storage.clone(),
+            test_key_manager(),
+        )),
+        pages: pages.clone(),
+        mail: test_mail_settings(storage.clone()),
+    };
     let service = AuthServiceImpl::new(
         storage.clone(),
         oauth2,
@@ -1276,6 +1293,7 @@ fn build_auth_service(
     )
     .with_browser_cookie(browser_cookie.unwrap_or_default())
     .with_host_continuations(vec![HOST_PAGE])
+    .with_action_pages(pages)
     .with_password_resets(resets);
     let service = if without_sign_in_page {
         service
@@ -1290,6 +1308,28 @@ fn build_auth_service(
         Some(source) => service.with_login_policy(source),
         None => service,
     }
+}
+
+/// The action pages of the test installations over `storage`, their own
+/// account pages under `/account/` of their public URL.
+#[allow(dead_code)]
+pub fn action_pages(storage: Arc<dyn StorageBackend>) -> Arc<sid::action_pages::ActionPages> {
+    let own = Url::parse("https://sid.example.com/").unwrap();
+    let web = sid::web_settings::WebSettingsAdmin::new(storage.clone(), &own);
+    Arc::new(sid::action_pages::ActionPages::new(
+        storage,
+        Arc::new(web),
+        Some(sid::action_pages::OwnPages::Installation {
+            mount: "/account/".to_owned(),
+        }),
+    ))
+}
+
+/// The test installations' own account page at `path`.
+#[allow(dead_code)]
+pub fn own_page(path: &str) -> sid_core::models::BoundPage {
+    let page = format!("https://sid.example.com/account/{path}");
+    sid_core::models::BoundPage::own(Url::parse(&page).unwrap())
 }
 
 /// The page the test installations' host registers for a sign-in to return

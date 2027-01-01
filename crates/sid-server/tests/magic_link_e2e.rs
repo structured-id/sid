@@ -38,7 +38,8 @@ impl RequestOwn for MagicLinkService {
         (sid_authn::magic_link::MagicLinkRequestResult, String),
         sid_authn::magic_link::MagicLinkError,
     > {
-        self.request_magic_link(email, email).await
+        self.request_magic_link(email, email, common::own_page("verify"))
+            .await
     }
 }
 
@@ -194,6 +195,9 @@ async fn test_magic_link_expired() {
         email: "dave-ml-expired@sid.example.com".to_string(),
         destination: "dave-ml-expired@sid.example.com".to_string(),
         token_hash: "$argon2id$v=19$m=19456,t=2,p=1$fake$fakehash".to_string(),
+        page: sid_core::models::BoundPage::own(
+            "https://sid.example.com/account/verify".parse().unwrap(),
+        ),
         sealed_token: Vec::new(),
         consumed: false,
         created_at: jiff::Timestamp::now() - jiff::SignedDuration::from_hours(1),
@@ -271,6 +275,9 @@ async fn cleanup_removes_expired(storage: Arc<dyn StorageBackend>) {
         email: "frank-ml-cleanup@sid.example.com".to_string(),
         destination: "frank-ml-cleanup@sid.example.com".to_string(),
         token_hash: "hash".to_string(),
+        page: sid_core::models::BoundPage::own(
+            "https://sid.example.com/account/verify".parse().unwrap(),
+        ),
         sealed_token: Vec::new(),
         consumed: false,
         created_at: jiff::Timestamp::now() - jiff::SignedDuration::from_hours(2),
@@ -332,7 +339,7 @@ fn templated(transport: Transport) -> Arc<dyn AuthMailDelivery> {
 
 /// The account UI page links open in these tests.
 fn page() -> url::Url {
-    url::Url::parse("https://id.sid.example.com/account/verify").unwrap()
+    common::own_page("verify").url
 }
 
 /// Records every mail instead of sending it; `None` stands for an
@@ -445,15 +452,18 @@ async fn requested_link_owes_its_email(storage: Arc<dyn StorageBackend>) {
 /// without a new token.
 #[tokio::test]
 async fn test_link_mail_sends_the_same_link_on_every_attempt() {
-    let (service, _storage) = setup().await;
+    let (service, storage) = setup().await;
     let service = Arc::new(service);
     let key = unique_email("irismlmail");
     let email = key.replacen("irismlmail", "Iris.ML.Mail+login", 1);
-    let (result, token) = service.request_magic_link(&key, &email).await.unwrap();
+    let (result, token) = service
+        .request_magic_link(&key, &email, common::own_page("verify"))
+        .await
+        .unwrap();
     let recorded = Arc::new(Recorded::default());
     let mail = MagicLinkMail::new(
         service.clone(),
-        page(),
+        common::action_pages(storage.clone()),
         templated(Transport(Some(recorded.clone()))),
     );
 
@@ -497,7 +507,7 @@ async fn test_link_mail_sends_nothing_once_consumed() {
     let recorded = Arc::new(Recorded::default());
     let mail = MagicLinkMail::new(
         service.clone(),
-        page(),
+        common::action_pages(storage.clone()),
         templated(Transport(Some(recorded.clone()))),
     );
 
@@ -520,7 +530,12 @@ async fn test_link_mail_sends_nothing_once_expired() {
     let service = Arc::new(service);
     let keys = common::test_key_manager();
     let email = unique_email("kate-ml-expired");
-    let mut expired = MagicLinkSession::new(email.clone(), email, "hash".into());
+    let mut expired = MagicLinkSession::new(
+        email.clone(),
+        email,
+        sid_core::models::BoundPage::own("https://sid.example.com/account/verify".parse().unwrap()),
+        "hash".into(),
+    );
     expired.expires_at = jiff::Timestamp::now() - jiff::SignedDuration::from_secs(1);
     expired.sealed_token = sid_authn::sealed_secret::seal(
         keys.as_ref(),
@@ -536,7 +551,7 @@ async fn test_link_mail_sends_nothing_once_expired() {
     let recorded = Arc::new(Recorded::default());
     let mail = MagicLinkMail::new(
         service,
-        page(),
+        common::action_pages(storage.clone()),
         templated(Transport(Some(recorded.clone()))),
     );
 
@@ -550,13 +565,17 @@ async fn test_link_mail_sends_nothing_once_expired() {
 /// link stays deliverable.
 #[tokio::test]
 async fn test_link_mail_waits_for_a_provider() {
-    let (service, _storage) = setup().await;
+    let (service, storage) = setup().await;
     let service = Arc::new(service);
     let (result, _token) = service
         .request_own(&unique_email("liam-ml-provider"))
         .await
         .unwrap();
-    let mail = MagicLinkMail::new(service.clone(), page(), templated(Transport(None)));
+    let mail = MagicLinkMail::new(
+        service.clone(),
+        common::action_pages(storage.clone()),
+        templated(Transport(None)),
+    );
 
     let outcome = mail.handle(&delivery_of(result.session_id)).await;
 
@@ -578,7 +597,12 @@ async fn test_link_mail_refuses_a_token_sealed_to_another_session() {
     let service = Arc::new(service);
     let keys = common::test_key_manager();
     let email = unique_email("mia-ml-foreign");
-    let mut session = MagicLinkSession::new(email.clone(), email, "hash".into());
+    let mut session = MagicLinkSession::new(
+        email.clone(),
+        email,
+        sid_core::models::BoundPage::own("https://sid.example.com/account/verify".parse().unwrap()),
+        "hash".into(),
+    );
     session.sealed_token = sid_authn::sealed_secret::seal(
         keys.as_ref(),
         &sid_core::models::magic_link_sealing_context(uuid::Uuid::now_v7()),
@@ -593,7 +617,7 @@ async fn test_link_mail_refuses_a_token_sealed_to_another_session() {
     let recorded = Arc::new(Recorded::default());
     let mail = MagicLinkMail::new(
         service,
-        page(),
+        common::action_pages(storage.clone()),
         templated(Transport(Some(recorded.clone()))),
     );
 
@@ -608,14 +632,15 @@ async fn test_link_mail_refuses_a_token_sealed_to_another_session() {
 #[tokio::test]
 async fn test_magic_links_need_the_account_ui() {
     let (service, storage) = setup().await;
-    let keys = common::test_key_manager();
+    let pages = common::action_pages(storage.clone());
+    let settings = common::test_mail_settings(storage);
     let links = Arc::new(service);
 
-    let refused = sid_server::init::magic_link_mail(Some(&links), None, &storage, &keys);
+    let refused = sid_server::init::magic_link_mail(Some(&links), None, &pages, &settings);
 
     assert!(refused.is_err());
     assert!(
-        sid_server::init::magic_link_mail(None, None, &storage, &keys)
+        sid_server::init::magic_link_mail(None, None, &pages, &settings)
             .unwrap()
             .is_none()
     );

@@ -3,9 +3,40 @@
 //! the account UI the deployment serves.
 
 use sid_authn::system_integration::AccountPages;
-use sid_server::init::sign_in_page;
+use sid_server::init::sign_in_page as page_of;
 
 const ISSUER: &str = "https://sid.example.com";
+
+/// [`page_of`] an installation whose public URL is its issuer's.
+fn sign_in_page(pages: Option<&AccountPages>, issuer: &str) -> anyhow::Result<Option<url::Url>> {
+    page_of(pages, issuer, &issuer.parse().unwrap())
+}
+
+/// Account pages on the public URL's site are served though the issuer is
+/// named by an address inside the private network: the ceremonies they run
+/// reach the public host, which sets the cookie. Pages on neither site are
+/// still refused.
+#[test]
+fn account_pages_on_the_public_site_are_served() {
+    let public = "https://shop.example.net/".parse().unwrap();
+    let issuer = "http://sid.internal.test:8080";
+    let page = page_of(
+        Some(&account("https://shop.example.net/account/")),
+        issuer,
+        &public,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(page.as_str(), "https://shop.example.net/account/login");
+    assert!(
+        page_of(
+            Some(&account("https://other.example.org/")),
+            issuer,
+            &public
+        )
+        .is_err()
+    );
+}
 
 fn account(url: &str) -> AccountPages {
     AccountPages::new(url).unwrap()

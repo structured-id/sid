@@ -236,6 +236,7 @@ async fn a_retired_resource_takes_no_inspector() {
         name: "Retiring API".into(),
         system: None,
         operated_by_organization: false,
+        pages: None,
         revision: 0,
         created_at: jiff::Timestamp::now(),
         updated_at: jiff::Timestamp::now(),

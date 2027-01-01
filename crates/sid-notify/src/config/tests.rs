@@ -27,8 +27,7 @@ fn test_config_struct_defaults() {
         grpc_bind: "0.0.0.0:9040".parse().unwrap(),
         receiver: WorkRecipient::new(DEFAULT_RECEIVER).unwrap(),
         event_receivers: Vec::new(),
-        smtp: SmtpConfig::default(),
-        smtp_enabled: true,
+        email: None,
         webhook_enabled: true,
         vapid: None,
         web_push_reach: PushReach::Public,
@@ -40,9 +39,6 @@ fn test_config_struct_defaults() {
     assert_eq!(config.nats_url, "nats://127.0.0.1:4222");
     assert_eq!(config.grpc_bind.port(), 9040);
     assert_eq!(config.receiver.as_str(), "sid-notify");
-    assert_eq!(config.smtp.host, "localhost");
-    assert_eq!(config.smtp.port, 587);
-    assert!(config.smtp_enabled);
     assert!(config.webhook_enabled);
     assert!(config.vapid.is_none());
 }
@@ -55,8 +51,7 @@ fn test_config_with_vapid() {
         grpc_bind: "0.0.0.0:9040".parse().unwrap(),
         receiver: WorkRecipient::new(DEFAULT_RECEIVER).unwrap(),
         event_receivers: Vec::new(),
-        smtp: SmtpConfig::default(),
-        smtp_enabled: true,
+        email: None,
         webhook_enabled: true,
         vapid: Some(VapidConfig {
             subject: "mailto:admin@sid.example.com".into(),
@@ -110,50 +105,9 @@ fn test_settings_refuse_unreadable_and_misspelt_values() {
     assert!(refused.contains("SID_SMTP_PASSWORD"), "{refused}");
     assert!(!refused.contains("cret"), "the value was shown: {refused}");
 
-    assert!(enabled("SID_SMTP_ENABLED", None).unwrap());
-    assert!(!enabled("SID_SMTP_ENABLED", Some("false")).unwrap());
-    assert!(enabled("SID_SMTP_ENABLED", Some("flase")).is_err());
-}
-
-/// Bug prevented: an unknown SMTP TLS mode or authentication read as
-/// STARTTLS or none, and port 0 was taken, so a mistyped setting sent mail
-/// some other way. Unset is the documented default; anything unknown is
-/// refused.
-#[test]
-fn test_smtp_settings_refuse_unknown_values() {
-    assert!(matches!(
-        smtp_tls_mode(None).unwrap(),
-        SmtpTlsMode::StartTls
-    ));
-    assert!(matches!(
-        smtp_tls_mode(Some("tls")).unwrap(),
-        SmtpTlsMode::Tls
-    ));
-    assert!(matches!(
-        smtp_tls_mode(Some("none")).unwrap(),
-        SmtpTlsMode::None
-    ));
-    assert!(smtp_tls_mode(Some("ssl")).is_err());
-    assert!(matches!(
-        smtp_auth_method(None).unwrap(),
-        EmailAuthMethod::None
-    ));
-    assert!(matches!(
-        smtp_auth_method(Some("plain")).unwrap(),
-        EmailAuthMethod::Plain
-    ));
-    assert!(matches!(
-        smtp_auth_method(Some("login")).unwrap(),
-        EmailAuthMethod::Plain
-    ));
-    assert!(matches!(
-        smtp_auth_method(Some("xoauth2")).unwrap(),
-        EmailAuthMethod::XOAuth2
-    ));
-    assert!(smtp_auth_method(Some("password")).is_err());
-    assert_eq!(smtp_port(None).unwrap(), 587);
-    assert!(smtp_port(Some("0")).is_err());
-    assert!(smtp_port(Some("70000")).is_err());
+    assert!(enabled("SID_WEBHOOK_ENABLED", None).unwrap());
+    assert!(!enabled("SID_WEBHOOK_ENABLED", Some("false")).unwrap());
+    assert!(enabled("SID_WEBHOOK_ENABLED", Some("flase")).is_err());
 }
 
 /// This service's facts are owed to every listed receiver but itself;
@@ -192,8 +146,7 @@ fn test_config_disabled_channels() {
         grpc_bind: "0.0.0.0:9040".parse().unwrap(),
         receiver: WorkRecipient::new(DEFAULT_RECEIVER).unwrap(),
         event_receivers: Vec::new(),
-        smtp: SmtpConfig::default(),
-        smtp_enabled: false,
+        email: None,
         webhook_enabled: false,
         vapid: None,
         web_push_reach: PushReach::Public,
@@ -202,18 +155,7 @@ fn test_config_disabled_channels() {
         api: test_api(),
     };
 
-    assert!(!config.smtp_enabled);
+    assert!(config.email.is_none());
     assert!(!config.webhook_enabled);
     assert!(config.vapid.is_none());
-}
-
-#[test]
-fn test_smtp_config_default() {
-    let smtp = SmtpConfig::default();
-    assert_eq!(smtp.host, "localhost");
-    assert_eq!(smtp.port, 587);
-    assert_eq!(smtp.from_address, "noreply@sid.example.com");
-    assert_eq!(smtp.from_name, "StructuredID");
-    assert_eq!(smtp.tls_mode, SmtpTlsMode::StartTls);
-    assert_eq!(smtp.auth_method, EmailAuthMethod::None);
 }

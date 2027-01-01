@@ -205,14 +205,15 @@ fn test_invite_to_proto_names_its_creator() {
         use_count: 0,
         expires_at: None,
         active: true,
+        page: None,
         created_at: jiff::Timestamp::now(),
     };
     assert!(matches!(
-        invite_to_proto(&invite).created_by,
+        invite_to_proto(&invite, None).created_by,
         Some(CreatedBy::CreatedByMachineUserId(_))
     ));
     assert_eq!(
-        invite_to_proto(&invite).status,
+        invite_to_proto(&invite, None).status,
         v1::InviteStatus::Active as i32
     );
 }

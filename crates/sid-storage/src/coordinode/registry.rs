@@ -34,8 +34,8 @@ const ISSUER: &str = "i.id AS id, i.handle AS handle, i.canonical_url AS canonic
 
 const APPLICATION: &str = "a.id AS id, a.project_id AS project_id, a.name AS name,
     a.system_integration AS system_integration,
-    a.operated_by_organization AS operated_by_organization, a.revision AS revision,
-    a.created_at AS created_at, a.updated_at AS updated_at";
+    a.operated_by_organization AS operated_by_organization, a.pages AS pages,
+    a.revision AS revision, a.created_at AS created_at, a.updated_at AS updated_at";
 
 const RESOURCE: &str = "r.id AS id, r.application_id AS application_id,
     r.issuer_id AS issuer_id, r.indicator AS indicator, r.scopes AS scopes, r.state AS state,
@@ -263,6 +263,7 @@ fn application(row: &Row) -> SidResult<Application> {
         name: get_text(row, "name")?,
         system: get_opt_parsed(row, "system_integration")?,
         operated_by_organization: get_bool(row, "operated_by_organization")?,
+        pages: crate::stored_page::pages_of(get_opt_text(row, "pages")?)?,
         revision: revision_of(row)?,
         created_at: get_time(row, "created_at")?,
         updated_at: get_time(row, "updated_at")?,
@@ -306,6 +307,11 @@ fn claim_application(
     claim_first(tx, &rows)
 }
 
+/// The origin an application's frontend is found by.
+fn frontend_origin(app: &Application) -> Value {
+    opt_text(app.pages.as_ref().map(|p| p.origin()).as_deref())
+}
+
 /// Store a new application in `tx`, in a project claimed for the commit.
 pub(super) fn insert_application(tx: &Statements<'_>, app: &Application) -> SidResult<()> {
     let project = tx.run(
@@ -321,6 +327,7 @@ pub(super) fn insert_application(tx: &Statements<'_>, app: &Application) -> SidR
     tx.run(
         "CREATE (a:SidApplication {id: $id, project_id: $project_id, name: $name,
             system_integration: $system, operated_by_organization: $operated,
+            pages: $pages, frontend_origin: $origin,
             revision: $revision, created_at: $created_at, updated_at: $updated_at})",
         Params::default()
             .with("id", uuid(app.id.as_uuid()))
@@ -331,6 +338,11 @@ pub(super) fn insert_application(tx: &Statements<'_>, app: &Application) -> SidR
                 opt_text(app.system.map(SystemIntegration::as_str)),
             )
             .with("operated", Value::Bool(app.operated_by_organization))
+            .with(
+                "pages",
+                opt_text(crate::stored_page::json_of(app.pages.as_ref())?.as_deref()),
+            )
+            .with("origin", frontend_origin(app))
             .with("revision", revision(app.revision)?)
             .with("created_at", time(app.created_at))
             .with("updated_at", time(app.updated_at)),
@@ -1353,6 +1365,28 @@ impl CoordinodeBackend {
         .await
     }
 
+    pub(super) async fn applications_of_frontend(
+        &self,
+        origin: &str,
+    ) -> SidResult<Vec<Application>> {
+        let origin = origin.to_owned();
+        self.read(move |tx| {
+            let rows = tx.run(
+                &format!(
+                    "MATCH (a:SidApplication) WHERE a.frontend_origin = $origin RETURN {APPLICATION}"
+                ),
+                Params::default().with("origin", text(&origin)),
+            )?;
+            let mut all = rows
+                .iter()
+                .map(application)
+                .collect::<SidResult<Vec<_>>>()?;
+            all.sort_by_key(|a| a.id);
+            Ok(all)
+        })
+        .await
+    }
+
     pub(super) async fn list_applications_by_project(
         &self,
         project: ProjectId,
@@ -1401,9 +1435,15 @@ impl CoordinodeBackend {
             tx.run(
                 "MATCH (a:SidApplication) WHERE a.id = $id
                  SET a.name = $name, a.operated_by_organization = $operated,
+                     a.pages = $pages, a.frontend_origin = $origin,
                      a.updated_at = $updated_at, a.revision = $next",
                 Params::default()
                     .with("operated", Value::Bool(app.operated_by_organization))
+                    .with(
+                        "pages",
+                        opt_text(crate::stored_page::json_of(app.pages.as_ref())?.as_deref()),
+                    )
+                    .with("origin", frontend_origin(&app))
                     .with("id", uuid(app.id.as_uuid()))
                     .with("name", text(&app.name))
                     .with("updated_at", time(app.updated_at))

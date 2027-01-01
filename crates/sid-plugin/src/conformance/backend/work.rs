@@ -31,6 +31,7 @@ pub async fn test_magic_link_consumed_once(backend: &dyn StorageBackend) {
     let mut link = MagicLinkSession::new(
         "once@sid.example.com",
         "once@sid.example.com",
+        sid_core::models::BoundPage::own("https://sid.example.com/account/verify".parse().unwrap()),
         "hash-once".into(),
     );
     link.sealed_token = vec![7, 7, 7];
@@ -70,6 +71,7 @@ pub async fn test_magic_link_consumed_once(backend: &dyn StorageBackend) {
     let mut expired = MagicLinkSession::new(
         "late@sid.example.com",
         "late@sid.example.com",
+        sid_core::models::BoundPage::own("https://sid.example.com/account/verify".parse().unwrap()),
         "hash-late".into(),
     );
     expired.expires_at = Timestamp::now() - Duration::from_mins(1);
@@ -89,6 +91,7 @@ pub async fn test_magic_link_consumed_once(backend: &dyn StorageBackend) {
     let raced = MagicLinkSession::new(
         "race@sid.example.com",
         "race@sid.example.com",
+        sid_core::models::BoundPage::own("https://sid.example.com/account/verify".parse().unwrap()),
         "hash-race".into(),
     );
     backend

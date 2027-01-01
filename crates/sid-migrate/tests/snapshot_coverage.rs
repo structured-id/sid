@@ -303,6 +303,7 @@ async fn installation(source: &SqliteBackend) -> Installation {
         name: "Orders".into(),
         system: None,
         operated_by_organization: false,
+        pages: None,
         revision: 0,
         created_at: now,
         updated_at: now,
@@ -978,6 +979,7 @@ async fn settings(source: &SqliteBackend, installation: &Installation, profile: 
     let mut link = MagicLinkSession::new(
         "registered@sid.example.com",
         "registered@sid.example.com",
+        sid_core::models::BoundPage::own("https://sid.example.com/account/verify".parse().unwrap()),
         "hash-link".into(),
     );
     link.sealed_token = vec![7, 7, 7];
@@ -1044,6 +1046,7 @@ async fn activity(source: &SqliteBackend, installation: &Installation, profile: 
         use_count: 0,
         expires_at: Some(now + days(7)),
         active: true,
+        page: None,
         created_at: now,
     };
     source
@@ -1128,6 +1131,9 @@ async fn activity(source: &SqliteBackend, installation: &Installation, profile: 
                 profile.id,
                 "coverage@sid.example.com".into(),
                 "coverage@sid.example.com".into(),
+                sid_core::models::BoundPage::own(
+                    "https://sid.example.com/account/reset/new".parse().unwrap(),
+                ),
                 [0xA7; 32],
             ),
             ctx(),
@@ -1307,6 +1313,32 @@ async fn activity(source: &SqliteBackend, installation: &Installation, profile: 
             .await
             .unwrap()
     );
+    // The email provider, its credentials as the service sealed them: the
+    // moved installation keeps sending mail.
+    source
+        .upsert_email_provider_config(
+            &sid_core::models::SealedEmailProvider {
+                server: sid_core::models::MailServer::Microsoft365,
+                from_address: "noreply@sid.example.com".into(),
+                from_display_name: "Example site".into(),
+                reply_to: "help@sid.example.com".into(),
+                auth_type: sid_core::models::SmtpAuthMethod::XOAuth2,
+                username: "mail@sid.example.com".into(),
+                sealed_password: String::new(),
+                xoauth2: Some(sid_core::models::SealedXOAuth2 {
+                    provider: sid_core::models::XOAuth2Provider::M365,
+                    tenant_id: Some("tenant".into()),
+                    client_id: "client".into(),
+                    sealed_client_secret: "sealed-secret".into(),
+                    sealed_service_account_key: None,
+                    token_endpoint: None,
+                }),
+            }
+            .into_config(),
+            ctx(),
+        )
+        .await
+        .unwrap();
     // The site's sealed key and its enrollment, with a chain of two: the
     // moved installation is the same site, signing with the same key.
     sid_plugin::instance_secret_store::InstanceSecretStore::insert_instance_secret(

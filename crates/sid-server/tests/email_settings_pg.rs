@@ -9,13 +9,13 @@ use crate::common;
 
 use std::sync::Arc;
 
-use common::{issue_admin_token, test_jwt, test_key_manager, test_revocation};
+use common::{issue_admin_token, test_jwt, test_revocation};
 use secrecy::ExposeSecret;
 use sid_core::models::{AuditEntry, SmtpAuthMethod, SmtpEncryption};
 use sid_plugin::StorageBackend;
 use sid_proto::sid::v1::admin::realm_service_server::RealmService;
 use sid_proto::sid::v1::admin::{
-    EmailSettings, SmtpAuthType, SmtpEncryptionType, XoAuth2ProviderType,
+    EmailProvider, EmailSettings, SmtpAuthType, SmtpEncryptionType, XoAuth2ProviderType,
 };
 use sid_server::grpc::realm_service::RealmServiceImpl;
 use tonic::Request;
@@ -38,7 +38,7 @@ async fn realm(storage: Arc<dyn StorageBackend>) -> RealmServiceImpl {
         storage.clone(),
         test_jwt().shared_verifier(),
         test_revocation(),
-        test_key_manager(),
+        common::test_mail_settings(storage.clone()),
         common::test_web_settings(storage),
     )
 }
@@ -70,6 +70,7 @@ async fn an_ordinary_save_keeps_the_stored_login() {
         // PLAIN.
         let saved = svc
             .update_email_settings(admin(EmailSettings {
+                provider: EmailProvider::Custom as i32,
                 smtp_host: "smtp.sid.example.com".into(),
                 smtp_port: 587,
                 from_address: "noreply@sid.example.com".into(),
@@ -99,6 +100,7 @@ async fn an_ordinary_save_keeps_the_stored_login() {
         // XOAUTH2, the mailbox kept the same way.
         let saved = svc
             .update_email_settings(admin(EmailSettings {
+                provider: EmailProvider::Custom as i32,
                 smtp_host: "smtp.office365.com".into(),
                 smtp_port: 587,
                 from_address: "noreply@sid.example.com".into(),
@@ -142,12 +144,24 @@ async fn an_ordinary_save_keeps_the_stored_login() {
         // one's endpoint override is still stored. Its secret is not carried;
         // the values given are taken as given, the same endpoint as the
         // stored one included; a secret this provider does not use (an M365
-        // client secret for Google) and a PLAIN password are not stored.
+        // client secret for Google) and a PLAIN password are not stored. Its
+        // own login and key must be given: without them it is refused.
+        let google = EmailSettings {
+            xoauth2_provider: XoAuth2ProviderType::Xoauth2ProviderTypeGoogle as i32,
+            ..as_read_back(&saved, "Google")
+        };
+        let refused = svc
+            .update_email_settings(admin(google))
+            .await
+            .expect_err("the former account's login was carried");
+        assert_eq!(refused.code(), tonic::Code::InvalidArgument);
         svc.update_email_settings(admin(EmailSettings {
             xoauth2_provider: XoAuth2ProviderType::Xoauth2ProviderTypeGoogle as i32,
             xoauth2_tenant_id: String::new(),
             xoauth2_client_id: "mailer@sid-project.iam.example.com".into(),
             xoauth2_client_secret: "stale-m365-secret".into(),
+            xoauth2_service_account_key: "{}".into(),
+            username: "google@sid.example.com".into(),
             xoauth2_token_endpoint: "https://login.sid.example.com/token".into(),
             password: "stale-plain-password".into(),
             ..as_read_back(&saved, "Google")
@@ -155,7 +169,7 @@ async fn an_ordinary_save_keeps_the_stored_login() {
         .await
         .unwrap();
         let stored = storage.get_email_provider_config().await.unwrap().unwrap();
-        assert!(stored.username.is_empty());
+        assert_eq!(stored.username, "google@sid.example.com");
         assert!(
             stored.password.expose_secret().is_empty(),
             "a PLAIN password was stored for XOAUTH2"
@@ -208,6 +222,7 @@ async fn values_outside_the_contract_are_refused_and_change_nothing() {
             .unwrap();
         let svc = realm(storage.clone()).await;
         let valid = EmailSettings {
+            provider: EmailProvider::Custom as i32,
             smtp_host: "smtp.sid.example.com".into(),
             smtp_port: 465,
             from_address: "noreply@sid.example.com".into(),
@@ -246,8 +261,8 @@ async fn values_outside_the_contract_are_refused_and_change_nothing() {
                 .expect_err("an invalid value was taken");
             assert_eq!(refused.code(), tonic::Code::InvalidArgument, "{invalid:?}");
             let stored = storage.get_email_provider_config().await.unwrap().unwrap();
-            assert_eq!(stored.smtp_port, 465);
-            assert_eq!(stored.encryption, SmtpEncryption::SslTls);
+            assert_eq!(stored.server.port(), 465);
+            assert_eq!(stored.server.encryption(), SmtpEncryption::SslTls);
             assert_eq!(stored.auth_type, SmtpAuthMethod::UsernamePassword);
             assert_eq!(stored.username, "mailer");
         }
@@ -255,6 +270,7 @@ async fn values_outside_the_contract_are_refused_and_change_nothing() {
         // Unset encryption, authentication and port: the contract's
         // defaults (STARTTLS on 587, no authentication).
         svc.update_email_settings(admin(EmailSettings {
+            provider: EmailProvider::Custom as i32,
             smtp_host: "smtp.sid.example.com".into(),
             from_address: "noreply@sid.example.com".into(),
             ..Default::default()
@@ -262,12 +278,13 @@ async fn values_outside_the_contract_are_refused_and_change_nothing() {
         .await
         .unwrap();
         let stored = storage.get_email_provider_config().await.unwrap().unwrap();
-        assert_eq!(stored.encryption, SmtpEncryption::Starttls);
+        assert_eq!(stored.server.encryption(), SmtpEncryption::Starttls);
         assert_eq!(stored.auth_type, SmtpAuthMethod::None);
-        assert_eq!(stored.smtp_port, 587);
+        assert_eq!(stored.server.port(), 587);
 
         // An explicit NONE is no unset value: no TLS, and port 25 by default.
         svc.update_email_settings(admin(EmailSettings {
+            provider: EmailProvider::Custom as i32,
             smtp_host: "relay.sid.example.com".into(),
             from_address: "noreply@sid.example.com".into(),
             encryption: SmtpEncryptionType::None as i32,
@@ -277,8 +294,8 @@ async fn values_outside_the_contract_are_refused_and_change_nothing() {
         .await
         .unwrap();
         let stored = storage.get_email_provider_config().await.unwrap().unwrap();
-        assert_eq!(stored.encryption, SmtpEncryption::None);
-        assert_eq!(stored.smtp_port, 25);
+        assert_eq!(stored.server.encryption(), SmtpEncryption::None);
+        assert_eq!(stored.server.port(), 25);
     })
     .await;
 }

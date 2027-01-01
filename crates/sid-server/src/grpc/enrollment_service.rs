@@ -35,6 +35,7 @@ pub(crate) fn refusal(e: EnrollmentError) -> Status {
             not_found(ErrorReason::InviteNotFound, "Invite", id.to_string())
         }
         EnrollmentError::Site(e) => crate::grpc::federation_site_service::refusal(e),
+        EnrollmentError::Page(e) => crate::grpc::auth_service::page_refusal(e),
     }
 }
 
@@ -102,7 +103,14 @@ impl EnrollmentServiceImpl {
     /// Serve `public` each enrollment policy this service commits at once.
     #[must_use]
     pub fn projected_to(mut self, public: Arc<sid::public_settings::PublicSettings>) -> Self {
-        self.enrollment = Enrollment::new(self.storage.clone()).projected_to(public);
+        self.enrollment = self.enrollment.projected_to(public);
+        self
+    }
+
+    /// Link each invite to the registration page `pages` names for it.
+    #[must_use]
+    pub fn with_action_pages(mut self, pages: Arc<sid::action_pages::ActionPages>) -> Self {
+        self.enrollment = self.enrollment.with_pages(pages);
         self
     }
 

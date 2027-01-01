@@ -1,5 +1,6 @@
 use super::*;
-use crate::channels::smtp::SmtpConfig;
+use crate::channels::smtp::{SmtpChannel, SmtpConfig};
+use sid_core::models::{EmailProviderConfig, MailServer, SmtpAuthMethod, SmtpEncryption};
 use sid_proto::sid::v1::admin::notification_template_service_client::NotificationTemplateServiceClient;
 use sid_proto::sid::v1::admin::notification_template_service_server::{
     NotificationTemplateService, NotificationTemplateServiceServer,
@@ -57,6 +58,24 @@ async fn installation() -> Installation {
     }
 }
 
+/// An open relay sending as `from`; nothing listens there.
+fn relay(from: &str) -> EmailProviderConfig {
+    EmailProviderConfig {
+        server: MailServer::Custom {
+            host: "localhost".into(),
+            port: 587,
+            encryption: SmtpEncryption::Starttls,
+        },
+        from_address: from.into(),
+        from_display_name: "StructuredID".into(),
+        reply_to: String::new(),
+        auth_type: SmtpAuthMethod::None,
+        username: String::new(),
+        password: secrecy::SecretBox::new(Box::new(String::new())),
+        xoauth2: None,
+    }
+}
+
 /// The configuration of a test server, built after the test application has
 /// selected its TLS backend, as the binary does before building its server.
 fn test_config(api: sid_auth::config::ReceiverConfig) -> NotifyConfig {
@@ -67,8 +86,7 @@ fn test_config(api: sid_auth::config::ReceiverConfig) -> NotifyConfig {
         grpc_bind: "127.0.0.1:0".parse().unwrap(),
         receiver: sid_core::models::WorkRecipient::new(crate::config::DEFAULT_RECEIVER).unwrap(),
         event_receivers: Vec::new(),
-        smtp: SmtpConfig::default(),
-        smtp_enabled: true,
+        email: Some(relay("noreply@sid.example.com")),
         webhook_enabled: true,
         vapid: None,
         web_push_reach: crate::channels::web_push::PushReach::Public,
@@ -167,11 +185,21 @@ async fn test_server_init_registers_channels() {
 async fn test_server_init_no_smtp() {
     let installation = installation().await;
     let mut config = test_config(installation.api.clone());
-    config.smtp_enabled = false;
+    config.email = None;
     let server = NotifyServer::new(config).await.unwrap();
     let channels = server.dispatcher.channel_ids();
     assert!(!channels.contains(&"email".to_string()));
     assert!(channels.contains(&"webhook".to_string()));
+}
+
+/// Settings that make no email channel stop the start, rather than leaving
+/// the service running without email.
+#[tokio::test]
+async fn test_server_with_unusable_email_settings_does_not_start() {
+    let installation = installation().await;
+    let mut config = test_config(installation.api.clone());
+    config.email = Some(relay("noreply"));
+    assert!(NotifyServer::new(config).await.is_err());
 }
 
 #[tokio::test]

@@ -86,16 +86,26 @@ async fn a_principal_of_an_unreadable_type_is_not_released() {
 /// storage error; a known one reads as stored.
 #[tokio::test]
 async fn a_damaged_mail_provider_row_is_refused() {
-    use sid_core::models::{SmtpAuthMethod, SmtpEncryption};
+    use sid_core::models::{MailServer, SmtpAuthMethod, SmtpEncryption};
     in_isolated_postgres(|backend| async move {
         let pool = backend.pool();
-        sqlx::query("INSERT INTO email_provider_config (id) VALUES ($1)")
-            .bind(uuid::Uuid::now_v7())
-            .execute(pool)
-            .await
-            .unwrap();
+        sqlx::query(
+            "INSERT INTO email_provider_config (id, provider, smtp_host, smtp_port, encryption)
+             VALUES ($1, 'custom', 'smtp.sid.example.com', 587, 'starttls')",
+        )
+        .bind(uuid::Uuid::now_v7())
+        .execute(pool)
+        .await
+        .unwrap();
         let read = backend.get_email_provider_config().await.unwrap().unwrap();
-        assert_eq!(read.encryption, SmtpEncryption::Starttls);
+        assert_eq!(
+            read.server,
+            MailServer::Custom {
+                host: "smtp.sid.example.com".into(),
+                port: 587,
+                encryption: SmtpEncryption::Starttls,
+            }
+        );
         assert_eq!(read.auth_type, SmtpAuthMethod::None);
 
         for damage in [
@@ -104,6 +114,8 @@ async fn a_damaged_mail_provider_row_is_refused() {
             "UPDATE email_provider_config SET auth_type = 'none', oauth2_provider = 'azure'",
             "UPDATE email_provider_config SET oauth2_provider = NULL, smtp_port = 70000",
             "UPDATE email_provider_config SET smtp_port = 0",
+            "UPDATE email_provider_config SET provider = 'gmail',
+                smtp_host = NULL, smtp_port = NULL, encryption = NULL",
         ] {
             sqlx::query(damage).execute(pool).await.unwrap();
             assert!(
@@ -3541,6 +3553,7 @@ async fn test_reset_session_save_get_update() {
         profile.id,
         "reset@sid.example.com".into(),
         "reset@sid.example.com".into(),
+        common::own_page("reset/new"),
         [0xA7; 32],
     );
     backend

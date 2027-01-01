@@ -23,8 +23,8 @@ use sid_core::{Error as SidError, Result as SidResult};
 use super::{
     CoordinodeBackend, Decision, Params, Row, Statements, finalize, get_bool, get_bytes, get_id,
     get_int, get_opt_bytes, get_opt_id, get_opt_text, get_opt_time, get_opt_uuid, get_parsed,
-    get_text, get_texts, get_time, hold_first, key, opt_text, opt_time, sorted_page, texts, time,
-    uuid,
+    get_text, get_texts, get_time, hold_first, key, opt_text, opt_time, opt_uuid, sorted_page,
+    texts, time, uuid,
 };
 
 /// The scope both installation policies are recorded under.
@@ -34,7 +34,8 @@ const INVITE: &str = "i.id AS id, i.code AS code, i.created_by AS created_by,
     i.created_by_machine AS created_by_machine, i.created_by_name AS created_by_name,
     i.metadata_keys AS metadata_keys, i.metadata_values AS metadata_values,
     i.max_uses AS max_uses, i.use_count AS use_count, i.expires_at AS expires_at,
-    i.active AS active, i.created_at AS created_at";
+    i.active AS active, i.page_url AS page_url, i.application_id AS application_id,
+    i.page_registration AS page_registration, i.created_at AS created_at";
 
 const SOURCE: &str = "s.profile_id AS profile_id, s.source_type AS source_type,
     s.source_id AS source_id, s.referrer_id AS referrer_id, s.utm_source AS utm_source,
@@ -319,6 +320,11 @@ fn invite(row: &Row) -> SidResult<Invite> {
         use_count: count(get_int(row, "use_count")?, "use_count")?,
         expires_at: get_opt_time(row, "expires_at")?,
         active: get_bool(row, "active")?,
+        page: crate::stored_page::optional_page(
+            get_opt_text(row, "page_url")?.as_deref(),
+            get_opt_id(row, "application_id")?,
+            get_opt_uuid(row, "page_registration")?,
+        )?,
         created_at: get_time(row, "created_at")?,
     })
 }
@@ -895,7 +901,9 @@ impl CoordinodeBackend {
                         created_by: $created_by, created_by_machine: $created_by_machine,
                         created_by_name: $created_by_name, metadata_keys: $keys,
                         metadata_values: $values, max_uses: $max_uses, use_count: $use_count,
-                        expires_at: $expires_at, active: $active, created_at: $created_at})",
+                        expires_at: $expires_at, active: $active, page_url: $page_url,
+                        application_id: $application_id,
+                        page_registration: $page_registration, created_at: $created_at})",
                     Params::default()
                         .with("id", uuid(i.id.as_uuid()))
                         .with("code", Value::String(i.code.clone()))
@@ -909,6 +917,23 @@ impl CoordinodeBackend {
                         .with("use_count", Value::Int(i64::from(i.use_count)))
                         .with("expires_at", opt_time(i.expires_at))
                         .with("active", Value::Bool(i.active))
+                        .with(
+                            "page_url",
+                            opt_text(i.page.as_ref().map(|p| p.url.as_str())),
+                        )
+                        .with(
+                            "application_id",
+                            opt_uuid(
+                                i.page
+                                    .as_ref()
+                                    .and_then(|p| p.requested_for.as_ref())
+                                    .map(|of| of.application.as_uuid()),
+                            ),
+                        )
+                        .with(
+                            "page_registration",
+                            opt_uuid(i.page.as_ref().and_then(|p| p.registration()).as_ref()),
+                        )
                         .with("created_at", time(i.created_at)),
                 )?;
             }

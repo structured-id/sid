@@ -541,6 +541,9 @@ pub async fn test_sign_in_records_move_as_stored(backend: &dyn StorageBackend) {
         profile.id,
         "records@sid.example.com".into(),
         "records@sid.example.com".into(),
+        sid_core::models::BoundPage::own(
+            "https://sid.example.com/account/reset/new".parse().unwrap(),
+        ),
         [0xEB; 32],
     );
     reset.status = ResetSessionStatus::Completed;
@@ -594,6 +597,7 @@ pub async fn test_enrollment_records_move_as_stored(backend: &dyn StorageBackend
         use_count: 1,
         expires_at: None,
         active: true,
+        page: None,
         created_at: instant(),
     };
     backend

@@ -30,6 +30,7 @@ mod consent;
 mod contact;
 mod device;
 mod directory;
+mod email_provider;
 mod enrollment;
 mod entry_connection;
 mod flow_action;
@@ -1960,6 +1961,13 @@ impl StorageBackend for SqliteBackend {
         kind: sid_core::models::SystemIntegration,
     ) -> SidResult<Option<sid_core::models::Application>> {
         self.system_application_impl(kind).await
+    }
+
+    async fn applications_of_frontend(
+        &self,
+        origin: &str,
+    ) -> SidResult<Vec<sid_core::models::Application>> {
+        self.applications_of_frontend_impl(origin).await
     }
 
     async fn list_applications_by_project(
@@ -4133,20 +4141,16 @@ impl StorageBackend for SqliteBackend {
             .await
     }
     // === EMAIL PROVIDER CONFIGURATION ===
-    // Refused rather than kept: provider credentials must not be stored in
-    // clear, and this backend has no sealed storage for them.
     async fn get_email_provider_config(
         &self,
     ) -> SidResult<Option<sid_core::models::EmailProviderConfig>> {
-        Ok(None)
+        self.email_provider_impl().await
     }
     async fn upsert_email_provider_config(
         &self,
-        _config: &sid_core::models::EmailProviderConfig,
-        _ctx: MutationContext,
+        config: &sid_core::models::EmailProviderConfig,
+        ctx: MutationContext,
     ) -> SidResult<()> {
-        Err(SidError::Validation(
-            "the embedded SQLite backend does not store an email provider; configure it through the notification service settings".into(),
-        ))
+        self.set_email_provider_impl(config, ctx).await
     }
 }

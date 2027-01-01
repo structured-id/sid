@@ -55,6 +55,9 @@ async fn verified_reset(svc: &TestServices, profile: &Profile) -> PasswordHistor
         profile.id,
         "alice@sid.example.com".into(),
         "alice@sid.example.com".into(),
+        sid_core::models::BoundPage::own(
+            "https://sid.example.com/account/reset/new".parse().unwrap(),
+        ),
         token_hash,
     );
     svc.storage

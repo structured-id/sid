@@ -177,6 +177,9 @@ async fn reset(h: &Harness, profile: &Profile) {
         profile.id,
         "race@sid.example.com".into(),
         "race@sid.example.com".into(),
+        sid_core::models::BoundPage::own(
+            "https://sid.example.com/account/reset/new".parse().unwrap(),
+        ),
         token_hash,
     );
     h.storage

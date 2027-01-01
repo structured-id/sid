@@ -49,6 +49,7 @@ impl MockStorage {
                 name: "app".into(),
                 system: None,
                 operated_by_organization: false,
+                pages: None,
                 revision: 0,
                 created_at: now,
                 updated_at: now,
@@ -1562,6 +1563,12 @@ impl sid_plugin::StorageBackend for MockStorage {
         &self,
         _: sid_core::models::SystemIntegration,
     ) -> Result<Option<sid_core::models::Application>> {
+        unimplemented!()
+    }
+    async fn applications_of_frontend(
+        &self,
+        _: &str,
+    ) -> Result<Vec<sid_core::models::Application>> {
         unimplemented!()
     }
     async fn list_applications_by_project(

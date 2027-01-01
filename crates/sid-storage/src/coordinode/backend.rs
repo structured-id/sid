@@ -42,13 +42,6 @@ use uuid::Uuid;
 
 use super::CoordinodeBackend;
 
-/// The refusal of `capability`, which this backend does not hold.
-fn refused<T>(capability: &str) -> Result<T> {
-    Err(SidError::Unavailable(format!(
-        "CoordiNode storage does not hold {capability}"
-    )))
-}
-
 #[async_trait]
 impl ClientResourceRegistry for CoordinodeBackend {
     async fn get_oauth2_client(&self, client_id: &str) -> Result<Option<OAuth2Client>> {
@@ -1207,6 +1200,13 @@ impl StorageBackend for CoordinodeBackend {
         kind: sid_core::models::SystemIntegration,
     ) -> Result<Option<sid_core::models::Application>> {
         CoordinodeBackend::system_application(self, kind).await
+    }
+
+    async fn applications_of_frontend(
+        &self,
+        origin: &str,
+    ) -> Result<Vec<sid_core::models::Application>> {
+        CoordinodeBackend::applications_of_frontend(self, origin).await
     }
 
     async fn list_applications_by_project(
@@ -3200,21 +3200,18 @@ impl StorageBackend for CoordinodeBackend {
     }
 
     // === EMAIL PROVIDER ===
-    // Refused rather than kept: provider credentials must not be stored in
-    // clear, and this backend has no sealed storage for them. Nothing is
-    // ever stored, so none is configured here.
 
     async fn get_email_provider_config(
         &self,
     ) -> Result<Option<sid_core::models::EmailProviderConfig>> {
-        Ok(None)
+        self.email_provider().await
     }
 
     async fn upsert_email_provider_config(
         &self,
-        _config: &sid_core::models::EmailProviderConfig,
-        _ctx: MutationContext,
+        config: &sid_core::models::EmailProviderConfig,
+        ctx: MutationContext,
     ) -> Result<()> {
-        refused("the email provider configuration")
+        self.set_email_provider(config, ctx).await
     }
 }

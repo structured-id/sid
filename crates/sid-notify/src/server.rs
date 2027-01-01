@@ -5,7 +5,7 @@
 //! them through NotificationDispatcher, and exposes gRPC API for
 //! template/webhook/DLQ management.
 
-use crate::channels::smtp::SmtpChannel;
+use crate::channels::email_channel;
 use crate::channels::web_push::WebPushChannel;
 use crate::channels::webhook::WebhookChannel;
 use crate::config::NotifyConfig;
@@ -16,6 +16,7 @@ use crate::routing::RoutingTable;
 use crate::template::TemplateEngine;
 use crate::template_store::TemplateStore;
 
+use anyhow::Context;
 use prost::Message;
 use sid_auth::receiver::Receiver;
 use sid_authn::event_relay::{EventDeliveryHandler, EventRelayHandler};
@@ -66,23 +67,21 @@ impl NotifyServer {
         let mut dispatcher = NotificationDispatcher::new();
 
         // Register enabled channels.
-        if config.smtp_enabled {
-            match SmtpChannel::new(config.smtp.clone()) {
-                Ok(channel) => {
-                    dispatcher.register_channel(Arc::new(channel) as Arc<dyn NotificationChannel>);
-                    info!(
-                        host = %config.smtp.host,
-                        port = config.smtp.port,
-                        "SMTP channel registered"
-                    );
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        error = %e,
-                        "SMTP channel disabled — invalid configuration"
-                    );
-                }
+        match &config.email {
+            Some(email) => {
+                // Settings that make no channel stop the start: without it
+                // every email would fail one by one.
+                dispatcher.register_channel(
+                    email_channel(email)
+                        .context("the SID_SMTP_* settings make no email channel")?,
+                );
+                info!(
+                    provider = email.server.provider(),
+                    sign_in = email.auth_type.as_str(),
+                    "email channel registered"
+                );
             }
+            None => warn!("no email provider is configured: no email is sent"),
         }
 
         if config.webhook_enabled {

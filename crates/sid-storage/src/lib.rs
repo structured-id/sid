@@ -108,6 +108,13 @@ pub mod key_versions;
     feature = "storage-coordinode-network"
 ))]
 mod policy_evidence;
+#[cfg(any(
+    feature = "storage-pg",
+    feature = "storage-sqlite",
+    feature = "storage-coordinode",
+    feature = "storage-coordinode-network"
+))]
+mod stored_page;
 
 /// `config` as the SQL stores keep it: its times at the microseconds their
 /// timestamp columns hold, so the content in `data` and the record read

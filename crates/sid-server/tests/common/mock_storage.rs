@@ -647,6 +647,7 @@ impl MockStorage {
                 name: client.client_name.clone(),
                 system: None,
                 operated_by_organization: false,
+                pages: None,
                 revision: 0,
                 created_at: client.created_at,
                 updated_at: client.created_at,
@@ -671,6 +672,7 @@ impl MockStorage {
                 name: "Account".into(),
                 system: Some(sid_core::models::SystemIntegration::Account),
                 operated_by_organization: false,
+                pages: None,
                 revision: 0,
                 created_at: client.created_at,
                 updated_at: client.created_at,
@@ -4708,6 +4710,18 @@ impl StorageBackend for MockStorage {
             .cloned())
     }
 
+    async fn applications_of_frontend(&self, origin: &str) -> SidResult<Vec<Application>> {
+        Ok(self
+            .inner
+            .lock()
+            .unwrap()
+            .applications
+            .values()
+            .filter(|a| a.pages.as_ref().is_some_and(|p| p.origin() == origin))
+            .cloned()
+            .collect())
+    }
+
     async fn list_applications_by_project(
         &self,
         project_id: ProjectId,
@@ -4744,6 +4758,7 @@ impl StorageBackend for MockStorage {
         let stored = inner.applications.get_mut(&app.id).expect("checked above");
         stored.name = app.name.clone();
         stored.operated_by_organization = app.operated_by_organization;
+        stored.pages = app.pages.clone();
         stored.updated_at = app.updated_at;
         stored.revision += 1;
         Ok(true)

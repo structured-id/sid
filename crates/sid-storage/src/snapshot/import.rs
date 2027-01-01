@@ -566,6 +566,18 @@ pub async fn import(
     {
         result.policies += 1;
     }
+    // The email provider moves the same way: a target that holds one keeps it.
+    if let Some(provider) = &snapshot.email_provider
+        && backend.get_email_provider_config().await?.is_none()
+    {
+        backend
+            .upsert_email_provider_config(
+                &provider.clone().into_config(),
+                audit("import_email_provider", "installation"),
+            )
+            .await?;
+        result.policies += 1;
+    }
     // The site's key first, insert-only and read back: the enrollment held
     // next certifies it, and a concurrent initializer never replaces it.
     if let Some(key) = &snapshot.federation_site_key {

@@ -477,6 +477,7 @@ async fn a_resource_another_release_created_first_takes_these_actions() {
                 name: "Corporate Profile API".into(),
                 system: None,
                 operated_by_organization: false,
+                pages: None,
                 revision: 0,
                 created_at: now,
                 updated_at: now,

@@ -16,8 +16,7 @@ use async_trait::async_trait;
 use jiff::Timestamp;
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
 use lettre::{
-    AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor,
-    message::{Mailbox, MultiPart, SinglePart, header::ContentType},
+    AsyncSmtpTransport, AsyncTransport, Tokio1Executor,
     transport::smtp::{
         PoolConfig,
         authentication::{Credentials, Mechanism},
@@ -26,13 +25,16 @@ use lettre::{
 use reqwest::Client;
 use secrecy::{ExposeSecret, SecretBox};
 use serde::{Deserialize, Serialize};
+use sid_core::models::{EmailProviderConfig, XOAuth2Config, XOAuth2Provider};
 use sid_plugin::notification::{
     ChannelHealth, DeliveryError, DeliveryReceipt, NotificationChannel, Recipient, RenderedMessage,
 };
 use tokio::sync::Mutex;
 use tracing::{debug, info, warn};
 
-use crate::channels::smtp::SmtpTlsMode;
+use super::email::{EmailChannelError, tls_mode};
+use super::envelope::Sender;
+use super::smtp::{SmtpBuildError, SmtpTlsMode};
 
 // ── Error ────────────────────────────────────────────────────────────────────
 
@@ -104,8 +106,10 @@ struct TokenErrorResponse {
 /// with `grant_type=client_credentials` and scope
 /// `https://outlook.office365.com/.default`.
 ///
-/// Requires the Azure AD application to have the `SMTP.SendMail` (or
-/// `Mail.Send`) application permission granted by a tenant administrator.
+/// Requires the Azure AD application to have the `SMTP.SendAsApp` application
+/// permission of Office 365 Exchange Online granted by a tenant
+/// administrator, and a service principal in Exchange with access to the
+/// mailbox.
 #[derive(Debug)]
 pub struct M365TokenProvider {
     /// Azure AD tenant ID (GUID or domain, e.g. `contoso.onmicrosoft.com`).
@@ -293,6 +297,8 @@ pub struct XOAuth2SmtpConfig {
     pub user_email: String,
     pub from_address: String,
     pub from_name: String,
+    /// Address replies go to; empty for none.
+    pub reply_to: String,
     pub pool_size: u32,
 }
 
@@ -304,6 +310,7 @@ pub struct XOAuth2SmtpConfig {
 /// task refreshes at a time; other tasks wait and then share the new transport.
 pub struct XOAuth2SmtpChannel {
     config: XOAuth2SmtpConfig,
+    sender: Sender,
     provider: Arc<dyn XOAuth2TokenProvider>,
     state: Mutex<Option<CachedState>>,
 }
@@ -323,13 +330,17 @@ impl XOAuth2SmtpChannel {
     ///
     /// The channel does NOT fetch a token or open a connection at construction
     /// time.  The first `deliver` or `health` call triggers the initial token
-    /// fetch.
-    pub fn new(config: XOAuth2SmtpConfig, provider: Arc<dyn XOAuth2TokenProvider>) -> Self {
-        Self {
+    /// fetch. A sender that is no address is refused here.
+    pub fn new(
+        config: XOAuth2SmtpConfig,
+        provider: Arc<dyn XOAuth2TokenProvider>,
+    ) -> Result<Self, SmtpBuildError> {
+        Ok(Self {
+            sender: Sender::new(&config.from_address, &config.from_name, &config.reply_to)?,
             config,
             provider,
             state: Mutex::new(None),
-        }
+        })
     }
 
     /// Return a valid SMTP transport, refreshing the token if needed.
@@ -407,56 +418,6 @@ impl XOAuth2SmtpChannel {
 
         Ok(transport)
     }
-
-    fn build_message(
-        &self,
-        to_address: &str,
-        message: &RenderedMessage,
-        message_id: &str,
-    ) -> Result<Message, String> {
-        let from_mailbox: Mailbox =
-            format!("{} <{}>", self.config.from_name, self.config.from_address)
-                .parse()
-                .map_err(|e: lettre::address::AddressError| e.to_string())?;
-
-        let to_mailbox: Mailbox = to_address
-            .parse()
-            .map_err(|e: lettre::address::AddressError| e.to_string())?;
-
-        let subject = message.subject.as_deref().unwrap_or("Notification");
-
-        let email = match message.body_text.as_deref() {
-            Some(plain) if !plain.is_empty() => Message::builder()
-                .from(from_mailbox)
-                .to(to_mailbox)
-                .subject(subject)
-                .message_id(Some(format!("<{message_id}@sid>")))
-                .multipart(
-                    MultiPart::alternative()
-                        .singlepart(
-                            SinglePart::builder()
-                                .header(ContentType::TEXT_PLAIN)
-                                .body(plain.to_owned()),
-                        )
-                        .singlepart(
-                            SinglePart::builder()
-                                .header(ContentType::TEXT_HTML)
-                                .body(message.body.clone()),
-                        ),
-                )
-                .map_err(|e: lettre::error::Error| e.to_string())?,
-            _ => Message::builder()
-                .from(from_mailbox)
-                .to(to_mailbox)
-                .subject(subject)
-                .message_id(Some(format!("<{message_id}@sid>")))
-                .header(ContentType::TEXT_HTML)
-                .body(message.body.clone())
-                .map_err(|e: lettre::error::Error| e.to_string())?,
-        };
-
-        Ok(email)
-    }
 }
 
 #[async_trait]
@@ -489,8 +450,9 @@ impl NotificationChannel for XOAuth2SmtpChannel {
         let message_id = uuid::Uuid::now_v7().to_string();
 
         let email = self
-            .build_message(email_addr, message, &message_id)
-            .map_err(DeliveryError::InvalidRecipient)?;
+            .sender
+            .message(email_addr, message, &message_id)
+            .map_err(|e| DeliveryError::InvalidRecipient(e.to_string()))?;
 
         // No subject: rendered content (a sign-in code in the otp subject)
         // never reaches the logs.
@@ -562,24 +524,17 @@ impl NotificationChannel for XOAuth2SmtpChannel {
 
 // ── Builder helpers ───────────────────────────────────────────────────────────
 
-/// Build an `XOAuth2SmtpChannel` from a domain `EmailProviderConfig`.
-///
-/// Returns `None` when `auth_type` is not XOAUTH2 or `xoauth2` config is absent.
-pub fn channel_from_email_config(
-    cfg: &sid_core::models::EmailProviderConfig,
-) -> Result<Option<XOAuth2SmtpChannel>, sid_plugin::http::HttpClientError> {
-    use sid_core::models::{SmtpAuthMethod, SmtpEncryption, XOAuth2Provider};
-
-    if cfg.auth_type != SmtpAuthMethod::XOAuth2 {
-        return Ok(None);
-    }
-    let Some(x) = cfg.xoauth2.as_ref() else {
-        return Ok(None);
-    };
-
-    let http = sid_plugin::client_builder()?
+/// The channel of `cfg`, which signs in with the tokens of `x`.
+pub(super) fn channel(
+    cfg: &EmailProviderConfig,
+    x: &XOAuth2Config,
+) -> Result<XOAuth2SmtpChannel, EmailChannelError> {
+    let client = |e: &dyn std::fmt::Display| EmailChannelError::XOAuth2Client(e.to_string());
+    let http = sid_plugin::client_builder()
+        .map_err(|e| client(&e))?
         .timeout(Duration::from_secs(10))
-        .build()?;
+        .build()
+        .map_err(|e| client(&e))?;
 
     let provider: Arc<dyn XOAuth2TokenProvider> = match x.provider {
         XOAuth2Provider::M365 => Arc::new(M365TokenProvider {
@@ -601,24 +556,19 @@ pub fn channel_from_email_config(
         }),
     };
 
-    let tls_mode = match cfg.encryption {
-        SmtpEncryption::SslTls => SmtpTlsMode::Tls,
-        SmtpEncryption::None => SmtpTlsMode::None,
-        SmtpEncryption::Starttls => SmtpTlsMode::StartTls,
-    };
-
-    Ok(Some(XOAuth2SmtpChannel::new(
+    Ok(XOAuth2SmtpChannel::new(
         XOAuth2SmtpConfig {
-            host: cfg.smtp_host.clone(),
-            port: cfg.smtp_port,
-            tls_mode,
+            host: cfg.server.host().to_owned(),
+            port: cfg.server.port(),
+            tls_mode: tls_mode(cfg.server.encryption()),
             user_email: x.user_email.clone(),
-            from_address: cfg.from_address.clone(),
+            from_address: cfg.sender_address().to_owned(),
             from_name: cfg.from_display_name.clone(),
+            reply_to: cfg.reply_to.clone(),
             pool_size: 5,
         },
         provider,
-    )))
+    )?)
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────

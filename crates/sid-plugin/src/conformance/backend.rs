@@ -16,6 +16,7 @@ pub mod admin_claim;
 pub mod admitted_disclosure;
 mod all;
 pub mod application;
+pub mod application_pages;
 pub mod assignment_set;
 pub mod audit_chain;
 pub mod audit_retention;
@@ -990,6 +991,7 @@ fn test_invite(created_by: ProfileId, max_uses: u32) -> sid_core::models::Invite
         use_count: 0,
         expires_at: None,
         active: true,
+        page: None,
         created_at: Timestamp::now(),
     }
 }
@@ -2068,6 +2070,9 @@ pub async fn test_password_reset_completes_once(backend: &dyn StorageBackend) {
         profile.id,
         "r@sid.example.com".into(),
         "R@sid.example.com".into(),
+        sid_core::models::BoundPage::own(
+            "https://sid.example.com/account/reset/new".parse().unwrap(),
+        ),
         [0xA7; 32],
     );
     reset.sealed_token = b"sealed".to_vec();
@@ -2156,6 +2161,9 @@ pub async fn test_password_reset_completes_once(backend: &dyn StorageBackend) {
         profile.id,
         "r@sid.example.com".into(),
         "r@sid.example.com".into(),
+        sid_core::models::BoundPage::own(
+            "https://sid.example.com/account/reset/new".parse().unwrap(),
+        ),
         [0xB8; 32],
     );
     expired.expires_at = Timestamp::now() - Duration::from_secs(1);
@@ -2216,6 +2224,9 @@ pub async fn test_password_reset_ends_and_fences_old_sign_ins(backend: &dyn Stor
             profile.id,
             "f@sid.example.com".into(),
             "f@sid.example.com".into(),
+            sid_core::models::BoundPage::own(
+                "https://sid.example.com/account/reset/new".parse().unwrap(),
+            ),
             [0xC9; 32],
         );
         backend
@@ -3805,6 +3816,9 @@ pub async fn test_magic_link_crud(backend: &dyn StorageBackend) {
         // A spelling the key folds: the stored one is kept as given.
         destination: format!("M.L+{}@sid.example.com", id.simple()),
         token_hash: format!("hash_{}", id),
+        page: sid_core::models::BoundPage::own(
+            "https://sid.example.com/account/verify".parse().unwrap(),
+        ),
         sealed_token: vec![0xA5, 0x00, 0x5A],
         consumed: false,
         created_at: Timestamp::now(),
@@ -3875,6 +3889,9 @@ pub async fn test_reset_session_create_never_replaces(backend: &dyn StorageBacke
         profile.id,
         "r@sid.example.com".into(),
         "r@sid.example.com".into(),
+        sid_core::models::BoundPage::own(
+            "https://sid.example.com/account/reset/new".parse().unwrap(),
+        ),
         [0xDA; 32],
     );
     backend

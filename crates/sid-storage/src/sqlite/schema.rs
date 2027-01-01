@@ -546,6 +546,10 @@ CREATE TABLE IF NOT EXISTS applications (
     system_integration TEXT UNIQUE,
     -- Whether the installation's organization operates it, as declared.
     operated_by_organization INTEGER NOT NULL CHECK (operated_by_organization IN (0, 1)),
+    -- The pages its frontend serves (JSON, read and written whole), and that
+    -- frontend's origin, by which a browser's request finds them.
+    pages       TEXT,
+    frontend_origin TEXT CHECK ((frontend_origin IS NULL) = (pages IS NULL)),
     revision   INTEGER NOT NULL DEFAULT 0 CHECK (revision >= 0),
     created_at  TEXT NOT NULL,
     updated_at  TEXT NOT NULL,
@@ -554,6 +558,8 @@ CREATE TABLE IF NOT EXISTS applications (
 ) STRICT;
 
 CREATE INDEX IF NOT EXISTS idx_applications_project ON applications(project_id);
+CREATE INDEX IF NOT EXISTS idx_applications_frontend ON applications(frontend_origin)
+    WHERE frontend_origin IS NOT NULL;
 
 --------------------------------------------------------------------------------
 -- oauth2_clients
@@ -1698,12 +1704,14 @@ CREATE TABLE IF NOT EXISTS magic_link_sessions (
     id          BLOB PRIMARY KEY CHECK (length(id) = 16),
     email       TEXT NOT NULL,
     destination TEXT NOT NULL,
+    -- The page the link opens, and the application whose page it is. No
+    -- foreign key: a link of an application since removed is not sent.
+    page_url    TEXT NOT NULL,
+    application_id BLOB CHECK (length(application_id) = 16),
+    page_registration BLOB CHECK (length(page_registration) = 16),
     token_hash  TEXT NOT NULL,
     sealed_token BLOB NOT NULL,
     consumed    INTEGER NOT NULL DEFAULT 0,
-    client_id   TEXT,
-    redirect_uri TEXT,
-    scopes      TEXT NOT NULL DEFAULT '',
     created_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
     expires_at  TEXT NOT NULL
 ) STRICT;
@@ -1917,6 +1925,10 @@ CREATE TABLE IF NOT EXISTS invites (
     expires_at         TEXT,
     active             INTEGER NOT NULL,
     created_at         TEXT NOT NULL,
+    -- The page the invite's link opens; null for a code without a link.
+    page_url           TEXT,
+    application_id     BLOB CHECK (length(application_id) = 16),
+    page_registration  BLOB CHECK (length(page_registration) = 16),
     CONSTRAINT invites_one_creator
         CHECK ((created_by IS NULL) <> (created_by_machine IS NULL))
 ) STRICT;
@@ -2057,6 +2069,10 @@ CREATE TABLE IF NOT EXISTS password_reset_sessions (
     profile_id      BLOB NOT NULL CHECK (length(profile_id) = 16) REFERENCES profiles(id) ON DELETE CASCADE,
     email           TEXT NOT NULL,
     destination     TEXT NOT NULL,
+    -- As in magic_link_sessions.
+    page_url        TEXT NOT NULL,
+    application_id  BLOB CHECK (length(application_id) = 16),
+    page_registration BLOB CHECK (length(page_registration) = 16),
     token_hash      BLOB NOT NULL CHECK (length(token_hash) = 32),
     sealed_token    BLOB NOT NULL,
     status          TEXT NOT NULL CHECK (status IN ('pending', 'verified', 'completed', 'expired')),
@@ -2200,6 +2216,13 @@ CREATE TABLE IF NOT EXISTS web_settings (
     settings    BLOB NOT NULL,
     revision    INTEGER NOT NULL CHECK (revision >= 0),
     updated_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+) STRICT;
+
+-- The installation's email provider as one JSON document: its credentials
+-- are in it only as the service sealed them.
+CREATE TABLE IF NOT EXISTS email_provider_config (
+    scope       TEXT PRIMARY KEY CHECK (scope = 'installation'),
+    settings    BLOB NOT NULL
 ) STRICT;
 
 -- The certificate the platform issued for this installation's site, and the

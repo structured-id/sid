@@ -319,6 +319,7 @@ mod harness {
             name: name.to_owned(),
             system: None,
             operated_by_organization: false,
+            pages: None,
             revision: 0,
             created_at: now,
             updated_at: now,

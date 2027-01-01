@@ -20,7 +20,7 @@ fn service() -> RealmServiceImpl {
         storage.clone(),
         test_jwt().shared_verifier(),
         test_revocation(),
-        common::test_key_manager(),
+        common::test_mail_settings(storage.clone()),
         common::test_web_settings(storage),
     )
 }

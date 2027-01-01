@@ -13,7 +13,7 @@ use common::TestServices;
 use common::crypto::with_tls;
 use common::mock_storage::MockStorage;
 use serde_json::{Value, json};
-use sid_core::models::OidcIssuer;
+use sid_core::models::{ApplicationPages, OidcIssuer, PagePurpose};
 use sid_proto::sid::v1::oidc_provider_service_server::{
     OidcProviderService, OidcProviderServiceServer,
 };
@@ -5019,6 +5019,129 @@ async fn the_sign_in_page_reads_the_kept_requests_context() {
     sign_in_again(&mut browser).await;
     let query = redirect_query(&browser.get(&back).await, REDIRECT_URI);
     assert!(query.contains_key("code"), "{query:?}");
+}
+
+/// Register `pages` for the application of the browser's test client.
+async fn register_pages(svc: &TestServices, frontend: &str, paths: &[(PagePurpose, &str)]) {
+    let client = svc.storage.get_oauth2_client("test-client").await;
+    let id = client.unwrap().unwrap().application_id;
+    let mut app = svc.storage.get_application(id).await.unwrap().unwrap();
+    let paths = paths.iter().map(|(p, path)| (*p, (*path).to_owned()));
+    app.pages = Some(ApplicationPages::register(frontend, paths, app.pages.as_ref()).unwrap());
+    let audit = sid_core::models::AuditEntry::system("test", "pages");
+    assert!(
+        svc.storage
+            .update_application(&app, audit.into())
+            .await
+            .unwrap()
+    );
+}
+
+/// From an application's authorization request to the mailed reset: the user
+/// signs in on the page the application registered, the page's ceremonies are
+/// admitted from that frontend, its context names the registration page, and
+/// a reset continuing the request opens the application's reset page. The
+/// public client id alone selects the same page, and an application that
+/// registers none for the action is refused alike for a held address and an
+/// unknown one, with nothing started. Bug prevented: a user of an embedded
+/// product mailed to the identity provider's own pages.
+#[tokio::test]
+async fn an_applications_own_pages_serve_its_sign_in_and_reset() {
+    use sid_proto::sid::v1::auth_service_server::AuthService;
+    use sid_proto::sid::v1::{RequestMagicLinkRequest, RequestPasswordResetRequest};
+    const FRONTEND: &str = "https://shop.sid.example.com";
+    let browser = browser(Some(LOGIN_URL)).await;
+    let svc = &browser.user.svc;
+    register_pages(
+        svc,
+        &format!("{FRONTEND}/auth/"),
+        &[
+            (PagePurpose::SignIn, "/login"),
+            (PagePurpose::Registration, "/join"),
+            (PagePurpose::PasswordReset, "/reset/new"),
+        ],
+    )
+    .await;
+    common::configure_email_provider(svc.storage.as_ref()).await;
+    let held = "alice@sid.example.com";
+    common::bind_mailbox(svc.storage.as_ref(), browser.user.profile.id, held, held).await;
+
+    let authorize = with_query(&browser.authorize, &authorize_query(REDIRECT_URI));
+    let response = no_redirects().get(authorize).send().await.unwrap();
+    let sign_in = format!("{FRONTEND}/auth/login");
+    let rd = redirect_query(&response, &sign_in)["rd"].clone();
+    let context = sign_in_context(svc, &rd, Some(&svc.issuer)).await.unwrap();
+    let join = format!("{FRONTEND}/auth/join");
+    assert_eq!(context.registration_url.as_deref(), Some(join.as_str()));
+
+    // The issuer a request is addressed to, and the page it came from.
+    fn from_page<T>(svc: &TestServices, origin: &'static str, message: T) -> tonic::Request<T> {
+        let mut request = tonic::Request::new(message);
+        let issuer = sid_authn::issuer::AddressedIssuer(svc.issuer.clone());
+        request.extensions_mut().insert(issuer);
+        request
+            .metadata_mut()
+            .insert("origin", origin.parse().unwrap());
+        request
+    }
+    let request = |principal: &str, client_id: &str, continuation: &str| {
+        let message = RequestPasswordResetRequest {
+            principal: principal.into(),
+            client_id: client_id.into(),
+            continuation: continuation.into(),
+            captcha_token: String::new(),
+        };
+        svc.auth
+            .request_password_reset(from_page(svc, FRONTEND, message))
+    };
+    request(held, "", &rd).await.unwrap();
+    request(held, "test-client", "").await.unwrap();
+    let owed =
+        [sid_core::models::WorkKind::new(sid_core::models::PASSWORD_RESET_EMAIL_KIND).unwrap()];
+    let claim = || {
+        let lease = std::time::Duration::from_secs(60);
+        svc.storage.claim_work(&owed, "test", 10, lease)
+    };
+    let mails = claim().await.unwrap();
+    assert_eq!(mails.len(), 2);
+    for mail in mails {
+        let id = uuid::Uuid::from_slice(&mail.payload).unwrap();
+        let id = sid_core::models::ResetSessionId(id);
+        let reset = svc.storage.get_reset_session(id).await.unwrap().unwrap();
+        assert_eq!(
+            reset.page.url.as_str(),
+            format!("{FRONTEND}/auth/reset/new")
+        );
+        assert!(reset.page.registration().is_some());
+    }
+
+    // No page for the action: refused before anyone is looked up.
+    register_pages(
+        svc,
+        &format!("{FRONTEND}/auth/"),
+        &[(PagePurpose::SignIn, "/login")],
+    )
+    .await;
+    for principal in [held, "nobody@sid.example.com"] {
+        let refused = request(principal, "test-client", "").await.unwrap_err();
+        assert_eq!(refused.code(), tonic::Code::FailedPrecondition);
+        assert_eq!(
+            common::error_reason(&refused).as_deref(),
+            Some("FEATURE_NOT_CONFIGURED"),
+            "{principal}"
+        );
+    }
+    let unknown = request(held, "no-such-client", "").await.unwrap_err();
+    assert_eq!(unknown.code(), tonic::Code::InvalidArgument);
+    assert!(claim().await.unwrap().is_empty());
+
+    // A frontend no application registered runs no ceremony here.
+    let link = RequestMagicLinkRequest {
+        principal: held.into(),
+        ..Default::default()
+    };
+    let foreign = from_page(svc, "https://evil.example.net", link);
+    assert!(svc.auth.request_magic_link(foreign).await.is_err());
 }
 
 /// At the root-addressed base issuer, a browser without a session is sent to

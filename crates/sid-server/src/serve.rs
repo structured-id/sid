@@ -408,7 +408,7 @@ impl CeServices {
                     c.storage.clone(),
                     c.tokens.clone(),
                     c.revocation_cache.clone(),
-                    c.key_manager.clone(),
+                    c.mail_settings.clone(),
                     c.web_settings.clone(),
                 ),
             ))

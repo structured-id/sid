@@ -23,7 +23,7 @@ use argon2::{
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use rand::TryRng;
 use sid_core::models::{
-    MAGIC_LINK_EMAIL_KIND, MAGIC_LINK_RATE_LIMIT_MAX, MagicLinkSession, NewWork,
+    BoundPage, MAGIC_LINK_EMAIL_KIND, MAGIC_LINK_RATE_LIMIT_MAX, MagicLinkSession, NewWork,
     PrincipalAssignmentFence, PrincipalType, WorkKind, magic_link_sealing_context,
 };
 use sid_plugin::StorageBackend;
@@ -83,6 +83,8 @@ pub enum MagicLinkError {
 pub struct PendingLink {
     pub session_id: uuid::Uuid,
     pub destination: String,
+    /// The page bound at the request, which the link opens.
+    pub page: BoundPage,
     pub token: secrecy::SecretString,
     pub expires_at: jiff::Timestamp,
 }
@@ -105,8 +107,8 @@ impl MagicLinkService {
         Self { storage, keys }
     }
 
-    /// Request a new magic link token for an email: the session and the work
-    /// emailing its link commit together.
+    /// Request a new magic link token for an email, its link opening `page`:
+    /// the session and the work emailing the link commit together.
     ///
     /// Returns the session metadata and the plaintext token. The stored
     /// session keeps its Argon2 hash for verification and the token sealed
@@ -115,6 +117,7 @@ impl MagicLinkService {
         &self,
         email: &str,
         destination: &str,
+        page: BoundPage,
     ) -> Result<(MagicLinkRequestResult, String), MagicLinkError> {
         // Check rate limit via storage
         let active_count = self
@@ -138,7 +141,7 @@ impl MagicLinkService {
                 .map_err(|e| MagicLinkError::Internal(format!("hash failed: {}", e)))?
                 .to_string();
 
-        let mut session = MagicLinkSession::new(email, destination, token_hash);
+        let mut session = MagicLinkSession::new(email, destination, page, token_hash);
         let session_id = session.id;
         let expires_in = sid_core::models::MAGIC_LINK_EXPIRY_SECS as u32;
         session.sealed_token = crate::sealed_secret::seal(
@@ -294,6 +297,7 @@ impl MagicLinkService {
         Ok(Some(PendingLink {
             session_id: id,
             destination: session.destination,
+            page: session.page,
             token: secrecy::SecretString::from(token),
             expires_at: session.expires_at,
         }))

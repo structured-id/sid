@@ -1794,16 +1794,18 @@ impl Authorizations {
         let federation_button = Some(client.show_federation_button);
         let context = SignInContext {
             issuer: issuer.canonical_url.clone(),
-            client_name: client.client_name,
+            client_name: client.client_name.clone(),
             step_up,
             admitted_branches: Vec::new(),
             // The page's pending sign-in is the page server's to name: it
             // holds the cookie this read does not see.
             pending_sign_in: None,
+            registration_url: None,
         };
         Ok(ReadContext {
             context,
             issuer,
+            client: Some(client),
             federation_button,
         })
     }
@@ -1891,10 +1893,14 @@ impl Authorizations {
 
 /// A kept request's sign-in context as its issuer read it.
 pub struct ReadContext {
-    /// The context, its branches still to be named for the page.
+    /// The context, its branches and the application's registration page
+    /// still to be named for the page.
     pub context: SignInContext,
     /// The issuer the request was checked at.
     pub issuer: OidcIssuer,
+    /// The client the request is of; `None` for a sign-in that is not an
+    /// application's.
+    pub client: Option<OAuth2Client>,
     /// Whether the asking entry presents the federated entry as its own way
     /// in beside the local sign-in, as its configuration sets; `None` where
     /// no configuration of that presentation exists, so every admitted way

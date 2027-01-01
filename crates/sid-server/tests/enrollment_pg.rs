@@ -85,6 +85,7 @@ async fn test_pg_enrollment_create_list_revoke_lifecycle() {
             expires_at: None,
             never_expires: false,
             unlimited_uses: false,
+            application_id: None,
         },
         &bearer,
     );
@@ -292,6 +293,7 @@ async fn test_pg_enrollment_bulk_create_persists() {
             expires_at: None,
             never_expires: false,
             unlimited_uses: false,
+            application_id: None,
         },
         &bearer,
     );
@@ -377,6 +379,7 @@ async fn test_pg_enrollment_rpcs_require_a_token() {
                 expires_at: None,
                 never_expires: false,
                 unlimited_uses: false,
+                application_id: None,
             },
             &bearer,
         ))
@@ -455,6 +458,7 @@ async fn test_pg_enrollment_list_pages_through_every_invite() {
                 expires_at: None,
                 never_expires: false,
                 unlimited_uses: false,
+                application_id: None,
             },
             &bearer,
         ))
@@ -516,6 +520,7 @@ async fn test_pg_enrollment_refuses_values_it_would_replace() {
                     expires_at: Some(expires_at),
                     never_expires: false,
                     unlimited_uses: false,
+                    application_id: None,
                 },
                 &bearer,
             ))
@@ -534,6 +539,7 @@ async fn test_pg_enrollment_refuses_values_it_would_replace() {
                 expires_at: None,
                 never_expires: false,
                 unlimited_uses: false,
+                application_id: None,
             },
             &bearer,
         ))
@@ -631,6 +637,7 @@ async fn test_pg_enrollment_rpcs_refuse_a_non_admin() {
                 expires_at: None,
                 never_expires: false,
                 unlimited_uses: false,
+                application_id: None,
             },
             &token,
         ))
@@ -647,6 +654,7 @@ async fn test_pg_enrollment_rpcs_refuse_a_non_admin() {
                 expires_at: None,
                 never_expires: false,
                 unlimited_uses: false,
+                application_id: None,
             },
             &token,
         ))

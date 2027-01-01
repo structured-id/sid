@@ -157,6 +157,9 @@ async fn requested_reset(
         profile,
         "issued@sid.example.com".into(),
         "issued@sid.example.com".into(),
+        sid_core::models::BoundPage::own(
+            "https://sid.example.com/account/reset/new".parse().unwrap(),
+        ),
         [0xFC; 32],
     );
     reset.sealed_token = b"sealed".to_vec();
@@ -182,7 +185,12 @@ async fn mailed_link(backend: &dyn StorageBackend, profile: ProfileId) -> MagicL
         .save_principal(&Principal::new_email(profile, &address), test_audit())
         .await
         .unwrap();
-    let mut link = MagicLinkSession::new(&address, &address, "hash".into());
+    let mut link = MagicLinkSession::new(
+        &address,
+        &address,
+        sid_core::models::BoundPage::own("https://sid.example.com/account/verify".parse().unwrap()),
+        "hash".into(),
+    );
     link.sealed_token = b"sealed".to_vec();
     backend
         .create_magic_link_session(&link, test_audit())

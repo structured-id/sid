@@ -8,7 +8,7 @@ use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::ProfileId;
+use super::{BoundPage, ProfileId};
 
 /// Password reset session TTL: 30 minutes.
 pub const RESET_SESSION_TTL_SECS: i64 = 1800;
@@ -99,6 +99,8 @@ pub struct PasswordResetSession {
     /// The mailbox the link is sent to, bound at the request: the address as
     /// the account bound `email`, never another spelling of it.
     pub destination: String,
+    /// The page the link opens.
+    pub page: BoundPage,
     /// SHA-256 of the link's token.
     pub token_hash: [u8; 32],
     /// The token sealed to this session, kept only for its email delivery
@@ -114,12 +116,14 @@ pub struct PasswordResetSession {
 
 impl PasswordResetSession {
     /// A reset of `profile_id` requested by the key `email`, mailed to
-    /// `destination`. Its deadline has the precision every store keeps, so
-    /// the link and the work mailing it expire at the same instant.
+    /// `destination`, its link opening `page`. Its deadline has the precision
+    /// every store keeps, so the link and the work mailing it expire at the
+    /// same instant.
     pub fn new(
         profile_id: ProfileId,
         email: String,
         destination: String,
+        page: BoundPage,
         token_hash: [u8; 32],
     ) -> Self {
         let now = Timestamp::now()
@@ -134,6 +138,7 @@ impl PasswordResetSession {
             profile_id,
             email,
             destination,
+            page,
             token_hash,
             sealed_token: Vec::new(),
             status: ResetSessionStatus::Pending,

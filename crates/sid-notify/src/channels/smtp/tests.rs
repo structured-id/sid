@@ -367,45 +367,6 @@ async fn test_smtp_health_unreachable_returns_unhealthy() {
     assert!(health.last_success.is_none());
 }
 
-// ── build_message ─────────────────────────────────────────────────────────
-
-#[tokio::test]
-async fn test_build_message_multipart() {
-    let channel = SmtpChannel::new(SmtpConfig::default()).unwrap();
-    let msg = RenderedMessage {
-        subject: Some("Hello".into()),
-        body: "<p>HTML body</p>".into(),
-        body_text: Some("Plain body".into()),
-        priority: NotificationPriority::Transactional,
-        event_type: "sid.test.v1".into(),
-    };
-    let result = channel.build_message("bob@sid.example.com", &msg, "test-id-123");
-    assert!(result.is_ok(), "multipart message must build: {:?}", result);
-}
-
-#[tokio::test]
-async fn test_build_message_html_only() {
-    let channel = SmtpChannel::new(SmtpConfig::default()).unwrap();
-    let msg = RenderedMessage {
-        subject: Some("Hello".into()),
-        body: "<p>HTML only</p>".into(),
-        body_text: None,
-        priority: NotificationPriority::Transactional,
-        event_type: "sid.test.v1".into(),
-    };
-    let result = channel.build_message("bob@sid.example.com", &msg, "test-id-456");
-    assert!(result.is_ok(), "HTML-only message must build: {:?}", result);
-}
-
-#[tokio::test]
-async fn test_build_message_invalid_recipient_address() {
-    let channel = SmtpChannel::new(SmtpConfig::default()).unwrap();
-    let msg = test_message();
-    // "no-at-sign" will fail lettre's Mailbox parse.
-    let result = channel.build_message("not-an-email", &msg, "test-id");
-    assert!(matches!(result, Err(SmtpBuildError::InvalidAddress(_))));
-}
-
 // ── SmtpBuildError display ────────────────────────────────────────────────
 
 #[test]

@@ -414,6 +414,9 @@ pub async fn test_reset_history_is_compare_and_swap(backend: &dyn StorageBackend
         owner,
         "h@sid.example.com".into(),
         "h@sid.example.com".into(),
+        sid_core::models::BoundPage::own(
+            "https://sid.example.com/account/reset/new".parse().unwrap(),
+        ),
         [0xA7; 32],
     );
     backend
@@ -517,6 +520,9 @@ pub async fn test_history_write_cutoff_fences_registration_and_reset(backend: &d
         reset_owner,
         "c@sid.example.com".into(),
         "c@sid.example.com".into(),
+        sid_core::models::BoundPage::own(
+            "https://sid.example.com/account/reset/new".parse().unwrap(),
+        ),
         [0xA7; 32],
     );
     backend

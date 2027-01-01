@@ -753,6 +753,7 @@ pub struct ApplicationRow {
     pub name: String,
     pub system_integration: Option<String>,
     pub operated_by_organization: bool,
+    pub pages: Option<sqlx::types::Json<models::ApplicationPages>>,
     pub revision: i64,
     pub created_at: PgTime,
     pub updated_at: PgTime,
@@ -773,6 +774,7 @@ impl ApplicationRow {
                     SidError::Storage(format!("column system_integration: {e}"))
                 })?,
             operated_by_organization: self.operated_by_organization,
+            pages: self.pages.map(|pages| pages.0),
             revision: u64::try_from(self.revision)
                 .map_err(|e| SidError::Storage(format!("column revision: {e}")))?,
             created_at: self.created_at.jiff(),
@@ -1698,6 +1700,9 @@ pub struct MagicLinkRow {
     pub id: Uuid,
     pub email: String,
     pub destination: String,
+    pub page_url: String,
+    pub application_id: Option<models::ApplicationId>,
+    pub page_registration: Option<uuid::Uuid>,
     pub token_hash: String,
     pub sealed_token: Vec<u8>,
     pub consumed: bool,
@@ -1706,17 +1711,22 @@ pub struct MagicLinkRow {
 }
 
 impl MagicLinkRow {
-    pub fn into_domain(self) -> MagicLinkSession {
-        MagicLinkSession {
+    pub fn into_domain(self) -> SidResult<MagicLinkSession> {
+        Ok(MagicLinkSession {
             id: self.id,
             email: self.email,
             destination: self.destination,
+            page: crate::stored_page::bound_page(
+                &self.page_url,
+                self.application_id,
+                self.page_registration,
+            )?,
             token_hash: self.token_hash,
             sealed_token: self.sealed_token,
             consumed: self.consumed,
             created_at: self.created_at.jiff(),
             expires_at: self.expires_at.jiff(),
-        }
+        })
     }
 }
 
@@ -1884,6 +1894,9 @@ pub struct InviteRow {
     pub use_count: i32,
     pub expires_at: Option<PgTime>,
     pub active: bool,
+    pub page_url: Option<String>,
+    pub application_id: Option<models::ApplicationId>,
+    pub page_registration: Option<uuid::Uuid>,
     pub created_at: PgTime,
 }
 
@@ -1913,6 +1926,11 @@ impl InviteRow {
             use_count: self.use_count as u32,
             expires_at: self.expires_at.jiff(),
             active: self.active,
+            page: crate::stored_page::optional_page(
+                self.page_url.as_deref(),
+                self.application_id,
+                self.page_registration,
+            )?,
             created_at: self.created_at.jiff(),
         })
     }
@@ -1964,6 +1982,9 @@ pub struct PasswordResetSessionRow {
     pub profile_id: ProfileId,
     pub email: String,
     pub destination: String,
+    pub page_url: String,
+    pub application_id: Option<models::ApplicationId>,
+    pub page_registration: Option<uuid::Uuid>,
     pub token_hash: Vec<u8>,
     pub sealed_token: Vec<u8>,
     pub status: String,
@@ -1980,6 +2001,11 @@ impl PasswordResetSessionRow {
             profile_id: self.profile_id,
             email: self.email,
             destination: self.destination,
+            page: crate::stored_page::bound_page(
+                &self.page_url,
+                self.application_id,
+                self.page_registration,
+            )?,
             token_hash: self
                 .token_hash
                 .try_into()
@@ -2045,12 +2071,14 @@ impl ReportedApplicationSessionRow {
 
 #[derive(sqlx::FromRow)]
 pub struct EmailProviderConfigRow {
-    pub smtp_host: String,
-    pub smtp_port: i32,
+    pub provider: String,
+    // The server of a custom provider; a known one stores none.
+    pub smtp_host: Option<String>,
+    pub smtp_port: Option<i32>,
+    pub encryption: Option<String>,
     pub from_address: String,
     pub from_display_name: String,
     pub reply_to: String,
-    pub encryption: String,
     pub auth_type: String,
     pub username: String,
     pub password_enc: String,
@@ -2087,21 +2115,43 @@ impl EmailProviderConfigRow {
             None => None,
         };
 
+        let server = match self.provider.as_str() {
+            "google" => models::MailServer::Google,
+            "google-relay" => models::MailServer::GoogleRelay,
+            "microsoft365" => models::MailServer::Microsoft365,
+            "custom" => models::MailServer::Custom {
+                host: self
+                    .smtp_host
+                    .ok_or_else(|| SidError::Storage("column smtp_host: not set".into()))?,
+                port: self
+                    .smtp_port
+                    .and_then(|port| u16::try_from(port).ok())
+                    .filter(|port| *port != 0)
+                    .ok_or_else(|| {
+                        SidError::Storage(format!(
+                            "column smtp_port: {:?} is no port",
+                            self.smtp_port
+                        ))
+                    })?,
+                encryption: self
+                    .encryption
+                    .as_deref()
+                    .unwrap_or_default()
+                    .parse()
+                    .map_err(|e: String| SidError::Storage(format!("column encryption: {e}")))?,
+            },
+            other => {
+                return Err(SidError::Storage(format!(
+                    "column provider: unknown email provider {other:?}"
+                )));
+            }
+        };
+
         Ok(models::EmailProviderConfig {
-            smtp_host: self.smtp_host,
-            smtp_port: u16::try_from(self.smtp_port)
-                .ok()
-                .filter(|port| *port != 0)
-                .ok_or_else(|| {
-                    SidError::Storage(format!("column smtp_port: {} is no port", self.smtp_port))
-                })?,
+            server,
             from_address: self.from_address,
             from_display_name: self.from_display_name,
             reply_to: self.reply_to,
-            encryption: self
-                .encryption
-                .parse()
-                .map_err(|e: String| SidError::Storage(format!("column encryption: {e}")))?,
             auth_type: self
                 .auth_type
                 .parse()

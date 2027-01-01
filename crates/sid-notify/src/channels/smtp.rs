@@ -14,8 +14,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use jiff::Timestamp;
 use lettre::{
-    AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor,
-    message::{Mailbox, MultiPart, SinglePart, header::ContentType},
+    AsyncSmtpTransport, AsyncTransport, Tokio1Executor,
     transport::smtp::{
         PoolConfig,
         authentication::{Credentials, Mechanism},
@@ -25,6 +24,8 @@ use secrecy::{ExposeSecret, SecretString};
 use sid_plugin::notification::{
     ChannelHealth, DeliveryError, DeliveryReceipt, NotificationChannel, Recipient, RenderedMessage,
 };
+
+use super::envelope::Sender;
 
 /// TLS mode for SMTP connections.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,6 +61,8 @@ pub struct SmtpConfig {
     pub from_address: String,
     /// Sender display name shown in email clients.
     pub from_name: String,
+    /// Address replies go to; empty for none.
+    pub reply_to: String,
     /// TLS mode for the connection.
     pub tls_mode: SmtpTlsMode,
     /// Authentication method.
@@ -79,6 +82,7 @@ impl Default for SmtpConfig {
             port: 587,
             from_address: "noreply@sid.example.com".into(),
             from_name: "StructuredID".into(),
+            reply_to: String::new(),
             tls_mode: SmtpTlsMode::StartTls,
             auth_method: EmailAuthMethod::None,
             username: None,
@@ -113,6 +117,7 @@ pub enum SmtpBuildError {
 /// unreachable. Connection errors surface at delivery time.
 pub struct SmtpChannel {
     config: SmtpConfig,
+    sender: Sender,
     transport: Arc<AsyncSmtpTransport<Tokio1Executor>>,
 }
 
@@ -133,12 +138,15 @@ impl SmtpChannel {
     ///
     /// # Errors
     ///
-    /// Returns `Err` if the hostname is invalid, required auth credentials are missing,
-    /// or `auth_method` is `XOAuth2` (served by `XOAuth2SmtpChannel`).
+    /// Returns `Err` if the hostname or the sender is invalid, required auth
+    /// credentials are missing, or `auth_method` is `XOAuth2` (served by
+    /// `XOAuth2SmtpChannel`).
     pub fn new(config: SmtpConfig) -> Result<Self, SmtpBuildError> {
+        let sender = Sender::new(&config.from_address, &config.from_name, &config.reply_to)?;
         let transport = Self::build_transport(&config)?;
         Ok(Self {
             config,
+            sender,
             transport: Arc::new(transport),
         })
     }
@@ -223,72 +231,6 @@ impl SmtpChannel {
         }
     }
 
-    /// Build a lettre `Message` from delivery parameters.
-    fn build_message(
-        &self,
-        to_address: &str,
-        message: &RenderedMessage,
-        message_id: &str,
-    ) -> Result<Message, SmtpBuildError> {
-        let from_mailbox: Mailbox =
-            format!("{} <{}>", self.config.from_name, self.config.from_address)
-                .parse()
-                .map_err(|e: lettre::address::AddressError| {
-                    SmtpBuildError::InvalidAddress(e.to_string())
-                })?;
-
-        let to_mailbox: Mailbox =
-            to_address
-                .parse()
-                .map_err(|e: lettre::address::AddressError| {
-                    SmtpBuildError::InvalidAddress(e.to_string())
-                })?;
-
-        let subject = message.subject.as_deref().unwrap_or("Notification");
-
-        let email = match message.body_text.as_deref() {
-            Some(plain) if !plain.is_empty() => {
-                // Multipart alternative: plain text + HTML.
-                Message::builder()
-                    .from(from_mailbox)
-                    .to(to_mailbox)
-                    .subject(subject)
-                    .message_id(Some(format!("<{message_id}@sid>")))
-                    .multipart(
-                        MultiPart::alternative()
-                            .singlepart(
-                                SinglePart::builder()
-                                    .header(ContentType::TEXT_PLAIN)
-                                    .body(plain.to_owned()),
-                            )
-                            .singlepart(
-                                SinglePart::builder()
-                                    .header(ContentType::TEXT_HTML)
-                                    .body(message.body.clone()),
-                            ),
-                    )
-                    .map_err(|e: lettre::error::Error| {
-                        SmtpBuildError::InvalidMessage(e.to_string())
-                    })?
-            }
-            _ => {
-                // HTML only.
-                Message::builder()
-                    .from(from_mailbox)
-                    .to(to_mailbox)
-                    .subject(subject)
-                    .message_id(Some(format!("<{message_id}@sid>")))
-                    .header(ContentType::TEXT_HTML)
-                    .body(message.body.clone())
-                    .map_err(|e: lettre::error::Error| {
-                        SmtpBuildError::InvalidMessage(e.to_string())
-                    })?
-            }
-        };
-
-        Ok(email)
-    }
-
     /// Map a lettre SMTP error to a `DeliveryError`. A reply decides it: 5xx
     /// is a permanent rejection, 4xx transient (RFC 5321 4.2.1). Failing to
     /// connect sent nothing, so it is transient too. A broken or unreadable
@@ -341,7 +283,8 @@ impl NotificationChannel for SmtpChannel {
         let message_id = uuid::Uuid::now_v7().to_string();
 
         let email = self
-            .build_message(email_addr, message, &message_id)
+            .sender
+            .message(email_addr, message, &message_id)
             .map_err(|e| DeliveryError::InvalidRecipient(e.to_string()))?;
 
         // No subject: rendered content (a sign-in code in the otp subject)

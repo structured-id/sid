@@ -425,6 +425,12 @@ impl WebSettingsAdmin {
         }
     }
 
+    /// The installation's own URL, whatever its settings override: the
+    /// origin of its issuer.
+    pub fn own_url(&self) -> &Url {
+        &self.own
+    }
+
     /// The settings in force, read from the store now.
     pub async fn in_force(&self) -> Result<InForce, SidError> {
         let in_force = resolve(&self.own, self.storage.web_settings().await?.as_ref());

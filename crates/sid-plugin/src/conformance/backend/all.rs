@@ -122,6 +122,10 @@ macro_rules! __storage_conformance {
                 test_client_default_resource
                 test_site_counts
             );
+            $crate::__storage_scenarios!($setup [$(super::$finish)?],application_pages:
+                test_application_pages_follow_the_application
+                test_a_requested_page_is_kept_as_bound
+            );
             $crate::__storage_scenarios!($setup [$(super::$finish)?],branding:
                 test_branding_draft_write_contract
                 test_branding_publish_contract

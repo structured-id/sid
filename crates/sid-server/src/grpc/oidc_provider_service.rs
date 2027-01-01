@@ -225,7 +225,7 @@ impl OidcProviderServiceImpl {
                 },
             ),
             Ok(BrowserAuthorization::SignIn { reference }) => {
-                let login = match self.sign_in_page.sign_in_page(&issuer, chosen).await {
+                let login = match self.login_page(&issuer, &client_id, chosen).await {
                     Ok(login) => login,
                     Err(status) => return Ok(refused(status)),
                 };
@@ -245,6 +245,27 @@ impl OidcProviderServiceImpl {
 }
 
 impl OidcProviderServiceImpl {
+    /// Where the user of `client_id`'s request signs in at `issuer`: the page
+    /// its application registered, for the issuer's ordinary sign-in, and
+    /// the installation's own otherwise. A user who chose the authority the
+    /// issuer trusts is sent on by the installation's own entry.
+    async fn login_page(
+        &self,
+        issuer: &OidcIssuer,
+        client_id: &str,
+        sign_in: SignInChoice,
+    ) -> Result<Option<url::Url>, Status> {
+        if sign_in == SignInChoice::Ordinary
+            && let Some(page) = self
+                .auth
+                .application_sign_in_page(issuer, client_id)
+                .await?
+        {
+            return Ok(Some(page));
+        }
+        self.sign_in_page.sign_in_page(issuer, sign_in).await
+    }
+
     /// The browser's return from the consent page to `issuer`, continuing
     /// the operation `reference` names: the client's code, or its
     /// `access_denied`, at the operation's validated redirect URI; a page

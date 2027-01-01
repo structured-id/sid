@@ -13,8 +13,9 @@ use rand::TryRng;
 use sha2::{Digest, Sha256};
 use sid_core::models::event::{Event, event_types};
 use sid_core::models::{
-    AuditEntry, MutationContext, NewWork, PASSWORD_RESET_EMAIL_KIND, PasswordResetSession,
-    ProfileId, ResetSessionId, ResetSessionStatus, WorkKind, password_reset_sealing_context,
+    AuditEntry, BoundPage, MutationContext, NewWork, PASSWORD_RESET_EMAIL_KIND,
+    PasswordResetSession, ProfileId, ResetSessionId, ResetSessionStatus, WorkKind,
+    password_reset_sealing_context,
 };
 use sid_plugin::StorageBackend;
 
@@ -36,6 +37,8 @@ pub enum PasswordResetError {
 /// the token, and until when the link works.
 pub struct PendingReset {
     pub destination: String,
+    /// The page bound at the request, which the link opens.
+    pub page: BoundPage,
     pub token: secrecy::SecretString,
     pub expires_at: jiff::Timestamp,
 }
@@ -58,13 +61,14 @@ impl PasswordResetService {
     }
 
     /// Start a reset of `profile` requested by the email key `email`, mailed
-    /// to `destination`: the session, its audit entry, the event announcing
-    /// it and the work emailing its link commit together.
+    /// to `destination` as a link to `page`: the session, its audit entry,
+    /// the event announcing it and the work emailing its link commit together.
     pub async fn request(
         &self,
         profile: ProfileId,
         email: &str,
         destination: &str,
+        page: BoundPage,
     ) -> Result<ResetSessionId, PasswordResetError> {
         let mut token_bytes = [0u8; 32];
         rand::rngs::SysRng
@@ -78,6 +82,7 @@ impl PasswordResetService {
             profile,
             email.to_string(),
             destination.to_string(),
+            page,
             token_hash(&token),
         );
         session.sealed_token = crate::sealed_secret::seal(
@@ -158,6 +163,7 @@ impl PasswordResetService {
             .map_err(|_| PasswordResetError::Sealed("the sealed token is not text".into()))?;
         Ok(Some(PendingReset {
             destination: session.destination,
+            page: session.page,
             token: secrecy::SecretString::from(token),
             expires_at: session.expires_at,
         }))

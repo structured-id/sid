@@ -113,6 +113,10 @@ another account and a request with no session are refused.
   `SID_STORAGE_COORDINODE_ENDPOINT`. Create that namespace before the first
   start: the installation uses it and never creates one. The keys stay on the
   volume, as with PostgreSQL.
+- **Mail.** Password reset and sign-in links need a mail provider: Google,
+  Microsoft 365 or any SMTP server, named in the console or in `SID_SMTP_*`
+  variables. [examples/mail](examples/mail/README.md) has the steps and a
+  Compose file for each.
 - **Who may register.** Decide it before the address is public (console,
   enrollment settings).
 - **Where the console is.** The console's address is an installation setting

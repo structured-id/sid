@@ -14,7 +14,8 @@ use sid_core::{
 /// The columns an invite is read from.
 macro_rules! invite_columns {
     () => {
-        "id, code, created_by, created_by_machine, created_by_name, metadata, max_uses, use_count, expires_at, active, created_at"
+        "id, code, created_by, created_by_machine, created_by_name, metadata, max_uses, \
+         use_count, expires_at, active, page_url, application_id, page_registration, created_at"
     };
 }
 
@@ -58,6 +59,11 @@ fn row_to_invite(row: &sqlx::sqlite::SqliteRow) -> SidResult<Invite> {
             .map_err(|e| SidError::Storage(format!("column use_count: {e}")))?,
         expires_at: dt_col_opt(row, "expires_at")?,
         active: col(row, "active")?,
+        page: crate::stored_page::optional_page(
+            col::<Option<String>>(row, "page_url")?.as_deref(),
+            col(row, "application_id")?,
+            col(row, "page_registration")?,
+        )?,
         created_at: dt_col(row, "created_at")?,
     })
 }
@@ -126,8 +132,8 @@ impl SqliteBackend {
                 InviteCreator::MachineUser(id) => (None, Some(id)),
             };
             sqlx::query(
-                "INSERT INTO invites (id, code, created_by, created_by_machine, created_by_name, metadata, max_uses, use_count, expires_at, active, created_at) \
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO invites (id, code, created_by, created_by_machine, created_by_name, metadata, max_uses, use_count, expires_at, active, page_url, application_id, created_at, page_registration) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             )
             .bind(invite.id)
             .bind(&invite.code)
@@ -139,7 +145,10 @@ impl SqliteBackend {
             .bind(i64::from(invite.use_count))
             .bind(fmt_dt_opt(invite.expires_at))
             .bind(invite.active)
+            .bind(invite.page.as_ref().map(|p| p.url.as_str()))
+            .bind(invite.page.as_ref().and_then(|p| p.application()))
             .bind(fmt_dt(&invite.created_at))
+            .bind(invite.page.as_ref().and_then(|p| p.registration()))
             .execute(&mut *tx)
             .await
             .map_err(|e| insert_error("invite", e))?;

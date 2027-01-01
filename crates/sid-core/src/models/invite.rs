@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::MachineUserId;
+use super::application_pages::BoundPage;
 use super::credential::CredentialId;
 use super::profile::ProfileId;
 
@@ -145,10 +146,24 @@ pub struct Invite {
     /// Whether this invite is active (not revoked).
     pub active: bool,
 
+    /// The page the invite's link opens, bound at creation; `None` for a
+    /// code without a link.
+    #[serde(default)]
+    pub page: Option<BoundPage>,
+
     pub created_at: Timestamp,
 }
 
 impl Invite {
+    /// The link to send: the invite's page with its code in `invite`.
+    pub fn link(&self) -> Option<url::Url> {
+        self.page.as_ref().map(|page| {
+            let mut link = page.url.clone();
+            link.query_pairs_mut().append_pair("invite", &self.code);
+            link
+        })
+    }
+
     /// Compute the current status based on active flag, usage, and expiry.
     pub fn status(&self) -> InviteStatus {
         if !self.active {

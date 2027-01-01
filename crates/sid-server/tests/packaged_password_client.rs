@@ -535,6 +535,9 @@ async fn password_lifecycle(adapter: &str) {
             profile_id,
             principal.clone(),
             principal.clone(),
+            sid_core::models::BoundPage::own(
+                "https://sid.example.com/account/reset/new".parse().unwrap(),
+            ),
             sid_authn::password_reset::token_hash(&reset_secret),
         );
         storage

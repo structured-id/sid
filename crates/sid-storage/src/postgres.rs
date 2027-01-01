@@ -338,7 +338,7 @@ pub struct PostgresBackend {
 macro_rules! invite_columns {
     () => {
         "id, code, created_by, created_by_machine, created_by_name, metadata, max_uses, \
-         use_count, expires_at, active, created_at"
+         use_count, expires_at, active, page_url, application_id, page_registration, created_at"
     };
 }
 
@@ -4770,6 +4770,13 @@ impl StorageBackend for PostgresBackend {
         kind: sid_core::models::SystemIntegration,
     ) -> SidResult<Option<sid_core::models::Application>> {
         self.system_application_impl(kind).await
+    }
+
+    async fn applications_of_frontend(
+        &self,
+        origin: &str,
+    ) -> SidResult<Vec<sid_core::models::Application>> {
+        self.applications_of_frontend_impl(origin).await
     }
 
     async fn list_applications_by_project(
@@ -9754,17 +9761,21 @@ impl StorageBackend for PostgresBackend {
             .map_err(|e| SidError::Storage(e.to_string()))?;
         sqlx::query(
             "INSERT INTO magic_link_sessions
-                 (id, email, destination, token_hash, sealed_token, consumed, created_at, expires_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+                 (id, email, destination, page_url, application_id, token_hash, sealed_token,
+                  consumed, created_at, expires_at, page_registration)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
         )
         .bind(session.id)
         .bind(&session.email)
         .bind(&session.destination)
+        .bind(session.page.url.as_str())
+        .bind(session.page.application())
         .bind(&session.token_hash)
         .bind(&session.sealed_token)
         .bind(session.consumed)
         .bind(session.created_at.pg())
         .bind(session.expires_at.pg())
+        .bind(session.page.registration())
         .execute(&mut *tx)
         .await
         .map_err(|e| insert_error("magic link", e))?;
@@ -9783,11 +9794,11 @@ impl StorageBackend for PostgresBackend {
         .fetch_optional(&self.pool)
         .await
         .map_err(|e| SidError::Storage(format!("Query failed: {}", e)))?;
-        Ok(row.map(|r| r.into_domain()))
+        row.map(|r| r.into_domain()).transpose()
     }
 
     async fn export_magic_link_sessions(&self) -> SidResult<Vec<MagicLinkSession>> {
-        Ok(sqlx::query_as::<_, crate::pg_row::MagicLinkRow>(
+        sqlx::query_as::<_, crate::pg_row::MagicLinkRow>(
             "SELECT * FROM magic_link_sessions ORDER BY id",
         )
         .fetch_all(&self.pool)
@@ -9795,7 +9806,7 @@ impl StorageBackend for PostgresBackend {
         .map_err(|e| SidError::Storage(format!("Query failed: {e}")))?
         .into_iter()
         .map(|r| r.into_domain())
-        .collect())
+        .collect()
     }
 
     async fn consume_magic_link_session(
@@ -9846,7 +9857,7 @@ impl StorageBackend for PostgresBackend {
         tx.commit()
             .await
             .map_err(|e| SidError::Storage(e.to_string()))?;
-        Ok(row.map(|r| r.into_domain()))
+        row.map(|r| r.into_domain()).transpose()
     }
 
     async fn delete_expired_magic_link_sessions(&self, audit: MutationContext) -> SidResult<u64> {
@@ -10683,8 +10694,8 @@ impl StorageBackend for PostgresBackend {
                 sid_core::models::InviteCreator::MachineUser(id) => (None, Some(id)),
             };
             sqlx::query(
-                "INSERT INTO invites (id, code, created_by, created_by_machine, created_by_name, metadata, max_uses, use_count, expires_at, active, created_at)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+                "INSERT INTO invites (id, code, created_by, created_by_machine, created_by_name, metadata, max_uses, use_count, expires_at, active, page_url, application_id, created_at, page_registration)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
             ).bind(invite.id)
             .bind(&invite.code)
             .bind(by_profile)
@@ -10695,7 +10706,10 @@ impl StorageBackend for PostgresBackend {
             .bind(count("use count", invite.use_count)?)
             .bind(invite.expires_at.pg())
             .bind(invite.active)
+            .bind(invite.page.as_ref().map(|p| p.url.as_str()))
+            .bind(invite.page.as_ref().and_then(|p| p.application()))
             .bind(invite.created_at.pg())
+            .bind(invite.page.as_ref().and_then(|p| p.registration()))
             .execute(&mut *tx)
             .await
             .map_err(|e| insert_error("invite", e))?;
@@ -11267,14 +11281,17 @@ impl StorageBackend for PostgresBackend {
             .map_err(|e| SidError::Storage(e.to_string()))?;
         sqlx::query(
             "INSERT INTO password_reset_sessions
-                (id, profile_id, email, destination, token_hash, sealed_token, status,
-                 created_at, expires_at, verified_at, completed_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+                (id, profile_id, email, destination, page_url, application_id, token_hash,
+                 sealed_token, status, created_at, expires_at, verified_at, completed_at,
+                 page_registration)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
         )
         .bind(session.id.0)
         .bind(session.profile_id)
         .bind(&session.email)
         .bind(&session.destination)
+        .bind(session.page.url.as_str())
+        .bind(session.page.application())
         .bind(session.token_hash.as_slice())
         .bind(&session.sealed_token)
         .bind(session.status.as_str())
@@ -11282,6 +11299,7 @@ impl StorageBackend for PostgresBackend {
         .bind(session.expires_at.pg())
         .bind(session.verified_at.pg())
         .bind(session.completed_at.pg())
+        .bind(session.page.registration())
         .execute(&mut *tx)
         .await
         .map_err(|e| insert_error("reset session", e))?;
@@ -11496,8 +11514,9 @@ impl StorageBackend for PostgresBackend {
         &self,
     ) -> SidResult<Option<sid_core::models::EmailProviderConfig>> {
         let row = sqlx::query_as::<_, crate::pg_row::EmailProviderConfigRow>(
-            "SELECT smtp_host, smtp_port, from_address, from_display_name, reply_to,
-                    encryption, auth_type, username, password_enc,
+            "SELECT provider, smtp_host, smtp_port, encryption,
+                    from_address, from_display_name, reply_to,
+                    auth_type, username, password_enc,
                     oauth2_provider, oauth2_tenant_id, oauth2_client_id,
                     oauth2_client_secret, oauth2_service_account_key, oauth2_token_endpoint
              FROM email_provider_config LIMIT 1",
@@ -11537,6 +11556,20 @@ impl StorageBackend for PostgresBackend {
         } else {
             (None, None, None, None, None, None)
         };
+        // Only an administrator's own server is stored; a known provider's
+        // is this release's.
+        let (host, port, encryption) = match &config.server {
+            sid_core::models::MailServer::Custom {
+                host,
+                port,
+                encryption,
+            } => (
+                Some(host),
+                Some(i32::from(*port)),
+                Some(encryption.as_str()),
+            ),
+            _ => (None, None, None),
+        };
         let mut tx = self
             .pool
             .begin()
@@ -11548,11 +11581,12 @@ impl StorageBackend for PostgresBackend {
                  encryption, auth_type, username, password_enc,
                  oauth2_provider, oauth2_tenant_id, oauth2_client_id,
                  oauth2_client_secret, oauth2_service_account_key, oauth2_token_endpoint,
-                 updated_at)
+                 provider, updated_at)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
-                     $11, $12, $13, $14, $15, $16, NOW())
+                     $11, $12, $13, $14, $15, $16, $17, NOW())
              ON CONFLICT (id) DO UPDATE SET
-                smtp_host                  = EXCLUDED.smtp_host,
+                provider                   = EXCLUDED.provider,
+                smtp_host                 = EXCLUDED.smtp_host,
                 smtp_port                  = EXCLUDED.smtp_port,
                 from_address               = EXCLUDED.from_address,
                 from_display_name          = EXCLUDED.from_display_name,
@@ -11570,12 +11604,12 @@ impl StorageBackend for PostgresBackend {
                 updated_at                 = NOW()",
         )
         .bind(singleton_id)
-        .bind(&config.smtp_host)
-        .bind(config.smtp_port as i32)
+        .bind(host)
+        .bind(port)
         .bind(&config.from_address)
         .bind(&config.from_display_name)
         .bind(&config.reply_to)
-        .bind(config.encryption.as_str())
+        .bind(encryption)
         .bind(config.auth_type.as_str())
         .bind(&config.username)
         .bind(config.password.expose_secret())
@@ -11585,6 +11619,7 @@ impl StorageBackend for PostgresBackend {
         .bind(oauth2_client_secret)
         .bind(oauth2_service_account_key)
         .bind(oauth2_token_endpoint)
+        .bind(config.server.provider())
         .execute(&mut *tx)
         .await
         .map_err(|e| SidError::Storage(format!("Upsert email_provider_config failed: {}", e)))?;

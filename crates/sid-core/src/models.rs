@@ -22,6 +22,7 @@ pub mod access_request;
 pub mod admitted_disclosure;
 pub mod anomaly_event;
 pub mod application;
+pub mod application_pages;
 pub mod audit;
 pub mod auth_code;
 pub mod auth_flow;
@@ -101,6 +102,10 @@ pub use application::{
     Application, ApplicationId, ProtectedResource, ResourceAccess, ResourceId, ResourceIndicator,
     ResourceState, SystemIntegration, scope_list,
 };
+pub use application_pages::{
+    ApplicationPage, ApplicationPages, BoundPage, EarlierPage, InvalidPages, PagePurpose,
+    PageRegistrationId, RequestedFor,
+};
 pub use audit::{ActorType, AuditEntry, AuditError, AuditOutcome, AuditRecord, ChainHead};
 pub use auth_code::{AuthCodeError, AuthCodeRedemption, AuthorizationCode, ExchangedCode};
 pub use auth_flow::{
@@ -173,7 +178,8 @@ pub use durable_work::{
     WorkFailure, WorkId, WorkKind, WorkRecord, WorkReplay, WorkSnapshot, WorkState,
 };
 pub use email_provider::{
-    EmailProviderConfig, SmtpAuthMethod, SmtpEncryption, XOAuth2Config, XOAuth2Provider,
+    EmailConfigProblem, EmailProviderConfig, EmailSetting, MailServer, SealedEmailProvider,
+    SealedXOAuth2, SmtpAuthMethod, SmtpEncryption, XOAuth2Config, XOAuth2Provider,
 };
 pub use enforcement::{EnforcementAction, EnforcementDecision, PolicyViolation, RequiredAction};
 pub use entry_connection::{

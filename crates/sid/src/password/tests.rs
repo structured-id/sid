@@ -95,15 +95,25 @@ async fn reset_needs_its_page_and_mail() {
     let policy = fixed_policy();
     let none = PasswordResets::new(&sign_in, &operations, &policy, None);
     assert!(matches!(
-        none.request("alice@example.com").await,
+        none.request("alice@example.com", None).await,
         Err(PasswordError::NotConfigured("password_reset"))
     ));
-    let service = PasswordResetService::new(storage.clone(), keys());
-    let resets = PasswordResets::new(&sign_in, &operations, &policy, Some(&service));
+    let links = links(&storage);
+    let resets = PasswordResets::new(&sign_in, &operations, &policy, Some(&links));
     assert!(matches!(
-        resets.request("not-an-account@example.com").await,
+        resets.request("not-an-account@example.com", None).await,
         Err(PasswordError::NotConfigured("email_provider"))
     ));
+}
+
+/// Resets of an installation with no mail settings, its links opening its
+/// own pages.
+fn links(storage: &Arc<dyn StorageBackend>) -> ResetLinks {
+    ResetLinks {
+        sessions: Arc::new(PasswordResetService::new(storage.clone(), keys())),
+        pages: crate::test_support::action_pages(storage.clone()),
+        mail: crate::email_provider::MailSettings::new(storage.clone(), keys(), None),
+    }
 }
 
 /// A reset goes on only while its session is verified and unexpired: an
@@ -116,8 +126,8 @@ async fn reset_steps_need_a_verified_session() {
     let sign_in = sign_in(storage.clone());
     let operations = operations(&backend);
     let policy = fixed_policy();
-    let service = PasswordResetService::new(storage.clone(), keys());
-    let resets = PasswordResets::new(&sign_in, &operations, &policy, Some(&service));
+    let links = links(&storage);
+    let resets = PasswordResets::new(&sign_in, &operations, &policy, Some(&links));
     assert!(matches!(
         resets
             .verified_session(ResetSessionId(uuid::Uuid::now_v7()))
@@ -125,8 +135,15 @@ async fn reset_steps_need_a_verified_session() {
         Err(PasswordError::ResetExpired)
     ));
     let alice = stored_profile(storage.as_ref(), "alice").await;
-    let pending = service
-        .request(alice, "alice@example.com", "alice@example.com")
+    let page = url::Url::parse("https://id.sid.example.com/account/reset/new").unwrap();
+    let pending = links
+        .sessions
+        .request(
+            alice,
+            "alice@example.com",
+            "alice@example.com",
+            sid_core::models::BoundPage::own(page),
+        )
         .await
         .unwrap();
     assert!(matches!(

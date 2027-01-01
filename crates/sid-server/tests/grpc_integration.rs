@@ -2862,6 +2862,7 @@ async fn test_admin_delete_project_in_use_is_refused() {
         name: "Busy".into(),
         system: None,
         operated_by_organization: false,
+        pages: None,
         revision: 0,
         created_at: now,
         updated_at: now,
@@ -3020,6 +3021,7 @@ fn create_app(
         svc,
         CreateApplicationRequest {
             operated_by_organization: false,
+            pages: None,
             project_id: Some(sid_core::models::ProjectId::SYSTEM.into()),
             name: name.to_string(),
             client,
@@ -3703,6 +3705,7 @@ async fn test_resource_management_requires_an_administrator() {
     let token = issue_token(&svc.jwt, &profile, &["openid".to_string()]);
     let mut request = tonic::Request::new(CreateApplicationRequest {
         operated_by_organization: false,
+        pages: None,
         project_id: Some(sid_core::models::ProjectId::SYSTEM.into()),
         name: "API".to_string(),
         client: None,
@@ -3870,6 +3873,7 @@ async fn test_application_in_a_foreign_organization_is_refused() {
         &svc,
         CreateApplicationRequest {
             operated_by_organization: false,
+            pages: None,
             project_id: Some(sid_core::models::ProjectId::SYSTEM.into()),
             name: "Foreign".to_string(),
             client: Some(client_settings(ApplicationType::Web)),
@@ -3889,6 +3893,7 @@ async fn test_admin_create_application_nonexistent_project() {
         &svc,
         CreateApplicationRequest {
             operated_by_organization: false,
+            pages: None,
             project_id: Some(sid_core::models::ProjectId::generate().into()),
             name: "Orphan App".to_string(),
             client: Some(client_settings(ApplicationType::Spa)),
@@ -3986,6 +3991,8 @@ async fn test_admin_update_application() {
         &svc,
         UpdateApplicationRequest {
             operated_by_organization: None,
+            pages: None,
+            end_previous_pages: false,
             id: Some(client.application_id.into()),
             name: Some("Updated App Name".to_string()),
         },
@@ -4005,6 +4012,8 @@ async fn test_admin_update_application() {
         &svc,
         UpdateApplicationRequest {
             operated_by_organization: None,
+            pages: None,
+            end_previous_pages: false,
             id: Some(client.application_id.into()),
             name: Some(String::new()),
         },
@@ -5623,6 +5632,7 @@ async fn test_e2e_admin_project_and_application_flow() {
             &svc,
             CreateApplicationRequest {
                 operated_by_organization: false,
+                pages: None,
                 project_id: project_id.clone(),
                 name: "E2E App".to_string(),
                 client: Some(ClientRoleSettings {
@@ -5685,6 +5695,8 @@ async fn test_e2e_admin_project_and_application_flow() {
             &svc,
             UpdateApplicationRequest {
                 operated_by_organization: None,
+                pages: None,
+                end_previous_pages: false,
                 id: app_id.clone(),
                 name: Some("E2E App v2".to_string()),
             },
@@ -6627,8 +6639,8 @@ async fn account_with_email(
 fn magic_link_request(email: &str) -> Request<RequestMagicLinkRequest> {
     Request::new(RequestMagicLinkRequest {
         principal: email.to_string(),
-        client_id: "test-client".to_string(),
-        redirect_uri: "https://app.sid.example.com/callback".to_string(),
+        client_id: String::new(),
+        continuation: String::new(),
     })
 }
 
@@ -6799,7 +6811,7 @@ async fn test_magic_link_follows_the_principal_assignment() {
         svc.storage.clone(),
         common::test_key_manager(),
     )
-    .request_magic_link(email, email)
+    .request_magic_link(email, email, common::own_page("verify"))
     .await
     .unwrap();
     let err = svc
@@ -6829,7 +6841,7 @@ async fn test_magic_link_verify_issues_provisional_session() {
         svc.storage.clone(),
         common::test_key_manager(),
     )
-    .request_magic_link(email, email)
+    .request_magic_link(email, email, common::own_page("verify"))
     .await
     .unwrap();
 
@@ -6875,7 +6887,7 @@ async fn test_magic_link_verify_unreadable_session_is_reported() {
         svc.storage.clone(),
         common::test_key_manager(),
     )
-    .request_magic_link(email, email)
+    .request_magic_link(email, email, common::own_page("verify"))
     .await
     .unwrap();
     svc.mock_storage.fail_magic_link_reads();
@@ -6902,7 +6914,7 @@ async fn test_magic_link_verify_unrecorded_consumption_is_reported() {
         svc.storage.clone(),
         common::test_key_manager(),
     )
-    .request_magic_link(email, email)
+    .request_magic_link(email, email, common::own_page("verify"))
     .await
     .unwrap();
     svc.mock_storage.fail_magic_link_consume();
@@ -6929,7 +6941,7 @@ async fn test_magic_link_verify_rejects_personal_profile() {
         svc.storage.clone(),
         common::test_key_manager(),
     )
-    .request_magic_link(email, email)
+    .request_magic_link(email, email, common::own_page("verify"))
     .await
     .unwrap();
 
@@ -6982,7 +6994,7 @@ async fn test_password_reset_event_carries_no_secret() {
         .request_password_reset(Request::new(RequestPasswordResetRequest {
             principal: email.to_string(),
             client_id: String::new(),
-            redirect_uri: String::new(),
+            continuation: String::new(),
             captcha_token: String::new(),
         }))
         .await
@@ -8693,6 +8705,7 @@ async fn test_enrollment_create_invite_with_bearer_uses_real_profile_id() {
             expires_at: None,
             never_expires: false,
             unlimited_uses: false,
+            application_id: None,
         },
         &bearer,
     );
@@ -8727,6 +8740,7 @@ async fn test_enrollment_create_invite_without_bearer_is_rejected() {
         expires_at: None,
         never_expires: false,
         unlimited_uses: false,
+        application_id: None,
     });
     let err = svc.create_invite(req).await.unwrap_err();
     assert_eq!(err.code(), tonic::Code::Unauthenticated);
@@ -9876,6 +9890,7 @@ async fn test_enrollment_create_invite_returns_valid_response() {
             expires_at: None,
             never_expires: false,
             unlimited_uses: false,
+            application_id: None,
         },
         &token,
     );
@@ -9909,6 +9924,7 @@ async fn test_enrollment_create_invite_default_max_uses() {
             expires_at: None,
             never_expires: false,
             unlimited_uses: false,
+            application_id: None,
         },
         &token,
     );
@@ -10013,6 +10029,7 @@ async fn test_enrollment_bulk_create_invites() {
             expires_at: None,
             never_expires: false,
             unlimited_uses: false,
+            application_id: None,
         },
         &token,
     );
@@ -10052,6 +10069,7 @@ async fn test_enrollment_bulk_create_zero_returns_error() {
             expires_at: None,
             never_expires: false,
             unlimited_uses: false,
+            application_id: None,
         },
         &token,
     );
@@ -11000,7 +11018,7 @@ async fn test_request_password_reset_anti_enumeration() {
     let req = Request::new(RequestPasswordResetRequest {
         principal: "nonexistent@sid.example.com".to_string(),
         client_id: String::new(),
-        redirect_uri: String::new(),
+        continuation: String::new(),
         captcha_token: String::new(),
     });
     let resp = svc.auth.request_password_reset(req).await;
@@ -11063,7 +11081,7 @@ async fn test_request_password_reset_creates_session() {
     let req = Request::new(RequestPasswordResetRequest {
         principal: "alice@sid.example.com".to_string(),
         client_id: String::new(),
-        redirect_uri: String::new(),
+        continuation: String::new(),
         captcha_token: String::new(),
     });
     let resp = svc.auth.request_password_reset(req).await;
@@ -11148,7 +11166,7 @@ async fn test_request_password_reset_unreadable_limit_starts_nothing() {
     let req = Request::new(RequestPasswordResetRequest {
         principal: "alice@sid.example.com".to_string(),
         client_id: String::new(),
-        redirect_uri: String::new(),
+        continuation: String::new(),
         captcha_token: String::new(),
     });
     let resp = svc.auth.request_password_reset(req).await.unwrap();
@@ -11164,7 +11182,7 @@ async fn test_request_password_reset_storage_fault_keeps_answer_shape() {
     let req = Request::new(RequestPasswordResetRequest {
         principal: "alice@sid.example.com".to_string(),
         client_id: String::new(),
-        redirect_uri: String::new(),
+        continuation: String::new(),
         captcha_token: String::new(),
     });
     let resp = svc.auth.request_password_reset(req).await.unwrap();
@@ -11195,6 +11213,7 @@ async fn test_verify_password_reset_wrong_token() {
         profile.id,
         "alice@sid.example.com".into(),
         "alice@sid.example.com".into(),
+        common::own_page("reset/new"),
         token_hash,
     );
     let session_id = session.id;
@@ -11227,6 +11246,7 @@ async fn test_verify_password_reset_correct_token() {
         profile.id,
         "alice@sid.example.com".into(),
         "alice@sid.example.com".into(),
+        common::own_page("reset/new"),
         token_hash,
     );
     let session_id = session.id;
@@ -11265,6 +11285,7 @@ async fn test_verify_password_reset_before_keys_keeps_the_link() {
         profile.id,
         "alice@sid.example.com".into(),
         "alice@sid.example.com".into(),
+        common::own_page("reset/new"),
         token_hash,
     );
     let session_id = session.id;
@@ -11306,6 +11327,7 @@ async fn test_verify_password_reset_already_consumed() {
         profile.id,
         "alice@sid.example.com".into(),
         "alice@sid.example.com".into(),
+        common::own_page("reset/new"),
         token_hash,
     );
     let session_id = session.id;
@@ -11383,6 +11405,7 @@ async fn prepared_reset() -> (
         profile.id,
         "alice@sid.example.com".into(),
         "alice@sid.example.com".into(),
+        common::own_page("reset/new"),
         token_hash,
     );
     let storage = MockStorage::new()
@@ -12573,6 +12596,7 @@ async fn test_confidential_application_uses_client_secret_basic() {
             &svc,
             CreateApplicationRequest {
                 operated_by_organization: false,
+                pages: None,
                 project_id: Some(sid_core::models::ProjectId::SYSTEM.into()),
                 name: "Web".to_string(),
                 client: Some(client_settings(ApplicationType::Web)),
