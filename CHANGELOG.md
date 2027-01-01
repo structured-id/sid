@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.145](https://github.com/structured-id/sid/compare/v0.2.144...v0.2.145) - 2027-01-01
+
+### Fixed
+
+- *(storage)* prepare audit partitions by date ([#1367](https://github.com/structured-id/sid/pull/1367))
+
 ## [0.2.144](https://github.com/structured-id/sid/compare/v0.2.143...v0.2.144) - 2026-12-31
 
 ### Other
