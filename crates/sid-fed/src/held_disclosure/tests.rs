@@ -57,6 +57,7 @@ fn request(nonce: &str) -> DisclosureRequest {
         not_after: 0,
         claims: vec![claim("email"), claim("given_name")],
         held_disclosure: None,
+        invitation: None,
     }
 }
 

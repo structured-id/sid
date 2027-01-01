@@ -265,6 +265,10 @@ pub enum RecipientError {
     /// site's own, or a source's answer is not that source's.
     #[error(transparent)]
     ClaimFreshness(crate::claim_freshness::FreshnessError),
+    /// A site's statement about an invitation's delivery is not that site's
+    /// own, or not about what it was asked.
+    #[error(transparent)]
+    SiteStatement(crate::site_statement::SiteStatementError),
     /// A published revocation list is not its issuer's.
     #[error(transparent)]
     List(StatusError),
@@ -1660,6 +1664,101 @@ impl<V: Verdict> Recipient<V> {
             .proof(&envelope, certificate)
             .map_err(|e| RecipientError::ClaimFreshness(e.into()))?;
         Ok(result)
+    }
+
+    /// Accepts `jws`, a statement of `kind` whose payload is `read` with the
+    /// site it speaks for, as that site's own at `at`: its participant
+    /// certificate as [`Self::accept_participant`] accepts one, the site's
+    /// signature with that certificate's key, and its scope and time.
+    async fn accept_site_statement<T>(
+        &self,
+        jws: &[u8],
+        kind: crate::site_statement::Kind,
+        read: impl FnOnce(&[u8]) -> Result<T, crate::site_statement::SiteStatementError>,
+        by: impl FnOnce(&T) -> &crate::site_statement::StatedBy,
+        policy: &StatusPolicy,
+        at: SystemTime,
+    ) -> Result<(T, crate::participant::Participant), RecipientError> {
+        let envelope = Envelope::parse_typed(jws, kind.typ)
+            .map_err(|e| RecipientError::SiteStatement(e.into()))?;
+        let statement = read(&envelope.payload).map_err(RecipientError::SiteStatement)?;
+        let by = by(&statement);
+        let accepted = self
+            .accept_participant(&by.certificate, &by.chain, policy, at)
+            .await?;
+        verify_site_signature(&envelope, &by.certificate)
+            .map_err(|e| RecipientError::SiteStatement(e.into()))?;
+        by.within(&accepted.participant, at)
+            .map_err(RecipientError::SiteStatement)?;
+        Ok((statement, accepted.participant))
+    }
+
+    /// Accepts the invitation notice `jws` as the inviting site's own at
+    /// `at`, its invitation not ended. Whether the username it names is one
+    /// of this installation, and who holds it, is the caller's.
+    pub async fn accept_invitation_notice(
+        &self,
+        jws: &[u8],
+        policy: &StatusPolicy,
+        at: SystemTime,
+    ) -> Result<crate::invitation_notice::Notice, RecipientError> {
+        use crate::invitation_notice::{NOTICE, Notice};
+        let (notice, participant) = self
+            .accept_site_statement(jws, NOTICE, Notice::read, |n| &n.by, policy, at)
+            .await?;
+        notice
+            .within(&participant, at)
+            .map_err(RecipientError::SiteStatement)?;
+        Ok(notice)
+    }
+
+    /// Accepts the receipt `jws` for the signed notice `sent` to the entry
+    /// `mount`, at `at`: the site that took it. An entry of the same host
+    /// with another path is another site's, so the receipt must be for
+    /// exactly the one the notice was sent to.
+    pub async fn accept_invitation_receipt(
+        &self,
+        jws: &[u8],
+        (sent, mount): (&[u8], &crate::participant::Mount),
+        policy: &StatusPolicy,
+        at: SystemTime,
+    ) -> Result<crate::invitation_notice::ReceivingSite, RecipientError> {
+        use crate::invitation_notice::{RECEIPT, Receipt, ReceivingSite};
+        let (receipt, _) = self
+            .accept_site_statement(jws, RECEIPT, Receipt::read, |r| &r.by, policy, at)
+            .await?;
+        receipt
+            .answers(sent)
+            .map_err(RecipientError::SiteStatement)?;
+        if receipt.by.mount != *mount {
+            return Err(RecipientError::SiteStatement(
+                crate::site_statement::SiteStatementError::About("entry"),
+            ));
+        }
+        Ok(ReceivingSite {
+            organization: receipt.by.organization,
+            site: receipt.by.site,
+        })
+    }
+
+    /// Accepts the confirmation `jws` that the invitation of the sign-in
+    /// `expected` was delivered to the Binding it presents, at `at`. Who
+    /// carried it here does not matter: only the site that took the notice
+    /// can state it.
+    pub async fn accept_invitation_confirmation(
+        &self,
+        jws: &[u8],
+        expected: &crate::invitation_notice::ExpectedConfirmation<'_>,
+        policy: &StatusPolicy,
+        at: SystemTime,
+    ) -> Result<(), RecipientError> {
+        use crate::invitation_notice::{CONFIRMATION, Confirmation};
+        let (confirmation, _) = self
+            .accept_site_statement(jws, CONFIRMATION, Confirmation::read, |c| &c.by, policy, at)
+            .await?;
+        confirmation
+            .about(expected)
+            .map_err(RecipientError::SiteStatement)
     }
 
     /// Reads the statement `jws` the platform recorded as accepted from a

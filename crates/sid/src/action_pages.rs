@@ -285,6 +285,26 @@ impl ActionPages {
         Ok(open.then(|| invite.link()).flatten())
     }
 
+    /// Where a holder told of `invite` by another installation opens it: its
+    /// page with the invite's reference in `invitation`, never its code,
+    /// while the invite can be used and the page may still receive it. The
+    /// reference is the identifier's bytes in base64url, as the start of a
+    /// federated entry takes them.
+    pub async fn notice_link(&self, invite: &Invite) -> Result<Option<Url>, SidError> {
+        use base64::Engine as _;
+        let Some(page) = &invite.page else {
+            return Ok(None);
+        };
+        if !invite.is_usable() || !self.admits(PagePurpose::Invitation, page).await? {
+            return Ok(None);
+        }
+        let reference =
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(invite.id.as_uuid().as_bytes());
+        let mut link = page.url.clone();
+        link.query_pairs_mut().append_pair("invitation", &reference);
+        Ok(Some(link))
+    }
+
     /// The page of `application` for `purpose` it registers now: where a
     /// user returns after an issuer's own action, or registers.
     pub async fn registered(

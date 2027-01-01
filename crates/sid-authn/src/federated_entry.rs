@@ -222,6 +222,8 @@ pub struct SignedEntry<'a, H: ?Sized = ()> {
     /// The answer the requesting site already holds for the known Binding
     /// this entry is for, in its signer's form; none for an unknown Binding.
     pub held_answer: Option<&'a H>,
+    /// The requesting site's invitation the visitor arrived with.
+    pub invitation: Option<sid_core::models::InviteId>,
 }
 
 // A borrowed view: copied whatever the answer's form.
@@ -290,6 +292,11 @@ pub struct EntryRequest {
     /// and resource, as a digest kept here only); none for a page of the
     /// host. Never sent to the issuer.
     pub use_scope: Option<[u8; 32]>,
+    /// This installation's invitation the visitor arrived with, by its
+    /// reference. It is what the visitor's browser named and grants nothing
+    /// by itself: it counts only with the confirmation that it was delivered
+    /// to the Binding the entry returns.
+    pub invitation: Option<sid_core::models::InviteId>,
 }
 
 /// A started entry, kept until its return. Only this shape is read: an entry
@@ -572,6 +579,7 @@ impl FederatedEntry {
                         not_after: deadline,
                         claims: &request.claims,
                         held_answer,
+                        invitation: request.invitation,
                     })
                     .await
                     .map_err(EntryError::Signer)?;

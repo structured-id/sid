@@ -1194,6 +1194,7 @@ async fn a_lost_held_answer_is_recovered_and_a_wrong_reference_refused() {
             requires_verification: false,
         }],
         held_disclosure: None,
+        invitation: None,
     };
     let digest = held
         .condition(&ConditionContext {

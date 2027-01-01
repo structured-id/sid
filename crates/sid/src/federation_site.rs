@@ -626,6 +626,7 @@ impl FederationSite {
             not_after: entry.not_after.as_second(),
             claims,
             held_disclosure: None,
+            invitation: entry.invitation.map(sid_core::models::InviteId::into_uuid),
         };
         // Identity alone names no answer to hold, and an answer without the
         // material a required claim asks for is not offered: its reference

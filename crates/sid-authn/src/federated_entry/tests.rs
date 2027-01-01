@@ -276,7 +276,7 @@ impl EntrySigner for Recorder {
     ) -> Result<SignedRequest, String> {
         let signed = json!({
             "payload": format!(
-                "{}|{}|{}|{}|{}|{}|{}|{}",
+                "{}|{}|{}|{}|{}|{}|{}|{}|{:?}",
                 entry.issuer,
                 entry.client_id,
                 entry.redirect_uri,
@@ -284,7 +284,8 @@ impl EntrySigner for Recorder {
                 entry.state,
                 entry.code_challenge,
                 entry.not_after.as_second(),
-                entry.claims.len()
+                entry.claims.len(),
+                entry.invitation
             ),
             "signatures": [],
         });
@@ -315,6 +316,7 @@ async fn a_site_entry_carries_its_signed_disclosure_request() {
                 "given_name",
                 sid_core::models::consent::ClaimType::Data,
             )],
+            invitation: Some(sid_core::models::InviteId::generate()),
             ..EntryRequest::default()
         },
     ] {
@@ -338,6 +340,7 @@ async fn a_site_entry_carries_its_signed_disclosure_request() {
         assert_eq!(parts[4], query["state"]);
         assert_eq!(parts[5], query["code_challenge"]);
         assert_eq!(parts[7], request.claims.len().to_string());
+        assert_eq!(parts[8], format!("{:?}", request.invitation));
     }
     assert_eq!(recorder.0.lock().unwrap().len(), 2);
 
@@ -372,6 +375,8 @@ async fn an_entry_returns_the_subject_and_its_evidence() {
         max_age: Some(Duration::from_secs(300)),
         // The continued use too, never sent to the issuer.
         use_scope: Some([3; 32]),
+        // For the requesting site's signer alone: this entry has none.
+        invitation: Some(sid_core::models::InviteId::generate()),
         claims: vec![sid_core::models::consent::ClaimRequest::required(
             "given_name",
             sid_core::models::consent::ClaimType::Data,
@@ -487,14 +492,13 @@ async fn a_return_names_what_its_entry_requested() {
         EntryRequest::default(),
         EntryRequest {
             acr: Some(AuthLevel::Standard),
-            max_age: None,
-            claims: Vec::new(),
-            use_scope: None,
+            ..EntryRequest::default()
         },
         EntryRequest {
             acr: Some(AuthLevel::Elevated),
             max_age: Some(Duration::from_secs(0)),
             use_scope: Some([4; 32]),
+            invitation: Some(sid_core::models::InviteId::generate()),
             claims: vec![sid_core::models::consent::ClaimRequest::optional(
                 "phone_number",
                 sid_core::models::consent::ClaimType::Data,
@@ -640,10 +644,8 @@ async fn auth_time_is_required() {
     let entry = entry(&issuer);
     for request in [
         EntryRequest {
-            acr: None,
             max_age: Some(Duration::from_secs(60)),
-            claims: Vec::new(),
-            use_scope: None,
+            ..EntryRequest::default()
         },
         EntryRequest::default(),
     ] {
@@ -690,6 +692,7 @@ async fn an_exchange_of_unknown_outcome_is_never_repeated() {
         acr: Some(AuthLevel::Elevated),
         max_age: Some(Duration::from_secs(120)),
         use_scope: Some([5; 32]),
+        invitation: Some(sid_core::models::InviteId::generate()),
         claims: vec![sid_core::models::consent::ClaimRequest::required(
             "given_name",
             sid_core::models::consent::ClaimType::Data,
@@ -1116,6 +1119,7 @@ async fn an_exchange_whose_owner_stopped_is_ambiguous_after_its_lease() {
             "given_name",
             sid_core::models::consent::ClaimType::Data,
         )],
+        invitation: Some(sid_core::models::InviteId::generate()),
         ..EntryRequest::default()
     };
     let browser = begin(&entry, &asked).await;

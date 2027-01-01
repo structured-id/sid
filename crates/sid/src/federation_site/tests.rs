@@ -153,6 +153,7 @@ async fn an_enrolled_site_signs_its_entry_disclosure_request() {
         ClaimRequest::required("given_name", ClaimType::Data),
     ];
     let deadline = jiff::Timestamp::now() + jiff::SignedDuration::from_secs(600);
+    let invitation = sid_core::models::InviteId::generate();
     let entry = sid_authn::federated_entry::SignedEntry::<sid_fed::held_disclosure::HeldAnswer> {
         issuer: "https://central.sid.example.com",
         client_id: "b-installation",
@@ -163,6 +164,7 @@ async fn an_enrolled_site_signs_its_entry_disclosure_request() {
         not_after: deadline,
         claims: &claims,
         held_answer: None,
+        invitation: Some(invitation),
     };
     assert!(!i.site.is_enrolled().await.unwrap());
     assert!(matches!(
@@ -202,6 +204,11 @@ async fn an_enrolled_site_signs_its_entry_disclosure_request() {
     assert_eq!(verified.organization, i.organization.into_uuid());
     assert_eq!(verified.site, site_id());
     assert_eq!(verified.not_after, deadline.as_second());
+    assert_eq!(
+        verified.invitation,
+        Some(invitation.into_uuid()),
+        "the invitation the visitor arrived with"
+    );
     let asked: Vec<(&str, ClaimLevel)> = verified
         .claims
         .iter()
@@ -361,6 +368,7 @@ async fn a_direct_entry_is_served_only_with_its_sites_signed_request() {
                     not_after: jiff::Timestamp::now() + jiff::SignedDuration::from_secs(300),
                     claims,
                     held_answer: None,
+                    invitation: None,
                 })
                 .await
                 .unwrap()
@@ -1344,6 +1352,7 @@ async fn a_direct_entry_follows_the_holders_decision_on_its_sites_request() {
                         not_after: jiff::Timestamp::now() + jiff::SignedDuration::from_secs(300),
                         claims: &claims,
                         held_answer: held.as_ref(),
+                        invitation: None,
                     })
                     .await
                     .unwrap();

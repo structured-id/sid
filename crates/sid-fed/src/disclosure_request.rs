@@ -147,6 +147,11 @@ pub struct DisclosureRequest {
     /// conditional delivery); none for an unknown Binding and for identity
     /// alone. It is no part of the context the condition is derived in.
     pub held_disclosure: Option<[u8; 32]>,
+    /// The requester's invitation the visitor arrived with, by its reference;
+    /// none for any other entry. It asks the issuer nothing about the claims
+    /// and is no claim of the visitor's: what it is worth is for the
+    /// authority the invitation was delivered through to confirm.
+    pub invitation: Option<Uuid>,
 }
 
 fn kind_name(kind: ClaimKind) -> &'static str {
@@ -335,6 +340,9 @@ impl DisclosureRequest {
         if let Some(held) = &self.held_disclosure {
             put("held_disclosure", json!(URL_SAFE_NO_PAD.encode(held)));
         }
+        if let Some(invitation) = self.invitation {
+            put("invitation", json!(invitation.to_string()));
+        }
         put("issuer", json!(self.issuer));
         put("nonce", json!(self.nonce));
         put("not_after", json!(self.not_after));
@@ -371,9 +379,11 @@ impl DisclosureRequest {
             "not_after",
             "claims",
         ];
-        if document.get("held_disclosure").is_some() {
-            members.push("held_disclosure");
-        }
+        members.extend(
+            ["held_disclosure", "invitation"]
+                .into_iter()
+                .filter(|member| document.get(member).is_some()),
+        );
         let statement =
             exactly(&document, &members).ok_or(malformed("not exactly the version 1 members"))?;
         if statement["type"].as_str() != Some(STATEMENT_TYPE) {
@@ -443,6 +453,10 @@ impl DisclosureRequest {
             not_after,
             claims,
             held_disclosure,
+            invitation: statement
+                .contains_key("invitation")
+                .then(|| identifier("invitation"))
+                .transpose()?,
         };
         if read.payload() != payload {
             return Err(malformed("not in its one spelling"));

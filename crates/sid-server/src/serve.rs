@@ -419,6 +419,16 @@ impl CeServices {
             .await
             .add(FederatedEntryServiceServer::new(federated_entry(c)))
             .await
+            .add(
+                sid_proto::sid::v1::federation::invitation_return_service_server::InvitationReturnServiceServer::new(
+                    crate::grpc::invitation_return_service::InvitationReturnServiceImpl::new(
+                        c.storage.clone(),
+                        c.action_pages.clone(),
+                        c.auth_svc.clone(),
+                    ),
+                ),
+            )
+            .await
             .add(FederationSiteServiceServer::new(
                 crate::grpc::federation_site_service::FederationSiteServiceImpl::new(
                     site.clone(),

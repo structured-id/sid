@@ -185,6 +185,7 @@ fn request(
         not_after: now_seconds() + 300,
         claims: requested,
         held_disclosure: held,
+        invitation: None,
     }
 }
 

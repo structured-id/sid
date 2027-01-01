@@ -37,6 +37,7 @@ pub mod disclosure;
 pub mod disclosure_request;
 pub mod field_attestation;
 pub mod held_disclosure;
+pub mod invitation_notice;
 pub mod organization_scope;
 pub mod participant;
 pub mod passport_path;
@@ -45,6 +46,7 @@ pub mod purpose;
 pub mod recipient;
 pub mod registration_invitation;
 pub mod site_key;
+pub mod site_statement;
 pub mod status;
 
 #[cfg(any(test, feature = "test-support"))]

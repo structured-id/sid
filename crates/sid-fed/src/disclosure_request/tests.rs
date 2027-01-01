@@ -79,6 +79,7 @@ fn requested(claims: Vec<RequestedClaim>) -> DisclosureRequest {
         not_after: now() + 300,
         claims,
         held_disclosure: None,
+        invitation: None,
     }
 }
 
@@ -249,6 +250,43 @@ fn a_request_has_one_spelling() {
         DisclosureRequest::read(&serde_json::to_vec(&extra).unwrap()),
         Err(DisclosureRequestError::Statement(_))
     ));
+}
+
+// The invitation a visitor arrived with is signed into the request and read
+// back; an entry without one writes no member, and one that is not a
+// canonical identifier is refused. Bug prevented: a browser adding,
+// replacing or dropping the invitation between the site and the issuer.
+#[test]
+fn the_invitation_is_signed_with_the_entry() {
+    let invited = DisclosureRequest {
+        invitation: Some(Uuid::from_u128(9)),
+        ..requested(Vec::new())
+    };
+    let jws = signed_by(&invited.payload(), SITE_KEY);
+    assert_eq!(
+        verify(&jws, &ENTRY).unwrap().invitation,
+        Some(Uuid::from_u128(9))
+    );
+
+    let plain: serde_json::Value =
+        serde_json::from_slice(&requested(Vec::new()).payload()).unwrap();
+    assert!(plain.get("invitation").is_none());
+
+    let mut envelope: serde_json::Value = serde_json::from_slice(&jws).unwrap();
+    envelope["payload"] = json!(URL_SAFE_NO_PAD.encode(serde_json::to_vec(&plain).unwrap()));
+    assert!(matches!(
+        verify(&serde_json::to_vec(&envelope).unwrap(), &ENTRY),
+        Err(DisclosureRequestError::Envelope(_))
+    ));
+
+    for malformed in [json!(null), json!("9"), json!(9)] {
+        let mut changed = plain.clone();
+        changed["invitation"] = malformed;
+        assert!(matches!(
+            DisclosureRequest::read(&serde_json::to_vec(&changed).unwrap()),
+            Err(DisclosureRequestError::Statement(_))
+        ));
+    }
 }
 
 // A value required with its verification is signed and read back as one
