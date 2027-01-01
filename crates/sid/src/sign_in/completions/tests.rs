@@ -506,6 +506,7 @@ async fn a_reference_commits_only_over_the_snapshot_it_was_resolved_against() {
         "https://central.sid.example.com/i/c",
         uuid::Uuid::now_v7(),
         Origin::Personal,
+        crate::federated_record::Creation::Authorized,
         AuditEntry::system("test", "reference").into(),
     )
     .await
@@ -1248,6 +1249,7 @@ async fn a_received_identity_owes_no_passkey() {
         "https://central.sid.example.com/i/c",
         uuid::Uuid::now_v7(),
         Origin::Personal,
+        crate::federated_record::Creation::Authorized,
         AuditEntry::system("test", "reference").into(),
     )
     .await

@@ -182,6 +182,7 @@ impl Installed {
                 claims: &[],
                 condition: None,
                 use_scope: None,
+                registration_enabled: true,
             },
             SystemTime::now(),
         )
@@ -205,6 +206,7 @@ impl Installed {
                 claims: &[],
                 condition: None,
                 use_scope: None,
+                registration_enabled: true,
             },
             SystemTime::now(),
         )
@@ -508,6 +510,7 @@ impl Installed {
                 claims: &claims,
                 condition: None,
                 use_scope: None,
+                registration_enabled: true,
             },
             SystemTime::now(),
         )
@@ -575,6 +578,7 @@ async fn a_sources_confirmation_is_kept_with_what_it_confirms() {
                     claims: &claims,
                     condition: None,
                     use_scope: None,
+                    registration_enabled: true,
                 },
                 SystemTime::now(),
             )
@@ -627,6 +631,141 @@ async fn a_sources_confirmation_is_kept_with_what_it_confirms() {
             Some((address.to_owned(), Some(true)))
         );
     }
+}
+
+// An installation that takes only addresses of its domain registers an
+// outside identity by the address its source disclosed and verified: no
+// address, one nobody verified, and the confirmation that some address is
+// verified are refused with nothing created, and with the registration
+// switch off so is the verified one. Bug prevented: a stated address, or a
+// confirmation naming no address, opening a domain-restricted installation,
+// or a first entry creating an account where registration is off.
+#[tokio::test]
+async fn a_first_entry_shows_its_domain_by_a_verified_address_only() {
+    use sid_core::enrollment::EnrollmentDenialReason;
+    use sid_core::models::consent::ClaimType;
+    use sid_core::models::{EnrollmentMode, SecurityPolicy};
+    use sid_crypto::profile_tree::field_leaf;
+    use sid_fed::field_attestation::{FieldAttestation, FieldSource};
+    use sid_fed::test_support::{attested, disclosed, personal_at};
+
+    let subject = binding(0);
+    let (salt, address) = ([0x5a; 32], "alice@sid.example.com");
+    let mut leaves: [[u8; 32]; 16] =
+        std::array::from_fn(|index| [u8::try_from(index).unwrap() * 0x11; 32]);
+    leaves[1] = field_leaf("v1", "email", &salt, address.as_bytes());
+    let tree = sid_fed::test_support::Tree::new(&leaves);
+    let statement = FieldAttestation {
+        source: FieldSource::Platform,
+        name: "email".into(),
+        schema_version: "v1".into(),
+        commitment: leaves[1],
+        method: "email_code".into(),
+        assurance_level: "basic".into(),
+        verified_at: Timestamp::now().as_second() - 3600,
+        valid_until: None,
+    };
+
+    let i = installed(ConnectionOwner::Administration, None).await;
+    i.settings(true, false, &[]).await;
+    let mut policy = SecurityPolicy::ce_default().enrollment;
+    policy.mode = EnrollmentMode::DomainRestricted;
+    policy.allowed_domains = vec!["sid.example.com".into()];
+    i.storage
+        .set_enrollment_policy(&policy, audit())
+        .await
+        .unwrap();
+
+    let value = || disclosed(&tree, "v1", address, &salt, 1, &leaves[1]);
+    let none = || serde_json::json!({});
+    let plain = ClaimRequest::optional("email", ClaimType::Data);
+    let confirmation = ClaimRequest::optional("email", ClaimType::Attestation);
+    let with_its_verification = plain.clone().verified();
+    let enter = |claim: &ClaimRequest, fields, attestations, registration_enabled| {
+        let claims = [claim.clone()];
+        let jws = personal_at(subject, i.organization(), tree.root()).presentation_attesting(
+            CHALLENGE,
+            &i.connection.callback,
+            (fields, attestations),
+            serde_json::json!({ "revision": 1, "complete": false }),
+        );
+        let i = &i;
+        async move {
+            admit(
+                i.storage.as_ref(),
+                &i.recipient,
+                i.issuer.recipient_org,
+                &i.connection,
+                subject,
+                Pending {
+                    presentation: Some(&jws),
+                    issuer_site: None,
+                    challenge: CHALLENGE,
+                    verifier_context: &i.connection.callback,
+                    claims: &claims,
+                    condition: None,
+                    use_scope: None,
+                    registration_enabled,
+                },
+                SystemTime::now(),
+            )
+            .await
+        }
+    };
+
+    for (shown, claim, fields, attestations) in [
+        ("no address", &plain, none(), none()),
+        (
+            "an unverified address",
+            &plain,
+            serde_json::json!({ "email": value() }),
+            none(),
+        ),
+        (
+            "a confirmation without its address",
+            &confirmation,
+            none(),
+            serde_json::json!({ "email": attested(&statement, Some((&tree, 1))) }),
+        ),
+    ] {
+        let refused = enter(claim, fields, attestations, true).await;
+        assert!(
+            matches!(
+                refused,
+                Err(Refused::NotEnrolled(RecordError::NotEnrolled(
+                    EnrollmentDenialReason::EmailRequired
+                )))
+            ),
+            "{shown}: {:?}",
+            refused.err()
+        );
+    }
+    let verified = || {
+        (
+            serde_json::json!({ "email": value() }),
+            serde_json::json!({ "email": attested(&statement, None) }),
+        )
+    };
+    let (fields, attestations) = verified();
+    let closed = enter(&with_its_verification, fields, attestations, false).await;
+    assert!(
+        matches!(
+            closed,
+            Err(Refused::NotEnrolled(RecordError::RegistrationClosed))
+        ),
+        "{:?}",
+        closed.err()
+    );
+    assert_eq!(i.recorded(subject).await, None, "nothing was created");
+
+    let (fields, attestations) = verified();
+    let admitted = enter(&with_its_verification, fields, attestations, true)
+        .await
+        .unwrap();
+    assert!(admitted.record.created);
+    // Registered, it returns whatever it shows and with registration off.
+    let back = enter(&plain, none(), none(), false).await.unwrap();
+    assert_eq!(back.record.profile.id, admitted.record.profile.id);
 }
 
 // The organization's own application reads, of whoever another authority
@@ -723,6 +862,7 @@ async fn an_own_application_reads_the_signed_answer_of_its_entry() {
                     claims: &requests,
                     condition: None,
                     use_scope: Some(application),
+                    registration_enabled: true,
                 },
                 SystemTime::now(),
             )
@@ -949,6 +1089,7 @@ async fn a_lost_held_answer_is_recovered_and_a_wrong_reference_refused() {
                     claims,
                     condition: condition.as_deref(),
                     use_scope: Some(scope),
+                    registration_enabled: true,
                 },
                 SystemTime::now(),
             )
@@ -1129,6 +1270,7 @@ async fn a_lost_held_answer_is_recovered_and_a_wrong_reference_refused() {
             claims: &claims,
             condition: Some(&offered),
             use_scope: Some(scope),
+            registration_enabled: true,
         },
         SystemTime::now(),
     )
@@ -1493,6 +1635,7 @@ async fn one_corporate_profile_is_one_record_over_both_routes() {
                 claims: &[],
                 condition: None,
                 use_scope: None,
+                registration_enabled: true,
             },
             SystemTime::now(),
         )
@@ -1640,6 +1783,7 @@ async fn resolved(
         connection,
         &returned(i, subject, None),
         None,
+        true,
         SystemTime::now(),
     )
     .await

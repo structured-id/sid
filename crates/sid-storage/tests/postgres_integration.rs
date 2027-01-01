@@ -2439,7 +2439,7 @@ fn self_registration(name: &str) -> sid_core::models::NewRegistration {
     .unwrap()
     .admitted_by(sid_core::models::EnrollmentGate {
         email: None,
-        invite_code: None,
+        invite: None,
     })
 }
 

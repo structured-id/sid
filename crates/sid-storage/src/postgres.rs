@@ -186,17 +186,20 @@ async fn stored_enrollment_policy(
 /// policy lock, decide it by the policy stored now and spend its invite
 /// when the mode asks for one, recording that use in the invite's audit
 /// chain as `registration`'s actor; returns the source that same policy
-/// records and the invite spent, whose redemption the registration writes
-/// once its Profile exists. A refusal writes nothing.
+/// records (`given`, when the registration names its own) and the invite
+/// spent, whose redemption the registration writes once its Profile exists.
+/// A refusal writes nothing.
 async fn admit_registration(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     gate: &sid_core::models::EnrollmentGate,
+    given: Option<&sid_core::models::RegistrationSource>,
     registration: &sid_core::models::AuditEntry,
 ) -> SidResult<(
     Option<sid_core::models::RegistrationSource>,
     Option<sid_core::models::InviteId>,
 )> {
     use sid_core::enrollment::EnrollmentDenialReason;
+    use sid_core::models::PresentedInvite;
     sqlx::query(crate::LOCK_ENROLLMENT_POLICY_FOR_REGISTRATION_SQL)
         .execute(&mut **tx)
         .await
@@ -205,22 +208,33 @@ async fn admit_registration(
     let admission = gate
         .admit(stored)
         .map_err(SidError::RegistrationRestricted)?;
-    let Some(code) = admission.invite else {
-        return Ok((admission.source(), None));
+    let Some(presented) = admission.invite else {
+        return Ok((admission.source(given, None), None));
     };
     // One use, only of a live invite: the condition and the increment are
     // one statement, so concurrent registrations never overspend it.
-    let spent: Option<(sid_core::models::InviteId,)> = sqlx::query_as(
-        "UPDATE invites SET use_count = use_count + 1
-         WHERE UPPER(code) = $1 AND active = true
-           AND (max_uses = 0 OR use_count < max_uses)
-           AND (expires_at IS NULL OR expires_at > NOW())
-         RETURNING id",
-    )
-    .bind(code.trim().to_uppercase())
-    .fetch_optional(&mut **tx)
-    .await
-    .map_err(|e| SidError::Storage(format!("spend invite: {e}")))?;
+    let spend = match presented {
+        PresentedInvite::Code(code) => sqlx::query_as(
+            "UPDATE invites SET use_count = use_count + 1
+             WHERE UPPER(code) = $1 AND active = true
+               AND (max_uses = 0 OR use_count < max_uses)
+               AND (expires_at IS NULL OR expires_at > NOW())
+             RETURNING id",
+        )
+        .bind(code.trim().to_uppercase()),
+        PresentedInvite::ConfirmedHolder(id) => sqlx::query_as(
+            "UPDATE invites SET use_count = use_count + 1
+             WHERE id = $1 AND active = true
+               AND (max_uses = 0 OR use_count < max_uses)
+               AND (expires_at IS NULL OR expires_at > NOW())
+             RETURNING id",
+        )
+        .bind(*id),
+    };
+    let spent: Option<(sid_core::models::InviteId,)> = spend
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(|e| SidError::Storage(format!("spend invite: {e}")))?;
     let Some((invite,)) = spent else {
         return Err(SidError::RegistrationRestricted(
             EnrollmentDenialReason::InviteInvalid,
@@ -234,7 +248,7 @@ async fn admit_registration(
     )
     .await
     .map_err(|e| SidError::Storage(format!("Audit log failed: {e}")))?;
-    Ok((admission.source(), Some(invite)))
+    Ok((admission.source(given, Some(invite)), Some(invite)))
 }
 
 /// Whether the policy stored now tracks registration sources, read in `tx`
@@ -3299,7 +3313,8 @@ impl StorageBackend for PostgresBackend {
         let mut spent_invite = None;
         let source = match (enrollment, source_recording) {
             (Some(gate), _) => {
-                let (admitted, invite) = admit_registration(&mut tx, gate, &audit.audit).await?;
+                let (admitted, invite) =
+                    admit_registration(&mut tx, gate, source.as_ref(), &audit.audit).await?;
                 decided_source = admitted;
                 spent_invite = invite;
                 &decided_source

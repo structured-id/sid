@@ -1654,6 +1654,11 @@ impl AuthServiceImpl {
             .map_err(sign_in_refusal)
     }
 
+    /// Whether this installation takes registrations now.
+    pub(crate) async fn registration_enabled(&self) -> bool {
+        self.feature_flags.is_registration_enabled().await
+    }
+
     /// Refuse to create an account for an upstream sign-in this authority
     /// does not admit, as it refuses a self-registration: the registration
     /// switch, then the effective enrollment policy, the provider's verified

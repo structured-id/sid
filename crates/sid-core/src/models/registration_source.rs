@@ -9,6 +9,7 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use super::profile::ProfileId;
+use super::{InviteId, Origin};
 
 // ── Source type enum ────────────────────────────────────────────
 
@@ -99,8 +100,8 @@ pub struct RegistrationSource {
     pub source_type: RegistrationSourceType,
 
     /// Raw source identifier.
-    /// Format: `invite:{code}`, `scim:{provider}`, `admin:{admin_profile_id}`,
-    /// `federation:{idp_id}`, `self:{client_id}`.
+    /// Format: `invite:{invite_id}`, `scim:{provider}`, `admin:{admin_profile_id}`,
+    /// `federation:{organization_id}` or `federation:personal`, `self:{client_id}`.
     pub source_id: String,
 
     /// Referrer profile ID (if provided during registration).
@@ -128,14 +129,31 @@ impl RegistrationSource {
         }
     }
 
-    /// Create an invite-based source.
-    pub fn from_invite(invite_code: &str, client_id: Option<String>) -> Self {
+    /// Create an invite-based source: the invitation's identifier, never its
+    /// code, which admits whoever reads it.
+    pub fn from_invite(invite: InviteId, client_id: Option<String>) -> Self {
         Self {
             source_type: RegistrationSourceType::Invite,
-            source_id: format!("invite:{}", invite_code),
+            source_id: format!("invite:{invite}"),
             referrer_id: None,
             utm: UtmParams::default(),
             client_id,
+            created_at: Timestamp::now(),
+        }
+    }
+
+    /// Create the source of an outside identity admitted from `origin`: the
+    /// organization that issued it, or the platform for a Personal one.
+    pub fn federation(origin: Origin) -> Self {
+        Self {
+            source_type: RegistrationSourceType::Federation,
+            source_id: match origin {
+                Origin::Personal => "federation:personal".into(),
+                Origin::Corporate(organization) => format!("federation:{organization}"),
+            },
+            referrer_id: None,
+            utm: UtmParams::default(),
+            client_id: None,
             created_at: Timestamp::now(),
         }
     }

@@ -284,7 +284,7 @@ pub use provisioning_connector::{
 };
 pub use refresh_token::{RefreshToken, RefreshTokenError, ValidatedRefreshToken};
 pub use registration::{
-    Admission, EnrollmentGate, NewRegistration, NewUserHandle, RegistrationTarget,
+    Admission, EnrollmentGate, NewRegistration, NewUserHandle, PresentedInvite, RegistrationTarget,
     SignupIdentifier, SourceRecording,
 };
 pub use registration_source::{RegistrationSource, RegistrationSourceType, UtmParams};

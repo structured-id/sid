@@ -1066,7 +1066,7 @@ async fn activity(source: &SqliteBackend, installation: &Installation, profile: 
     .unwrap()
     .admitted_by(EnrollmentGate {
         email: Some("invited@sid.example.com".into()),
-        invite_code: Some(invite.code.clone()),
+        invite: Some(sid_core::models::PresentedInvite::Code(invite.code.clone())),
     });
     source.register_profile(&registration, ctx()).await.unwrap();
 

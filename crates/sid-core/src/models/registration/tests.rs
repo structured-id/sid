@@ -70,16 +70,16 @@ fn stored(mode: EnrollmentMode, domains: &[&str]) -> Option<EnrollmentPolicy> {
 fn gate(email: Option<&str>, invite: Option<&str>) -> EnrollmentGate {
     EnrollmentGate {
         email: email.map(str::to_string),
-        invite_code: invite.map(str::to_string),
+        invite: invite.map(|code| PresentedInvite::Code(code.into())),
     }
 }
 
-/// The invite an admission spends, or why the gate refused.
+/// The invitation an admission spends, or why the gate refused.
 fn invite_of(
     gate: &EnrollmentGate,
     stored: Option<EnrollmentPolicy>,
-) -> core::result::Result<Option<String>, EnrollmentDenialReason> {
-    gate.admit(stored).map(|a| a.invite.map(str::to_string))
+) -> core::result::Result<Option<PresentedInvite>, EnrollmentDenialReason> {
+    gate.admit(stored).map(|a| a.invite.cloned())
 }
 
 /// Nothing stored is the open default; the stored mode is the one applied.
@@ -96,15 +96,24 @@ fn gate_applies_the_stored_mode() {
     );
 }
 
-/// Invite-only admits a presented code and names it to spend; without one it
-/// refuses. Other modes spend no invite even when a code is presented.
+/// Invite-only admits a presented invitation, by its code or by its confirmed
+/// holder, and names it to spend; without one it refuses. An empty code is
+/// presented all the same: the storage finds no such invite. Other modes
+/// spend no invite even when a code is presented.
 #[test]
 fn gate_names_the_invite_to_spend_only_when_invite_only() {
     let invite_only = || stored(EnrollmentMode::InviteOnly, &[]);
-    assert_eq!(
-        invite_of(&gate(None, Some("ABCD1234")), invite_only()),
-        Ok(Some("ABCD1234".into()))
-    );
+    for presented in [
+        PresentedInvite::Code("ABCD1234".into()),
+        PresentedInvite::Code(String::new()),
+        PresentedInvite::ConfirmedHolder(InviteId::generate()),
+    ] {
+        let gate = EnrollmentGate {
+            email: None,
+            invite: Some(presented.clone()),
+        };
+        assert_eq!(invite_of(&gate, invite_only()), Ok(Some(presented)));
+    }
     assert_eq!(
         invite_of(&gate(None, None), invite_only()),
         Err(EnrollmentDenialReason::InviteRequired)
@@ -138,27 +147,35 @@ fn gate_checks_the_email_domain() {
 
 /// Regression: an invited account was recorded as a self-signup, and the
 /// tracking decision came from another snapshot than the admission. The
-/// source follows the admitting policy: by invite (normalized code), by
-/// itself, or none when the policy does not track.
+/// source follows the admitting policy: by the invite spent, by itself, or
+/// none when the policy does not track. An outside identity keeps the
+/// authority it came from whatever invitation it spent. Regression: the
+/// source held the invite's bearer code.
 #[test]
 fn admission_records_the_source_its_policy_decides() {
-    use super::super::RegistrationSourceType;
+    use super::super::{Origin, RegistrationSourceType};
     let invite_only = stored(EnrollmentMode::InviteOnly, &[]);
     let invited = gate(None, Some(" abcd1234 "));
-    let source = invited
-        .admit(invite_only.clone())
-        .unwrap()
-        .source()
-        .unwrap();
+    let invite = InviteId::generate();
+    let admission = invited.admit(invite_only.clone()).unwrap();
+    let source = admission.source(None, Some(invite)).unwrap();
     assert_eq!(source.source_type, RegistrationSourceType::Invite);
-    assert_eq!(source.source_id, "invite:ABCD1234");
+    assert_eq!(source.source_id, format!("invite:{invite}"));
+    let outside = RegistrationSource::federation(Origin::Personal);
+    assert_eq!(
+        admission.source(Some(&outside), Some(invite)),
+        Some(outside.clone())
+    );
 
-    let open = gate(None, None).admit(None).unwrap().source().unwrap();
+    let open = gate(None, None);
+    let open = open.admit(None).unwrap().source(None, None).unwrap();
     assert_eq!(open.source_type, RegistrationSourceType::SelfSignup);
 
     let mut untracked = invite_only.unwrap();
     untracked.track_source = false;
-    assert!(invited.admit(Some(untracked)).unwrap().source().is_none());
+    let untracked = invited.admit(Some(untracked)).unwrap();
+    assert_eq!(untracked.source(None, Some(invite)), None);
+    assert_eq!(untracked.source(Some(&outside), None), None);
 }
 
 /// A confirmed email signup writes its principal and contact verified at the

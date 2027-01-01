@@ -15,8 +15,8 @@ use sid_core::enrollment::EnrollmentDenialReason;
 use sid_core::models::{
     AuditEntry, BootstrapPolicy, CentralAdoption, CredentialId, EnrollmentGate, EnrollmentPolicy,
     InstanceSecret, Invite, InviteConfig, InviteCreator, InviteFilter, InviteId, InviteRedemption,
-    MachineUserId, MutationContext, NewRegistration, ProfileId, RegistrationSource,
-    RegistrationSourceType, RegistrationTarget, SourceRecording, UtmParams,
+    MachineUserId, MutationContext, NewRegistration, PresentedInvite, ProfileId,
+    RegistrationSource, RegistrationSourceType, RegistrationTarget, SourceRecording, UtmParams,
 };
 use sid_core::{Error as SidError, Result as SidResult};
 
@@ -367,24 +367,28 @@ fn spend(tx: &Statements<'_>, filter: &str, value: Value) -> SidResult<Option<In
 /// Admit a self-registration in `tx`: decide it by the policy stored now
 /// and spend its invite when the mode asks for one, recording that use in
 /// the invite's audit chain as `registration`'s actor; returns the source
-/// that policy records and the invite spent.
+/// that policy records (`given`, when the registration names its own) and
+/// the invite spent.
 fn admit(
     tx: &Statements<'_>,
     gate: &EnrollmentGate,
+    given: Option<&RegistrationSource>,
     registration: &AuditEntry,
 ) -> SidResult<(Option<RegistrationSource>, Option<InviteId>)> {
     let admission = gate
         .admit(held_enrollment_policy(tx)?)
         .map_err(SidError::RegistrationRestricted)?;
-    let Some(code) = admission.invite else {
-        return Ok((admission.source(), None));
+    let Some(presented) = admission.invite else {
+        return Ok((admission.source(given, None), None));
     };
-    let Some(spent) = spend(
-        tx,
-        "i.code_key = $value",
-        Value::String(code.trim().to_uppercase()),
-    )?
-    else {
+    let (filter, value) = match presented {
+        PresentedInvite::Code(code) => (
+            "i.code_key = $value",
+            Value::String(code.trim().to_uppercase()),
+        ),
+        PresentedInvite::ConfirmedHolder(id) => ("i.id = $value", uuid(id.as_uuid())),
+    };
+    let Some(spent) = spend(tx, filter, value)? else {
         return Err(SidError::RegistrationRestricted(
             EnrollmentDenialReason::InviteInvalid,
         ));
@@ -395,7 +399,7 @@ fn admit(
         crate::invite_use_entry(registration, spent.id),
         Timestamp::now(),
     )?;
-    Ok((admission.source(), Some(spent.id)))
+    Ok((admission.source(given, Some(spent.id)), Some(spent.id)))
 }
 
 // === Registration sources ===
@@ -522,7 +526,7 @@ pub(super) fn register(
     // A self-registration records the source its admitting policy decides;
     // one recorded while tracked asks the policy in force now.
     let (source, spent) = match (enrollment, source_recording) {
-        (Some(gate), _) => admit(tx, gate, audit)?,
+        (Some(gate), _) => admit(tx, gate, source.as_ref(), audit)?,
         (None, SourceRecording::WhilePolicyTracks) => {
             let tracks = held_enrollment_policy(tx)?.map_or(
                 sid_core::models::security_policy::CE_ENROLLMENT_TRACK_SOURCE,

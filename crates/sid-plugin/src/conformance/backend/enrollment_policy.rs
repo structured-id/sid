@@ -7,8 +7,8 @@
 use super::{create_test_profile, test_audit, test_invite};
 use sid_core::enrollment::EnrollmentDenialReason;
 use sid_core::models::{
-    EnrollmentGate, EnrollmentMode, EnrollmentPolicy, InviteConfig, NewRegistration,
-    SignupIdentifier,
+    EnrollmentGate, EnrollmentMode, EnrollmentPolicy, InviteConfig, NewRegistration, Origin,
+    PresentedInvite, Principal, ProfileType, RegistrationSource, SignupIdentifier,
 };
 use sid_plugin::storage::StorageBackend;
 use uuid::Uuid;
@@ -52,7 +52,7 @@ fn gated(name: &str, gate: EnrollmentGate) -> NewRegistration {
 fn plain_gate(invite_code: Option<&str>) -> EnrollmentGate {
     EnrollmentGate {
         email: None,
-        invite_code: invite_code.map(str::to_string),
+        invite: invite_code.map(|code| PresentedInvite::Code(code.into())),
     }
 }
 
@@ -129,10 +129,7 @@ pub async fn test_admission_records_its_source(backend: &dyn StorageBackend) {
         .unwrap()
         .expect("a tracked registration records its source");
     assert_eq!(source.source_type, RegistrationSourceType::Invite);
-    assert_eq!(
-        source.source_id,
-        format!("invite:{}", invite.code.to_uppercase())
-    );
+    assert_eq!(source.source_id, format!("invite:{}", invite.id));
 
     let mut untracked = tracked;
     untracked.track_source = false;
@@ -288,6 +285,107 @@ pub async fn test_invite_spent_once_by_concurrent_registrations(
         &backend.register_profile(&unknown, test_audit()).await
     ));
     assert!(!stored(unknown.profile.id).await);
+}
+
+/// The reference record of an outside identity entering by the invitation
+/// its holder was confirmed for, none when it shows none.
+fn entering(invite: Option<sid_core::models::InviteId>) -> NewRegistration {
+    let mut registration = gated(
+        "entering",
+        EnrollmentGate {
+            email: None,
+            invite: invite.map(PresentedInvite::ConfirmedHolder),
+        },
+    )
+    .with_source(RegistrationSource::federation(Origin::Personal));
+    registration.profile.username = None;
+    registration.profile.profile_type = ProfileType::Federated;
+    registration.principal = Principal::new_admitted_subject(
+        registration.profile.id,
+        "https://source.sid.example.com",
+        &Uuid::now_v7().to_string(),
+        Origin::Personal,
+    );
+    registration
+}
+
+/// An outside identity's first entry is governed by the same policy: under
+/// an invite-only one it is refused without an invitation, by an unknown
+/// one and by a revoked one, and stores nothing; of two different
+/// identities showing one single-use invitation at once, exactly one is
+/// registered. Its record keeps the authority it came from as its source
+/// and the invitation in its redemption.
+pub async fn test_outside_identity_spends_its_invitation(backend: &dyn StorageBackend) {
+    let tag = Uuid::now_v7().simple().to_string();
+    let admin = create_test_profile(&format!("outadm_{}", &tag[..12]));
+    backend.create_profile(&admin, test_audit()).await.unwrap();
+    let invite = test_invite(admin.id, 1);
+    let revoked = test_invite(admin.id, 1);
+    for issued in [&invite, &revoked] {
+        backend
+            .create_invites(std::slice::from_ref(issued), test_audit())
+            .await
+            .unwrap();
+    }
+    backend
+        .revoke_invite(revoked.id, test_audit())
+        .await
+        .unwrap();
+    backend
+        .set_enrollment_policy(&tracked_again(), test_audit())
+        .await
+        .unwrap();
+
+    for (shown, reason) in [
+        (None, EnrollmentDenialReason::InviteRequired),
+        (
+            Some(sid_core::models::InviteId::generate()),
+            EnrollmentDenialReason::InviteInvalid,
+        ),
+        (Some(revoked.id), EnrollmentDenialReason::InviteInvalid),
+    ] {
+        let refused = entering(shown);
+        let result = backend.register_profile(&refused, test_audit()).await;
+        assert!(
+            matches!(&result, Err(sid_core::Error::RegistrationRestricted(r)) if *r == reason),
+            "{result:?}"
+        );
+        assert!(
+            backend
+                .get_profile(refused.profile.id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    let (a, b) = (entering(Some(invite.id)), entering(Some(invite.id)));
+    let (ra, rb) = tokio::join!(
+        backend.register_profile(&a, test_audit()),
+        backend.register_profile(&b, test_audit())
+    );
+    let (winner, lost) = if ra.is_ok() { (&a, rb) } else { (&b, ra) };
+    assert!(
+        matches!(
+            lost,
+            Err(sid_core::Error::RegistrationRestricted(
+                EnrollmentDenialReason::InviteInvalid
+            ))
+        ),
+        "{lost:?}"
+    );
+    let redeemed = backend
+        .list_invite_redemptions(invite.id, 0, 100)
+        .await
+        .unwrap();
+    assert_eq!(redeemed.len(), 1);
+    assert_eq!(redeemed[0].profile_id, winner.profile.id);
+    let source = backend
+        .get_registration_source(winner.profile.id)
+        .await
+        .unwrap()
+        .expect("a tracked registration records its source");
+    assert_eq!(source.source_id, "federation:personal");
 }
 
 /// An invite a machine user created reads back with that creator, and each

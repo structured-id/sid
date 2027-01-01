@@ -653,7 +653,7 @@ pub async fn test_enrollment_records_move_as_stored(backend: &dyn StorageBackend
         Some(1)
     );
 
-    let mut source = RegistrationSource::from_invite(&invite.code, Some("app".into()));
+    let mut source = RegistrationSource::from_invite(invite.id, Some("app".into()));
     source.referrer_id = Some(creator.id);
     source.created_at = instant();
     assert!(

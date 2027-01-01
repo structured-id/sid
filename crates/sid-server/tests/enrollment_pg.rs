@@ -199,7 +199,9 @@ async fn test_pg_enrollment_lists_an_invites_redemptions() {
         .unwrap()
         .admitted_by(sid_core::models::EnrollmentGate {
             email: None,
-            invite_code: Some(invite.code.to_lowercase()),
+            invite: Some(sid_core::models::PresentedInvite::Code(
+                invite.code.to_lowercase(),
+            )),
         });
         storage
             .register_profile(

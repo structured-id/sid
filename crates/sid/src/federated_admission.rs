@@ -28,8 +28,8 @@ use sid_core::models::admitted_disclosure::{
 };
 use sid_core::models::consent::ClaimRequest;
 use sid_core::models::{
-    ActorFence, AuditEntry, ClientRegistration, ConnectionOwner, EntryConnection, OidcIssuer,
-    OrgId, Origin, PrincipalAssignmentFence, PrincipalType, Profile, ProfileId,
+    ActorFence, AuditEntry, ClientRegistration, ConnectionOwner, EnrollmentGate, EntryConnection,
+    OidcIssuer, OrgId, Origin, PrincipalAssignmentFence, PrincipalType, Profile, ProfileId,
     federated_subject_value,
 };
 use sid_fed::binding_passport::{AssuranceLevel, Passport};
@@ -38,7 +38,9 @@ use sid_fed::recipient::{PresentedIdentities, RecipientError};
 use sid_plugin::storage::StorageBackend;
 use uuid::Uuid;
 
-use crate::federated_record::{Record, RecordError, assigned_binding, existing_record, record_of};
+use crate::federated_record::{
+    Creation, Record, RecordError, assigned_binding, existing_record, record_of,
+};
 
 /// The origin of the accepted `passport` at the recipient `organization`,
 /// decided by the organization the passport names as its source; `Ok(None)`
@@ -105,6 +107,10 @@ pub enum Refused {
     /// identities to the installation's applications.
     #[error("the received subject is already issued for another account")]
     SubjectHeld,
+    /// The identity has no account here, and the installation's registration
+    /// switch or enrollment policy does not let it register by entering.
+    #[error("the identity may not register here: {0}")]
+    NotEnrolled(RecordError),
     /// A dependency could not answer; the same return may be retried.
     #[error("not decided now: {0}")]
     Unavailable(String),
@@ -158,6 +164,9 @@ pub struct Pending<'a> {
     /// The use this installation's entry continued (a digest of its local
     /// client and resource); none when the entry continued no application.
     pub use_scope: Option<[u8; 32]>,
+    /// Whether the installation takes registrations now: with the switch
+    /// off an identity without an account here gets none.
+    pub registration_enabled: bool,
 }
 
 impl<'a> From<&'a Returned> for Pending<'a> {
@@ -170,6 +179,7 @@ impl<'a> From<&'a Returned> for Pending<'a> {
             claims: &returned.requested.claims,
             condition: returned.condition.as_deref(),
             use_scope: None,
+            registration_enabled: false,
         }
     }
 }
@@ -364,7 +374,9 @@ pub struct Resolved {
 /// authority: a connection an administrator registered never reaches those
 /// assignments. Any other subject is an identity the organization did not
 /// issue, admitted on every entry only through [`admit`], whether or not
-/// its record exists yet.
+/// its record exists yet; its first entry creates that record only while
+/// `registration_enabled` and as the enrollment policy allows.
+#[allow(clippy::too_many_arguments)] // what one return is decided on
 pub async fn resolve(
     storage: &dyn StorageBackend,
     identities: &dyn PresentedIdentities,
@@ -372,6 +384,7 @@ pub async fn resolve(
     connection: &EntryConnection,
     returned: &Returned,
     use_scope: Option<[u8; 32]>,
+    registration_enabled: bool,
     at: SystemTime,
 ) -> Result<Resolved, Refused> {
     // The subject is the recipient Binding the issuer signs the holder in
@@ -414,6 +427,7 @@ pub async fn resolve(
         subject,
         Pending {
             use_scope,
+            registration_enabled,
             ..returned.into()
         },
         at,
@@ -762,7 +776,15 @@ pub async fn admit(
             .of_origin(origin)
             .map_err(record_refusal)?
     } else {
-        record_of(storage, &connection.issuer, subject, origin, ctx)
+        let creation = if returned.registration_enabled {
+            Creation::SelfRegistration(EnrollmentGate {
+                email: verified_email(&disclosed, &attested).map(str::to_owned),
+                invite: None,
+            })
+        } else {
+            Creation::Closed
+        };
+        record_of(storage, &connection.issuer, subject, origin, creation, ctx)
             .await
             .map_err(record_refusal)?
     };
@@ -817,6 +839,21 @@ pub async fn admit(
     Ok(admitted)
 }
 
+/// The email address the presentation disclosed to this installation with its
+/// source's verification of that very value: the one evidence a policy that
+/// restricts the address's domain accepts. A value nobody verified, or the
+/// confirmation that some address is verified, shows no domain.
+fn verified_email<'a>(
+    disclosed: &'a [sid_fed::disclosure::DisclosedField],
+    attested: &[sid_fed::presentation::VerifiedAttestation],
+) -> Option<&'a str> {
+    let verified = attested.iter().any(|a| !a.alone && a.name == "email");
+    disclosed
+        .iter()
+        .find(|field| verified && field.name == "email")
+        .map(|field| field.value.as_str())
+}
+
 /// The refusal for a record that cannot be had: another origin than the
 /// record keeps is another source, never a rewrite.
 fn record_refusal(e: RecordError) -> Refused {
@@ -824,6 +861,7 @@ fn record_refusal(e: RecordError) -> Refused {
         RecordError::OwnProfile => Refused::Own,
         RecordError::SubjectHeld => Refused::SubjectHeld,
         RecordError::AnotherOrigin => Refused::AnotherSource,
+        RecordError::RegistrationClosed | RecordError::NotEnrolled(_) => Refused::NotEnrolled(e),
         RecordError::Released | RecordError::Storage(_) => unavailable(e),
     }
 }

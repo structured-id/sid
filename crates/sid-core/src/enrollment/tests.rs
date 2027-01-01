@@ -31,7 +31,7 @@ fn an_expiry_is_the_hours_after_the_issue() {
 fn open_mode_allows_anyone() {
     let policy = make_policy(EnrollmentMode::Open, vec![]);
     assert_eq!(
-        evaluate_enrollment(&policy, None, None),
+        evaluate_enrollment(&policy, None, false),
         EnrollmentDecision::Allow
     );
 }
@@ -40,7 +40,7 @@ fn open_mode_allows_anyone() {
 fn open_mode_allows_with_email() {
     let policy = make_policy(EnrollmentMode::Open, vec![]);
     assert_eq!(
-        evaluate_enrollment(&policy, Some("user@example.com"), None),
+        evaluate_enrollment(&policy, Some("user@example.com"), false),
         EnrollmentDecision::Allow
     );
 }
@@ -49,7 +49,7 @@ fn open_mode_allows_with_email() {
 fn open_mode_allows_with_invite_code() {
     let policy = make_policy(EnrollmentMode::Open, vec![]);
     assert_eq!(
-        evaluate_enrollment(&policy, None, Some("ABC12345")),
+        evaluate_enrollment(&policy, None, true),
         EnrollmentDecision::Allow
     );
 }
@@ -60,7 +60,7 @@ fn open_mode_allows_with_invite_code() {
 fn admin_only_denies_always() {
     let policy = make_policy(EnrollmentMode::AdminOnly, vec![]);
     assert_eq!(
-        evaluate_enrollment(&policy, Some("admin@corp.com"), Some("CODE")),
+        evaluate_enrollment(&policy, Some("admin@corp.com"), true),
         EnrollmentDecision::Deny(EnrollmentDenialReason::AdminOnly)
     );
 }
@@ -71,7 +71,7 @@ fn admin_only_denies_always() {
 fn invite_only_allows_with_code() {
     let policy = make_policy(EnrollmentMode::InviteOnly, vec![]);
     assert_eq!(
-        evaluate_enrollment(&policy, None, Some("ABC12345")),
+        evaluate_enrollment(&policy, None, true),
         EnrollmentDecision::Allow
     );
 }
@@ -80,20 +80,8 @@ fn invite_only_allows_with_code() {
 fn invite_only_denies_without_code() {
     let policy = make_policy(EnrollmentMode::InviteOnly, vec![]);
     assert_eq!(
-        evaluate_enrollment(&policy, Some("user@example.com"), None),
+        evaluate_enrollment(&policy, Some("user@example.com"), false),
         EnrollmentDecision::Deny(EnrollmentDenialReason::InviteRequired)
-    );
-}
-
-#[test]
-fn invite_only_denies_with_empty_code() {
-    // Empty string is still Some — but logically means no code.
-    // The storage layer will reject it (code not found).
-    // Enrollment evaluation treats any Some as "code provided".
-    let policy = make_policy(EnrollmentMode::InviteOnly, vec![]);
-    assert_eq!(
-        evaluate_enrollment(&policy, None, Some("")),
-        EnrollmentDecision::Allow
     );
 }
 
@@ -106,7 +94,7 @@ fn domain_restricted_allows_matching_domain() {
         vec!["acme.corp".into(), "partner.org".into()],
     );
     assert_eq!(
-        evaluate_enrollment(&policy, Some("alice@acme.corp"), None),
+        evaluate_enrollment(&policy, Some("alice@acme.corp"), false),
         EnrollmentDecision::Allow
     );
 }
@@ -115,11 +103,11 @@ fn domain_restricted_allows_matching_domain() {
 fn domain_restricted_case_insensitive() {
     let policy = make_policy(EnrollmentMode::DomainRestricted, vec!["Acme.Corp".into()]);
     assert_eq!(
-        evaluate_enrollment(&policy, Some("alice@acme.corp"), None),
+        evaluate_enrollment(&policy, Some("alice@acme.corp"), false),
         EnrollmentDecision::Allow
     );
     assert_eq!(
-        evaluate_enrollment(&policy, Some("bob@ACME.CORP"), None),
+        evaluate_enrollment(&policy, Some("bob@ACME.CORP"), false),
         EnrollmentDecision::Allow
     );
 }
@@ -127,7 +115,7 @@ fn domain_restricted_case_insensitive() {
 #[test]
 fn domain_restricted_denies_non_matching() {
     let policy = make_policy(EnrollmentMode::DomainRestricted, vec!["acme.corp".into()]);
-    let result = evaluate_enrollment(&policy, Some("alice@evil.com"), None);
+    let result = evaluate_enrollment(&policy, Some("alice@evil.com"), false);
     assert!(matches!(
         result,
         EnrollmentDecision::Deny(EnrollmentDenialReason::DomainNotAllowed { .. })
@@ -138,7 +126,7 @@ fn domain_restricted_denies_non_matching() {
 fn domain_restricted_denies_no_email() {
     let policy = make_policy(EnrollmentMode::DomainRestricted, vec!["acme.corp".into()]);
     assert_eq!(
-        evaluate_enrollment(&policy, None, None),
+        evaluate_enrollment(&policy, None, false),
         EnrollmentDecision::Deny(EnrollmentDenialReason::EmailRequired)
     );
 }
@@ -146,7 +134,7 @@ fn domain_restricted_denies_no_email() {
 #[test]
 fn domain_restricted_denies_empty_domain_list() {
     let policy = make_policy(EnrollmentMode::DomainRestricted, vec![]);
-    let result = evaluate_enrollment(&policy, Some("alice@anything.com"), None);
+    let result = evaluate_enrollment(&policy, Some("alice@anything.com"), false);
     assert!(matches!(
         result,
         EnrollmentDecision::Deny(EnrollmentDenialReason::DomainNotAllowed { .. })

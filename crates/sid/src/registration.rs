@@ -647,7 +647,7 @@ impl Registration {
             }
             registration = registration.admitted_by(sid_core::models::EnrollmentGate {
                 email: matches!(principal_type, PrincipalType::Email).then(|| value.clone()),
-                invite_code,
+                invite: invite_code.map(sid_core::models::PresentedInvite::Code),
             });
         }
         if let Some(history) = history {
@@ -1125,7 +1125,9 @@ impl Registration {
         }
         let policy = crate::enrollment::stored_or_default(self.storage.as_ref()).await?;
         let email = matches!(principal_type, PrincipalType::Email).then_some(value);
-        if let EnrollmentDecision::Deny(reason) = evaluate_enrollment(&policy, email, invite_code) {
+        if let EnrollmentDecision::Deny(reason) =
+            evaluate_enrollment(&policy, email, invite_code.is_some())
+        {
             return Err(RegistrationError::Restricted(requirement(&reason)));
         }
         if policy.mode == EnrollmentMode::InviteOnly
@@ -1163,7 +1165,7 @@ impl Registration {
             .has_verified_email()
             .then_some(claims.email.as_deref())
             .flatten();
-        match evaluate_enrollment(&policy, email, None) {
+        match evaluate_enrollment(&policy, email, false) {
             EnrollmentDecision::Allow => Ok(()),
             EnrollmentDecision::Deny(reason) => {
                 Err(RegistrationError::Restricted(requirement(&reason)))

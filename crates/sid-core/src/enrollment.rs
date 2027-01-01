@@ -60,14 +60,14 @@ impl std::fmt::Display for EnrollmentDenialReason {
 /// # Arguments
 /// * `policy` — current enrollment policy
 /// * `email` — registrant's email (required for DomainRestricted mode)
-/// * `invite_code` — invite code (required for InviteOnly mode)
+/// * `invited` — whether an invitation was presented (required for InviteOnly mode)
 ///
-/// Note: This does NOT validate the invite code itself (exists, active, not expired).
-/// That's done separately via `StorageBackend::try_use_invite` after this check passes.
+/// Note: This does NOT validate the invitation itself (exists, active, not
+/// expired): the storage does when the account commits and spends it.
 pub fn evaluate_enrollment(
     policy: &EnrollmentPolicy,
     email: Option<&str>,
-    invite_code: Option<&str>,
+    invited: bool,
 ) -> EnrollmentDecision {
     match policy.mode {
         EnrollmentMode::Open => EnrollmentDecision::Allow,
@@ -75,8 +75,8 @@ pub fn evaluate_enrollment(
         EnrollmentMode::AdminOnly => EnrollmentDecision::Deny(EnrollmentDenialReason::AdminOnly),
 
         EnrollmentMode::InviteOnly => {
-            if invite_code.is_some() {
-                // Invite code presence check passes — actual validation
+            if invited {
+                // Presence check passes — actual validation
                 // (exists, active, uses, expiry) happens in storage layer.
                 EnrollmentDecision::Allow
             } else {

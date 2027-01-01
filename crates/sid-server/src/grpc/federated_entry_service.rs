@@ -308,6 +308,7 @@ impl FederatedEntryServiceImpl {
                 &step.connection,
                 &returned,
                 returned.requested.use_scope,
+                self.auth.registration_enabled().await,
                 std::time::SystemTime::now(),
             )
             .await

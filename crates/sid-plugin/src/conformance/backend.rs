@@ -1226,7 +1226,8 @@ pub async fn test_registration_source_roundtrip(backend: &dyn StorageBackend) {
     let joined = create_test_profile("referred");
     let name = joined.username.clone().expect("username");
 
-    let mut source = RegistrationSource::from_invite("ABCD2345", Some("web".into()));
+    let invite = sid_core::models::InviteId::generate();
+    let mut source = RegistrationSource::from_invite(invite, Some("web".into()));
     source.referrer_id = Some(referrer.id);
     source.utm.campaign = "spring".into();
     backend
@@ -1273,7 +1274,7 @@ pub async fn test_registration_source_roundtrip(backend: &dyn StorageBackend) {
         .unwrap()
         .expect("source recorded");
     assert_eq!(stored.source_type, RegistrationSourceType::Invite);
-    assert_eq!(stored.source_id, "invite:ABCD2345");
+    assert_eq!(stored.source_id, format!("invite:{invite}"));
     assert_eq!(stored.referrer_id, Some(referrer.id));
     assert_eq!(stored.utm.campaign, "spring");
     assert_eq!(stored.client_id.as_deref(), Some("web"));
