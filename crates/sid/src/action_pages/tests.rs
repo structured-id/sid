@@ -443,3 +443,88 @@ async fn an_invite_links_to_its_target() {
     i.set_pages(shop.id, None).await;
     assert_eq!(i.pages.invite_link(&targeted).await.unwrap(), None);
 }
+
+/// Invites created one by one or together for an application answer with its
+/// links, the same when read again and when the creation is retried; once the
+/// application's page is gone every answer leaves the link out, a retry's
+/// included, and nothing falls back to the installation's page. Bug
+/// prevented: a retried creation handing out the link of a withdrawn page.
+#[tokio::test]
+async fn invites_to_an_application_answer_its_links() {
+    use crate::enrollment::{Enrollment, EnrollmentError, Inviter};
+    use sid_proto::sid::v1::admin as v1;
+
+    let i = installation().await;
+    let join = [(PagePurpose::Invitation, "/join")];
+    let pages = registered("https://shop.example.com", &join);
+    let (shop, _) = i.application("shop", Some(pages)).await;
+    let (bare, _) = i.application("bare", None).await;
+    let admin = crate::test_support::stored_profile(i.storage.as_ref(), "admin").await;
+    let inviter = Inviter::Administrator(admin);
+    let enrollment = Enrollment::new(i.storage.clone()).with_pages(i.pages.clone());
+    let to = |app: ApplicationId| Some(app.into());
+    let operation = async |key| crate::test_support::operation(i.storage.as_ref(), key).await;
+    let link = |invite: &v1::Invite| {
+        Some(format!(
+            "https://shop.example.com/join?invite={}",
+            invite.code
+        ))
+    };
+    let one = async |key| {
+        let request = v1::CreateInviteRequest {
+            application_id: to(shop.id),
+            ..Default::default()
+        };
+        enrollment
+            .create_invite(inviter, operation(key).await, request)
+            .await
+    };
+    let several = async |key, app| {
+        let request = v1::BulkCreateInvitesRequest {
+            count: 2,
+            application_id: to(app),
+            ..Default::default()
+        };
+        enrollment
+            .bulk_create_invites(inviter, operation(key).await, request)
+            .await
+    };
+    let listed = async || {
+        enrollment
+            .list_invites(v1::ListInvitesRequest::default())
+            .await
+            .unwrap()
+            .invites
+    };
+    const ONE: &str = "0192f3a4-7c1e-4b2a-9d4e-3f5a6b7c8d01";
+    const SEVERAL: &str = "0192f3a4-7c1e-4b2a-9d4e-3f5a6b7c8d02";
+
+    let single = one(ONE).await.unwrap();
+    let bulk = several(SEVERAL, shop.id).await.unwrap().invites;
+    assert_eq!(bulk.len(), 2);
+    assert_ne!(bulk[0].link, bulk[1].link);
+    for invite in bulk.iter().chain([&single]) {
+        assert_eq!(invite.link, link(invite));
+        assert_eq!(invite.application_id, to(shop.id));
+    }
+    assert_eq!(one(ONE).await.unwrap(), single);
+    let all = listed().await;
+    assert_eq!(all.len(), 3);
+    assert!(all.iter().all(|invite| invite.link == link(invite)));
+
+    i.set_pages(shop.id, None).await;
+    assert_eq!(one(ONE).await.unwrap().link, None);
+    let retried = several(SEVERAL, shop.id).await.unwrap().invites;
+    assert!(retried.iter().all(|invite| invite.link.is_none()));
+    assert!(listed().await.iter().all(|invite| invite.link.is_none()));
+
+    // An application without the page gets no invite at all.
+    let refused = several("0192f3a4-7c1e-4b2a-9d4e-3f5a6b7c8d03", bare.id).await;
+    assert!(matches!(
+        refused,
+        Err(EnrollmentError::Page(PageError::NotRegistered(
+            PagePurpose::Invitation
+        )))
+    ));
+    assert_eq!(listed().await.len(), 3);
+}

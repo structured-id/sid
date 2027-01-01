@@ -9,7 +9,10 @@ use common::mock_storage::MockStorage;
 use common::{TestServices, test_profile, zkpp_client as client};
 use rand::rand_core::UnwrapErr;
 use rand::rngs::SysRng;
-use sid_core::models::{AuditEntry, Credential, CredentialType, PasswordResetSession, Profile};
+use sid_core::models::{
+    Application, ApplicationId, ApplicationPages, AuditEntry, BoundPage, Credential,
+    CredentialType, PagePurpose, PasswordResetSession, Profile, ProjectId,
+};
 use sid_opaque_ke::{ClientLogin, ClientLoginFinishParameters, CredentialResponse};
 use sid_pake_core::pallas_opaque::PallasCipherSuite;
 use sid_proto::sid::v1::auth_service_server::AuthService;
@@ -48,16 +51,18 @@ fn request<T>(message: T, device: bool) -> Request<T> {
 
 /// A reset of `profile`, verified as the mailbox link verifies it: the
 /// replacement password's history context, whose operation names the reset.
-async fn verified_reset(svc: &TestServices, profile: &Profile) -> PasswordHistoryContext {
+async fn verified_reset(
+    svc: &TestServices,
+    profile: &Profile,
+    page: BoundPage,
+) -> PasswordHistoryContext {
     let token = "reset-token";
     let token_hash = sid_authn::password_reset::token_hash(token);
     let reset = PasswordResetSession::new(
         profile.id,
         "alice@sid.example.com".into(),
         "alice@sid.example.com".into(),
-        sid_core::models::BoundPage::own(
-            "https://sid.example.com/account/reset/new".parse().unwrap(),
-        ),
+        page,
         token_hash,
     );
     svc.storage
@@ -91,7 +96,17 @@ async fn complete_as(
     profile: &Profile,
     device: bool,
 ) -> tonic::Response<CompletePasswordResetResponse> {
-    let context = verified_reset(svc, profile).await;
+    complete_at(svc, profile, device, common::own_page("reset/new")).await
+}
+
+/// The reset of `complete_as`, whose link opened `page`.
+async fn complete_at(
+    svc: &TestServices,
+    profile: &Profile,
+    device: bool,
+    page: BoundPage,
+) -> tonic::Response<CompletePasswordResetResponse> {
+    let context = verified_reset(svc, profile, page).await;
     let started = client::start(NEW_PASSWORD);
     let executed = svc
         .auth
@@ -218,6 +233,63 @@ async fn a_reset_signs_in_with_the_clients_address_and_device() {
         .await
         .expect("the same device signs in again without a step-up");
     assert!(!common::opaque_client::bearer(&again).is_empty());
+}
+
+/// A reset asked for from an application and completed on the installation's
+/// page answers with that application's registered return page, which holds
+/// nothing of the reset; a reset nobody came from an application for, or
+/// whose application registers no return, answers none. Bug prevented: a user
+/// left at the identity provider with no way back to the product.
+#[tokio::test]
+async fn a_completed_reset_names_the_applications_return_page() {
+    let svc = TestServices::new(MockStorage::new().with_system_project());
+    let now = jiff::Timestamp::now();
+    let mut apps = Vec::new();
+    for purpose in [PagePurpose::Return, PagePurpose::SignIn] {
+        let pages = ApplicationPages::register(
+            "https://shop.sid.example.com",
+            [(purpose, "/welcome".to_owned())],
+            None,
+        );
+        let app = Application {
+            id: ApplicationId::generate(),
+            project_id: ProjectId::SYSTEM,
+            name: purpose.name().to_owned(),
+            system: None,
+            operated_by_organization: false,
+            pages: Some(pages.unwrap()),
+            revision: 0,
+            created_at: now,
+            updated_at: now,
+        };
+        svc.storage
+            .create_application(&app, None, None, AuditEntry::system("test", "app").into())
+            .await
+            .unwrap();
+        apps.push(app.id);
+    }
+    let own = common::own_page("reset/new");
+    for (user, page, returns) in [
+        (
+            "from_shop",
+            BoundPage::own_for(own.url.clone(), apps[0]),
+            Some("https://shop.sid.example.com/welcome"),
+        ),
+        (
+            "from_bare",
+            BoundPage::own_for(own.url.clone(), apps[1]),
+            None,
+        ),
+        ("direct", own, None),
+    ] {
+        let profile = Profile::new(Some(user));
+        svc.storage
+            .create_profile(&profile, AuditEntry::system("test", "profile").into())
+            .await
+            .unwrap();
+        let done = complete_at(&svc, &profile, false, page).await.into_inner();
+        assert_eq!(done.return_url.as_deref(), returns);
+    }
 }
 
 /// An account with a second factor: the password is replaced, no session is
@@ -388,7 +460,7 @@ async fn a_committed_reset_stands_when_its_sign_in_cannot_be_made() {
     let profile = test_profile();
     let storage = MockStorage::new().with_profile(profile.clone());
     let svc = TestServices::new(storage);
-    let context = verified_reset(&svc, &profile).await;
+    let context = verified_reset(&svc, &profile, common::own_page("reset/new")).await;
     let started = client::start(NEW_PASSWORD);
     let executed = svc
         .auth
