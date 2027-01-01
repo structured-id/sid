@@ -3318,27 +3318,14 @@ impl StorageBackend for MockStorage {
                 .admit(stored)
                 .map_err(sid_core::Error::RegistrationRestricted)?
                 .invite;
-            if let Some(id) = gate.mailbox_confirmed_by {
-                let Some(invite) = inner
-                    .invites
-                    .iter_mut()
-                    .find(|i| i.id == id && i.is_usable() && i.mailbox_confirmed_at.is_none())
-                else {
-                    return Err(sid_core::Error::RegistrationRestricted(
-                        sid_core::enrollment::EnrollmentDenialReason::InviteInvalid,
-                    ));
-                };
-                invite.mailbox_confirmed_at = Some(jiff::Timestamp::now());
-            }
             if let Some(shown) = shown {
-                let now = jiff::Timestamp::now();
                 let invite = inner.invites.iter_mut().find(|i| {
                     (match shown {
                         PresentedInvite::Code(code) => i.code.eq_ignore_ascii_case(code.trim()),
-                        PresentedInvite::ConfirmedHolder(id) => i.id == *id,
-                    }) && i.active
-                        && (i.max_uses == 0 || i.use_count < i.max_uses)
-                        && i.expires_at.is_none_or(|at| at > now)
+                        PresentedInvite::ConfirmedMailbox(id)
+                        | PresentedInvite::ConfirmedHolder(id) => i.id == *id,
+                    }) && i.is_usable()
+                        && i.is_used_by(shown)
                 });
                 let Some(invite) = invite else {
                     return Err(sid_core::Error::RegistrationRestricted(
@@ -7918,13 +7905,7 @@ impl StorageBackend for MockStorage {
     ) -> SidResult<Vec<sid_core::models::InviteRedemption>> {
         Ok(vec![])
     }
-    async fn try_use_invite(
-        &self,
-        _: sid_core::models::InviteId,
-        _: MutationContext,
-    ) -> SidResult<Option<sid_core::models::Invite>> {
-        Ok(None)
-    }
+
     async fn revoke_invite(
         &self,
         _: sid_core::models::InviteId,

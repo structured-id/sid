@@ -47,8 +47,8 @@ const RETRIES: RetrySchedule = RetrySchedule::new(&[
 /// Where one invitation is delivered.
 #[derive(Serialize, Deserialize)]
 enum Destination {
-    /// The mailbox the inviter gave.
-    Mailbox(String),
+    /// The mailbox the invite is addressed to.
+    Mailbox,
     /// The address `contact` of the Profile an invitation was listed to,
     /// mailed only while that Profile holds the username and the address is
     /// its confirmed primary one.
@@ -74,13 +74,13 @@ fn sealing_context(invite: InviteId) -> String {
     format!("{INVITE_DELIVERY_KIND}:{invite}")
 }
 
-/// The work mailing `invite` to `mailbox`, owed until the invite ends.
+/// The work mailing `invite` to the mailbox it is addressed to, owed until
+/// the invite ends.
 pub async fn to_mailbox(
     keys: &dyn KeyManager,
     invite: &Invite,
-    mailbox: String,
 ) -> Result<NewWork, SealedSecretError> {
-    owed(keys, invite, &Destination::Mailbox(mailbox)).await
+    owed(keys, invite, &Destination::Mailbox).await
 }
 
 /// The work delivering `invite` to `profile`, the holder of `username` now:
@@ -147,6 +147,20 @@ pub struct InvitationMail {
 pub trait InvitationMailer: Send + Sync {
     /// Render `mail` and send it; the provider's message id.
     async fn invite(&self, mail: &InvitationMail) -> Result<String, MailError>;
+}
+
+/// How the work ends when its destination cannot be opened: for good when it
+/// is not one of this invite, later when its key could not be asked.
+fn unopened(e: SealedSecretError) -> WorkOutcome {
+    match e {
+        SealedSecretError::NotSealed
+        | SealedSecretError::Malformed(_)
+        | SealedSecretError::ContextMismatch
+        | SealedSecretError::KeyManager(sid_keys::KeyManagerError::ContextMismatch) => {
+            WorkOutcome::Permanent(format!("the destination: {e}"))
+        }
+        other => WorkOutcome::Retry(format!("open the destination: {other}")),
+    }
 }
 
 /// Performs [`INVITE_DELIVERY_KIND`].
@@ -219,15 +233,7 @@ impl InvitationDelivery {
     ) -> Result<Destination, WorkOutcome> {
         let opened = sealed_secret::open(self.keys.as_ref(), &sealing_context(invite), sealed)
             .await
-            .map_err(|e| match e {
-                SealedSecretError::NotSealed
-                | SealedSecretError::Malformed(_)
-                | SealedSecretError::ContextMismatch
-                | SealedSecretError::KeyManager(sid_keys::KeyManagerError::ContextMismatch) => {
-                    WorkOutcome::Permanent(format!("the destination: {e}"))
-                }
-                other => WorkOutcome::Retry(format!("open the destination: {other}")),
-            })?;
+            .map_err(unopened)?;
         // The cause could quote the address, so it is not recorded.
         serde_json::from_slice(&opened.secret)
             .map_err(|_| WorkOutcome::Permanent("the destination is not readable".into()))
@@ -347,16 +353,13 @@ impl InvitationDelivery {
             .await
             .map_err(|e| retry("read the invitation's page", e))?
             .ok_or_else(|| ended("the page the invitation opens is no longer registered"))?;
-        let (mailbox, link) = match self.destination(id, sealed).await? {
-            // The address is the inviter's word; this link alone shows that
-            // whoever opens it reads that mailbox.
-            Destination::Mailbox(mailbox) => {
-                let link =
-                    crate::mailbox_proof::mailed_link(self.keys.as_ref(), id, link, &mailbox)
-                        .await
-                        .map_err(|e| WorkOutcome::Retry(format!("seal the mailbox proof: {e}")))?;
-                (mailbox, link)
-            }
+        let mailbox = match self.destination(id, sealed).await? {
+            Destination::Mailbox => crate::invited_mailbox::of(self.keys.as_ref(), &invite)
+                .await
+                .map_err(unopened)?
+                .ok_or_else(|| {
+                    WorkOutcome::Permanent("the invitation is addressed to no mailbox".into())
+                })?,
             Destination::Holder {
                 profile,
                 username,
@@ -369,12 +372,11 @@ impl InvitationDelivery {
                 contact,
             } => {
                 self.require_holder(profile, &username).await?;
-                let address = self
-                    .primary_address(profile)
+                self.primary_address(profile)
                     .await?
                     .filter(|address| address.id == contact)
-                    .ok_or_else(|| ended("the address is no longer the holder's primary one"))?;
-                (address.email, link)
+                    .ok_or_else(|| ended("the address is no longer the holder's primary one"))?
+                    .email
             }
         };
         let mail = InvitationMail {

@@ -137,7 +137,6 @@ async fn mode_closed_mid_registration_refuses_its_commit() {
             registration_request: started.request.clone(),
             claim_token: None,
             invite_code: None,
-            mailbox_proof: None,
         }))
         .await
         .unwrap()
@@ -247,7 +246,6 @@ async fn closed_policy_refuses_held_and_free_identifiers_alike() {
             registration_request: started.request,
             claim_token: None,
             invite_code: None,
-            mailbox_proof: None,
         })
     };
     let held = svc
@@ -288,7 +286,6 @@ async fn policy_closed_mid_registration_refuses_held_and_free_alike() {
                 registration_request: client.request.clone(),
                 claim_token: None,
                 invite_code: None,
-                mailbox_proof: None,
             }))
             .await
             .unwrap()
@@ -424,7 +421,6 @@ async fn single_use_invite_admits_one_of_two_in_flight() {
             registration_request: started.request.clone(),
             claim_token: None,
             invite_code: Some(code.clone()),
-            mailbox_proof: None,
         };
         (started, request)
     };

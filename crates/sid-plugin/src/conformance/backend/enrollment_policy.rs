@@ -7,8 +7,9 @@
 use super::{create_test_profile, test_audit, test_invite};
 use sid_core::enrollment::EnrollmentDenialReason;
 use sid_core::models::{
-    EnrollmentGate, EnrollmentMode, EnrollmentPolicy, InviteConfig, NewRegistration, Origin,
-    PresentedInvite, Principal, ProfileType, RegistrationSource, SignupIdentifier,
+    EnrollmentGate, EnrollmentMode, EnrollmentPolicy, InviteAddressee, InviteConfig,
+    NewRegistration, Origin, PresentedInvite, Principal, ProfileType, RegistrationSource,
+    SignupIdentifier,
 };
 use sid_plugin::storage::StorageBackend;
 use uuid::Uuid;
@@ -53,7 +54,6 @@ fn plain_gate(invite_code: Option<&str>) -> EnrollmentGate {
     EnrollmentGate {
         email: None,
         invite: invite_code.map(|code| PresentedInvite::Code(code.into())),
-        mailbox_confirmed_by: None,
     }
 }
 
@@ -296,7 +296,6 @@ fn entering(invite: Option<sid_core::models::InviteId>) -> NewRegistration {
         EnrollmentGate {
             email: None,
             invite: invite.map(PresentedInvite::ConfirmedHolder),
-            mailbox_confirmed_by: None,
         },
     )
     .with_source(RegistrationSource::federation(Origin::Personal));
@@ -321,8 +320,10 @@ pub async fn test_outside_identity_spends_its_invitation(backend: &dyn StorageBa
     let tag = Uuid::now_v7().simple().to_string();
     let admin = create_test_profile(&format!("outadm_{}", &tag[..12]));
     backend.create_profile(&admin, test_audit()).await.unwrap();
-    let invite = test_invite(admin.id, 1);
-    let revoked = test_invite(admin.id, 1);
+    let mut invite = test_invite(admin.id, 1);
+    invite.addressee = Some(InviteAddressee::FederatedHolder);
+    let mut revoked = test_invite(admin.id, 1);
+    revoked.addressee = Some(InviteAddressee::FederatedHolder);
     for issued in [&invite, &revoked] {
         backend
             .create_invites(std::slice::from_ref(issued), test_audit())
@@ -390,40 +391,34 @@ pub async fn test_outside_identity_spends_its_invitation(backend: &dyn StorageBa
     assert_eq!(source.source_id, "federation:personal");
 }
 
-/// The mailed link of an invite confirms the address of one account under
-/// any policy. Of two registrations showing it at once one commits; with
-/// that account gone again the link still confirms nobody, and neither does
-/// one of an ended or unknown invite. The
-/// code itself stays usable, and confirming an address counts no use of it.
-pub async fn test_mailed_link_confirms_one_account(backend: &dyn StorageBackend) {
+/// Under an invite-only policy an invite is spent only by the one it is
+/// addressed to: one shared by hand by its code, one mailed to an address by
+/// the registrant who confirmed that address, one sent to another
+/// authority's user by its confirmed holder, and one sent to a user of this
+/// installation by no registration. Shown any other way it registers nobody
+/// and stays unspent; shown rightly by two at once it admits one. An ended
+/// or unknown one admits nobody. Bug prevented: a forwarded invitation
+/// spent by whoever holds its code.
+pub async fn test_addressed_invite_spent_by_its_addressee(backend: &dyn StorageBackend) {
     let tag = Uuid::now_v7().simple().to_string();
     let admin = create_test_profile(&format!("mailadm_{}", &tag[..12]));
     backend.create_profile(&admin, test_audit()).await.unwrap();
-    let invite = test_invite(admin.id, 2);
-    let revoked = test_invite(admin.id, 2);
-    let mut expired = test_invite(admin.id, 2);
-    expired.expires_at = Some(jiff::Timestamp::now() - core::time::Duration::from_secs(1));
-    for issued in [&invite, &revoked, &expired] {
-        backend
-            .create_invites(std::slice::from_ref(issued), test_audit())
-            .await
-            .unwrap();
-    }
     backend
-        .revoke_invite(revoked.id, test_audit())
+        .set_enrollment_policy(&policy(EnrollmentMode::InviteOnly, &[]), test_audit())
         .await
         .unwrap();
-    backend
-        .set_enrollment_policy(&policy(EnrollmentMode::Open, &[]), test_audit())
-        .await
-        .unwrap();
-
-    let confirmed = |name: &str, by, code: Option<&str>| {
+    let addressed = |addressee| {
+        let mut invite = test_invite(admin.id, 1);
+        invite.addressee = addressee;
+        invite
+    };
+    let mailbox = || Some(InviteAddressee::Mailbox(vec![7; 40]));
+    let shown_as = |shown: PresentedInvite| {
         gated(
-            &format!("{name}_{}", &tag[..12]),
+            &format!("adr_{}", Uuid::now_v7().simple()),
             EnrollmentGate {
-                mailbox_confirmed_by: Some(by),
-                ..plain_gate(code)
+                email: None,
+                invite: Some(shown),
             },
         )
     };
@@ -436,36 +431,94 @@ pub async fn test_mailed_link_confirms_one_account(backend: &dyn StorageBackend)
         )
     };
 
-    let (a, b) = (
-        confirmed("mail_a", invite.id, None),
-        confirmed("mail_b", invite.id, None),
-    );
-    let (ra, rb) = tokio::join!(
-        backend.register_profile(&a, test_audit()),
-        backend.register_profile(&b, test_audit())
-    );
-    assert!(
-        (ra.is_ok() && refused(&rb)) || (rb.is_ok() && refused(&ra)),
-        "{ra:?} {rb:?}"
-    );
-    let winner = if ra.is_ok() { &a } else { &b };
-    let used = backend.get_invite(invite.id).await.unwrap().unwrap();
-    assert!(used.mailbox_confirmed_at.is_some());
-    assert_eq!(used.use_count, 0);
+    let uses = async |id| {
+        backend
+            .get_invite(id)
+            .await
+            .unwrap()
+            .expect("stored")
+            .use_count
+    };
 
-    backend
-        .delete_profile(winner.profile.id, test_audit())
-        .await
-        .unwrap();
-    for (name, by) in [
-        ("mail_again", invite.id),
-        ("mail_revoked", revoked.id),
-        ("mail_expired", expired.id),
-        ("mail_unknown", sid_core::models::InviteId::generate()),
+    // Which of the three ways to show it (its code, the confirmed address,
+    // the confirmed holder) spends it.
+    for (addressee, spends) in [
+        (None, Some(0)),
+        (mailbox(), Some(1)),
+        (Some(InviteAddressee::FederatedHolder), Some(2)),
+        (Some(InviteAddressee::LocalHolder), None),
     ] {
-        let late = confirmed(name, by, None);
+        let invite = addressed(addressee);
+        backend
+            .create_invites(std::slice::from_ref(&invite), test_audit())
+            .await
+            .unwrap();
+        let ways = [
+            PresentedInvite::Code(invite.code.clone()),
+            PresentedInvite::ConfirmedMailbox(invite.id),
+            PresentedInvite::ConfirmedHolder(invite.id),
+        ];
+        for (way, shown) in ways.iter().enumerate() {
+            if spends == Some(way) {
+                continue;
+            }
+            let other = shown_as(shown.clone());
+            let result = backend.register_profile(&other, test_audit()).await;
+            assert!(
+                refused(&result),
+                "{:?} by {shown:?}: {result:?}",
+                invite.addressee
+            );
+            assert!(
+                backend
+                    .get_profile(other.profile.id)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(uses(invite.id).await, 0);
+        }
+        if let Some(way) = spends {
+            let (a, b) = (shown_as(ways[way].clone()), shown_as(ways[way].clone()));
+            let (ra, rb) = tokio::join!(
+                backend.register_profile(&a, test_audit()),
+                backend.register_profile(&b, test_audit())
+            );
+            assert!(
+                (ra.is_ok() && refused(&rb)) || (rb.is_ok() && refused(&ra)),
+                "{:?}: {ra:?} {rb:?}",
+                invite.addressee
+            );
+            assert_eq!(uses(invite.id).await, 1);
+        }
+    }
+
+    let mut ended = vec![PresentedInvite::ConfirmedMailbox(
+        sid_core::models::InviteId::generate(),
+    )];
+    for addressee in [None, mailbox()] {
+        let revoked = addressed(addressee.clone());
+        let mut expired = addressed(addressee);
+        expired.expires_at = Some(jiff::Timestamp::now() - core::time::Duration::from_secs(1));
+        for invite in [&revoked, &expired] {
+            backend
+                .create_invites(std::slice::from_ref(invite), test_audit())
+                .await
+                .unwrap();
+            ended.push(match invite.addressee {
+                None => PresentedInvite::Code(invite.code.clone()),
+                Some(_) => PresentedInvite::ConfirmedMailbox(invite.id),
+            });
+        }
+        backend
+            .revoke_invite(revoked.id, test_audit())
+            .await
+            .unwrap();
+    }
+    for shown in ended {
+        let late = shown_as(shown);
         let result = backend.register_profile(&late, test_audit()).await;
-        assert!(refused(&result), "{name}: {result:?}");
+        assert!(refused(&result), "{result:?}");
         assert!(
             backend
                 .get_profile(late.profile.id)
@@ -474,27 +527,6 @@ pub async fn test_mailed_link_confirms_one_account(backend: &dyn StorageBackend)
                 .is_none()
         );
     }
-
-    // Invite-only: one commit confirms the address and spends the last use.
-    backend
-        .set_enrollment_policy(&policy(EnrollmentMode::InviteOnly, &[]), test_audit())
-        .await
-        .unwrap();
-    let single = test_invite(admin.id, 1);
-    backend
-        .create_invites(std::slice::from_ref(&single), test_audit())
-        .await
-        .unwrap();
-    backend
-        .register_profile(
-            &confirmed("mail_last", single.id, Some(&single.code)),
-            test_audit(),
-        )
-        .await
-        .unwrap();
-    let spent = backend.get_invite(single.id).await.unwrap().unwrap();
-    assert!(spent.mailbox_confirmed_at.is_some());
-    assert_eq!(spent.use_count, 1);
 }
 
 /// An invite a machine user created reads back with that creator, and each

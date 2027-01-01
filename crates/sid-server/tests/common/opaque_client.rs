@@ -54,7 +54,6 @@ pub async fn try_register_invited(
             registration_request: started.request.clone(),
             claim_token: claim_token.map(str::to_string),
             invite_code: invite_code.map(str::to_string),
-            mailbox_proof: None,
         }))
         .await?
         .into_inner();

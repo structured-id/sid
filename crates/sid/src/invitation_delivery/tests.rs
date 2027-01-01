@@ -106,8 +106,9 @@ async fn delivering_over(
         .unwrap();
     let pages = action_pages(storage.clone());
     let admin = stored_profile(storage.as_ref(), "creator").await;
+    let id = InviteId::generate();
     let invite = Invite {
-        id: InviteId::generate(),
+        id,
         code: generate_invite_code(),
         created_by: InviteCreator::Profile(admin),
         created_by_name: "Admin".into(),
@@ -119,7 +120,11 @@ async fn delivering_over(
         page: pages.for_invite(Some(application.id)).await.unwrap(),
         receiver: None,
         display: None,
-        mailbox_confirmed_at: None,
+        addressee: Some(
+            crate::invited_mailbox::addressee(keys().as_ref(), id, "kim@example.com")
+                .await
+                .unwrap(),
+        ),
         created_at: now,
     };
     storage
@@ -138,9 +143,7 @@ async fn delivering_over(
 
 impl Delivering {
     async fn owed(&self) -> ClaimedWork {
-        let work = to_mailbox(keys().as_ref(), &self.invite, "kim@example.com".into())
-            .await
-            .unwrap();
+        let work = to_mailbox(keys().as_ref(), &self.invite).await.unwrap();
         assert_eq!(work.expires_at, self.invite.expires_at);
         claimed(work)
     }
@@ -183,15 +186,13 @@ async fn an_invitation_is_mailed_and_its_address_kept_sealed() {
     let [(mailbox, application, link)] = d.sent().try_into().unwrap();
     assert_eq!(mailbox, "kim@example.com");
     assert_eq!(application.as_deref(), Some("Shop & Co"));
-    // The mail alone carries the proof of its mailbox, where no request to
-    // the page's server sends it, and it does not show the address.
-    let (shared, proof) = link.split_once("#mailbox=").expect("the mailbox proof");
+    // The mailed link is the invitation's own and proves nothing about its
+    // reader: whoever it is forwarded to holds the same one.
     assert_eq!(
-        shared,
+        link,
         format!("https://shop.example.com/join?invite={}", d.invite.code)
     );
-    assert_eq!(Some(shared), d.invite.link().as_ref().map(|l| l.as_str()));
-    assert!(!proof.is_empty() && !proof.contains("kim"), "{proof}");
+    assert_eq!(Some(link), d.invite.link().map(String::from));
 }
 
 // An invitation revoked after it was created is not delivered, nor one whose
@@ -237,11 +238,7 @@ async fn a_destination_moved_to_another_invitation_is_refused() {
     let d = delivering().await;
     let mut other = d.invite.clone();
     other.id = InviteId::generate();
-    let mut work = claimed(
-        to_mailbox(keys().as_ref(), &other, "kim@example.com".into())
-            .await
-            .unwrap(),
-    );
+    let mut work = claimed(to_mailbox(keys().as_ref(), &other).await.unwrap());
     work.payload[..16].copy_from_slice(d.invite.id.as_uuid().as_bytes());
     let outcome = d.handler.handle(&work).await;
     assert!(matches!(outcome, WorkOutcome::Permanent(_)), "{outcome:?}");
@@ -327,9 +324,7 @@ async fn an_invitation_created_for_a_mailbox_is_owed_once() {
         "{}",
         sent[0].0
     );
-    // The inviter is answered the same link without the mailbox's proof.
-    let (shared, _) = sent[0].2.split_once("#mailbox=").unwrap();
-    assert_eq!(Some(shared), created.link.as_deref());
+    assert_eq!(Some(sent[0].2.as_str()), created.link.as_deref());
 }
 
 fn to_username(application: &Application, username: &str) -> v1::CreateInviteRequest {
@@ -485,8 +480,6 @@ async fn an_invitation_for_a_username_reaches_its_holder() {
     let outcome = d.handler.handle(&claimed(mail)).await;
     assert!(matches!(outcome, WorkOutcome::Done(_)), "{outcome:?}");
     assert_eq!(d.sent()[0].0, "kim@example.com");
-    // The holder's address is confirmed already: nothing to prove.
-    assert!(!d.sent()[0].2.contains('#'), "{}", d.sent()[0].2);
 }
 
 // The inviter learns nothing about who holds a name: an unknown one is

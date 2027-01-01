@@ -3965,13 +3965,7 @@ impl StorageBackend for SqliteBackend {
     async fn purge_ended_received_invitations(&self) -> SidResult<u64> {
         self.purge_ended_received_invitations_impl().await
     }
-    async fn try_use_invite(
-        &self,
-        id: sid_core::models::InviteId,
-        audit: MutationContext,
-    ) -> SidResult<Option<sid_core::models::Invite>> {
-        self.try_use_invite_impl(id, audit).await
-    }
+
     async fn revoke_invite(
         &self,
         id: sid_core::models::InviteId,

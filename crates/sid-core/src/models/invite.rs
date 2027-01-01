@@ -151,6 +151,87 @@ impl InviteReceiver {
     }
 }
 
+/// Whom an invite was addressed to, fixed at creation: the only one it is
+/// for, also when its link is passed on and after its delivery ended.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InviteAddressee {
+    /// The owner of a mailbox, whose address is sealed for the invite: used
+    /// by registering with that address, confirmed for the registration.
+    Mailbox(Vec<u8>),
+    /// The user of this installation who held the username then.
+    LocalHolder,
+    /// The user whose username another authority keeps.
+    FederatedHolder,
+}
+
+/// The stored name of an [`InviteAddressee::Mailbox`].
+const MAILBOX: &str = "mailbox";
+const LOCAL_HOLDER: &str = "local_holder";
+const FEDERATED_HOLDER: &str = "federated_holder";
+
+impl InviteAddressee {
+    /// The addressee's kind, as it is stored.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Mailbox(_) => MAILBOX,
+            Self::LocalHolder => LOCAL_HOLDER,
+            Self::FederatedHolder => FEDERATED_HOLDER,
+        }
+    }
+
+    /// The sealed address of a mailbox.
+    pub fn sealed_mailbox(&self) -> Option<&[u8]> {
+        match self {
+            Self::Mailbox(sealed) => Some(sealed),
+            Self::LocalHolder | Self::FederatedHolder => None,
+        }
+    }
+
+    /// The addressee two stored columns name.
+    pub fn from_columns(
+        kind: Option<&str>,
+        mailbox: Option<Vec<u8>>,
+    ) -> crate::Result<Option<Self>> {
+        match (kind, mailbox) {
+            (None, None) => Ok(None),
+            (Some(MAILBOX), Some(sealed)) => Ok(Some(Self::Mailbox(sealed))),
+            (Some(LOCAL_HOLDER), None) => Ok(Some(Self::LocalHolder)),
+            (Some(FEDERATED_HOLDER), None) => Ok(Some(Self::FederatedHolder)),
+            (kind, _) => Err(crate::Error::Storage(format!(
+                "an invite's addressee is not readable: {kind:?}"
+            ))),
+        }
+    }
+}
+
+/// How a registrant showed the invite it registers by.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PresentedInvite {
+    /// By its bearer code, whoever holds it: only an invite addressed to
+    /// nobody is used so.
+    Code(String),
+    /// By registering with the mailbox it was addressed to, which the
+    /// registrant confirmed for this very registration.
+    ConfirmedMailbox(InviteId),
+    /// By being the holder it was delivered to, which the authority that
+    /// received it confirmed for this very registration. Its identifier
+    /// alone, which is no secret, never makes one of these.
+    ConfirmedHolder(InviteId),
+}
+
+impl PresentedInvite {
+    /// The stored kind of the addressee whose invite is used by showing it
+    /// so; `None` is an invite addressed to nobody.
+    pub fn addressee_kind(&self) -> Option<&'static str> {
+        match self {
+            Self::Code(_) => None,
+            Self::ConfirmedMailbox(_) => Some(MAILBOX),
+            Self::ConfirmedHolder(_) => Some(FEDERATED_HOLDER),
+        }
+    }
+}
+
 /// The longest label an invited user is shown, in bytes of UTF-8.
 pub const MAX_INVITE_LABEL: usize = 256;
 
@@ -252,12 +333,10 @@ pub struct Invite {
     #[serde(default)]
     pub receiver: Option<InviteReceiver>,
 
-    /// When an account was registered with the address this invite was mailed
-    /// to, confirmed by the mailed link: that link confirms it once, also
-    /// after the address is free again. Apart from `use_count`, which counts
-    /// registrations the code admitted.
+    /// Whom the invite was addressed to; `None` for one its inviter shares
+    /// by hand.
     #[serde(default)]
-    pub mailbox_confirmed_at: Option<Timestamp>,
+    pub addressee: Option<InviteAddressee>,
 
     pub created_at: Timestamp,
 }
@@ -291,6 +370,12 @@ impl Invite {
     /// Check whether this invite can be used for registration right now.
     pub fn is_usable(&self) -> bool {
         self.status() == InviteStatus::Active
+    }
+
+    /// Whether showing it as `presented` uses this invite: one addressed to
+    /// somebody is used by them alone.
+    pub fn is_used_by(&self, presented: &PresentedInvite) -> bool {
+        self.addressee.as_ref().map(InviteAddressee::kind) == presented.addressee_kind()
     }
 
     /// Revoke this invite (admin action).

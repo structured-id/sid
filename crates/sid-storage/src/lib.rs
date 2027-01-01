@@ -269,24 +269,6 @@ fn invite_use_entry(
     }
 }
 
-/// The record that the mailed link of `invite` confirmed the address of a
-/// registration, for the invite's own audit chain.
-#[cfg(any(
-    feature = "storage-pg",
-    feature = "storage-sqlite",
-    feature = "storage-coordinode",
-    feature = "storage-coordinode-network"
-))]
-fn invite_mailbox_entry(
-    registration: &sid_core::models::AuditEntry,
-    invite: sid_core::models::InviteId,
-) -> sid_core::models::AuditEntry {
-    sid_core::models::AuditEntry {
-        action: "invite.mailbox_confirmed".into(),
-        ..invite_use_entry(registration, invite)
-    }
-}
-
 /// The lock a policy change takes: conflicts with registrations and with
 /// another change (PostgreSQL documentation 13.3.1, table-level locks).
 #[cfg(feature = "storage-pg")]

@@ -25,7 +25,7 @@ fn a_reread_snapshot_resumes_under_the_same_record() {
         page: None,
         receiver: None,
         display: None,
-        mailbox_confirmed_at: None,
+        addressee: None,
         created_at: jiff::Timestamp::now(),
     });
     let reread = Snapshot::parse(&snapshot.to_json().unwrap()).unwrap();

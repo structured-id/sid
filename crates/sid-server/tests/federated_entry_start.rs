@@ -336,7 +336,7 @@ impl Installed {
             page,
             receiver: None,
             display: None,
-            mailbox_confirmed_at: None,
+            addressee: None,
             created_at: jiff::Timestamp::now(),
         };
         with(&mut invite);

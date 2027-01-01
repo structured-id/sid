@@ -2759,14 +2759,6 @@ pub trait StorageBackend:
         ctx: MutationContext,
     ) -> Result<bool>;
 
-    /// Atomically increment invite use_count. Returns updated invite if successful
-    /// (use_count < max_uses and active and not expired). Returns None if invite
-    /// cannot be used — prevents TOCTOU race.
-    /// SQL: `UPDATE invites SET use_count = use_count + 1 WHERE id = ? AND active = true
-    ///        AND (max_uses = 0 OR use_count < max_uses) AND (expires_at IS NULL OR expires_at > NOW())
-    ///        RETURNING *`
-    async fn try_use_invite(&self, id: InviteId, ctx: MutationContext) -> Result<Option<Invite>>;
-
     /// Revoke an invite (set active = false).
     async fn revoke_invite(&self, id: InviteId, ctx: MutationContext) -> Result<()>;
 

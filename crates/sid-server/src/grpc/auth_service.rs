@@ -248,11 +248,6 @@ fn email_registration_refusal(e: sid::email_registration::EmailRegistrationError
         .with_quota_violation("email_code_attempts", "attempts per code")
         .into(),
         E::WrongCode => authentication_failed(),
-        E::MailboxNotConfirmed => ApiError::new(
-            ErrorReason::TokenExpired,
-            "the invitation does not confirm this address; request a code",
-        )
-        .into(),
         E::ContextEnded => ceremony_expired("registration"),
         E::CsrfInvalid => ApiError::new(
             ErrorReason::CsrfTokenInvalid,
@@ -939,6 +934,27 @@ impl AuthServiceImpl {
                     .ok_or_else(|| ceremony_expired("registration"))?;
                 Ok(sid::email_registration::Presented::Bearer(secret))
             }
+        }
+    }
+
+    /// The registration context a password step of `request` continues, as
+    /// [`Self::presented_registration`] reads it; `None` for an ordinary
+    /// registration. A browser says so by the context's CSRF header: its
+    /// cookie alone is sent along with any registration of that browser. A
+    /// native client does by a bearer that is a context's secret.
+    async fn continued_registration<'a, T>(
+        &self,
+        request: &'a Request<T>,
+    ) -> Result<Option<sid::email_registration::Presented<'a>>, Status> {
+        let metadata = request.metadata();
+        let continued = metadata.contains_key(sid_authn::browser_session::CSRF_HEADER)
+            || sid_infra::authn::caller::bearer_token(request).is_ok_and(|bearer| {
+                sid_authn::browser_session::BrowserSecret::decode(bearer).is_some()
+            });
+        if continued {
+            self.presented_registration(request).await.map(Some)
+        } else {
+            Ok(None)
         }
     }
 
@@ -1937,8 +1953,26 @@ impl AuthService for AuthServiceImpl {
                 .map(Response::new)
                 .map_err(first_factor_refusal);
         }
-        let req = request.into_inner();
         let enabled = self.feature_flags.is_registration_enabled().await;
+        // The first password of a registration that confirmed its address.
+        if let Some(presented) = self.continued_registration(&request).await? {
+            let req = request.get_ref();
+            return self
+                .email_registrations
+                .password_start(
+                    &self.registration,
+                    &self.password_ops,
+                    &zkpp,
+                    &presented,
+                    &req.principal,
+                    req.registration_request.clone(),
+                    enabled,
+                )
+                .await
+                .map(Response::new)
+                .map_err(email_registration_refusal);
+        }
+        let req = request.into_inner();
         self.registration
             .start(
                 &self.password_ops,
@@ -1946,7 +1980,6 @@ impl AuthService for AuthServiceImpl {
                 &req.principal,
                 req.claim_token.as_deref(),
                 req.invite_code.as_deref(),
-                req.mailbox_proof.as_deref(),
                 req.registration_request,
                 enabled,
             )
@@ -1984,12 +2017,28 @@ impl AuthService for AuthServiceImpl {
                 .map_err(first_factor_refusal);
         }
         let enabled = self.feature_flags.is_registration_enabled().await;
+        if let Some(presented) = self.continued_registration(&request).await? {
+            return self
+                .email_registrations
+                .password_finish(
+                    &self.registration,
+                    &self.password_ops,
+                    zkpp,
+                    &presented,
+                    request.get_ref().clone(),
+                    history_max_age_days,
+                    enabled,
+                )
+                .await
+                .map(Response::new)
+                .map_err(email_registration_refusal);
+        }
         self.registration
             .finish(
                 &self.password_ops,
                 zkpp,
                 request.into_inner(),
-                self.security_policy().password.history_max_age_days,
+                history_max_age_days,
                 enabled,
             )
             .await
@@ -3070,42 +3119,19 @@ impl AuthService for AuthServiceImpl {
             .await?;
         let sign_ins = self.sign_ins_of(&request);
         let enabled = self.feature_flags.is_registration_enabled().await;
-        let (metadata, _, req) = request.into_parts();
-        let opened = match &req.invitation {
-            Some(_) if req.otp_session_id.is_some() || !req.code.is_empty() => {
-                return Err(invalid_field(
-                    "invitation",
-                    "an address is confirmed by a code or by an invitation, not both",
-                ));
-            }
-            Some(invitation) => {
-                self.email_registrations
-                    .open_invited(
-                        &self.registration,
-                        &self.passkeys,
-                        sid_infra::authn::ceremony::page_origin(&metadata),
-                        &invitation.principal,
-                        &invitation.mailbox_proof,
-                        invitation.invite_code.as_deref(),
-                        client,
-                        enabled,
-                    )
-                    .await
-            }
-            None => {
-                self.email_registrations
-                    .verify(
-                        &self.registration,
-                        &self.otp,
-                        req.otp_session_id.as_ref(),
-                        &req.code,
-                        client,
-                        enabled,
-                    )
-                    .await
-            }
-        }
-        .map_err(email_registration_refusal)?;
+        let req = request.into_inner();
+        let opened = self
+            .email_registrations
+            .verify(
+                &self.registration,
+                &self.otp,
+                req.otp_session_id.as_ref(),
+                &req.code,
+                client,
+                enabled,
+            )
+            .await
+            .map_err(email_registration_refusal)?;
         let mut response = Response::new(VerifyEmailRegistrationResponse {
             expires_in: opened.expires_in,
             browser_csrf: opened.csrf,

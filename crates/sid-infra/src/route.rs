@@ -121,8 +121,8 @@ pub const ENROLLMENT_CONTEXT_METHODS: &[&str] = &[
 /// creation of the installation's Work, for the holder who creates it.
 pub const ENROLLMENT_OPENING_METHOD: &str = "/sid.v1.admin.AdminService/CreateInstallationWork";
 
-/// The cookie a browser holds its issuer's passwordless registration
-/// context in, named after that issuer's session cookie `session`.
+/// The cookie a browser holds the context of a registration with a confirmed
+/// address at its issuer in, named after that issuer's session cookie `session`.
 pub fn registration_cookie(session: &str) -> String {
     format!("{session}_registration")
 }
@@ -130,10 +130,13 @@ pub fn registration_cookie(session: &str) -> String {
 /// The registration step whose answer opens the context cookie.
 pub const REGISTRATION_OPENING_METHOD: &str = "/sid.v1.authn.AuthService/VerifyEmailRegistration";
 
-/// The registration steps that present the context cookie.
+/// The registration steps that present the context cookie: its first factor,
+/// a passkey or a password.
 pub const REGISTRATION_CONTEXT_METHODS: &[&str] = &[
     "/sid.v1.authn.AuthService/PasskeyRegistrationStart",
     "/sid.v1.authn.AuthService/PasskeyRegistrationFinish",
+    "/sid.v1.authn.AuthService/OpaqueZkppRegistrationStart",
+    "/sid.v1.authn.AuthService/OpaqueZkppRegistrationFinish",
 ];
 
 impl IssuerCookies {

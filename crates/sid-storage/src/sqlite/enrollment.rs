@@ -5,9 +5,9 @@ use super::{SqliteBackend, col, dt_col, dt_col_opt, fmt_dt, fmt_dt_opt, insert_e
 use sid_core::{
     Error as SidError, Result as SidResult,
     models::{
-        CredentialId, Invite, InviteCreator, InviteDisplay, InviteFilter, InviteId, InviteReceiver,
-        InviteRedemption, MachineUserId, MutationContext, ProfileId, ReceivedInvitation,
-        RegistrationSource, RegistrationSourceType, UtmParams,
+        CredentialId, Invite, InviteAddressee, InviteCreator, InviteDisplay, InviteFilter,
+        InviteId, InviteReceiver, InviteRedemption, MachineUserId, MutationContext, ProfileId,
+        ReceivedInvitation, RegistrationSource, RegistrationSourceType, UtmParams,
     },
 };
 
@@ -16,7 +16,7 @@ macro_rules! invite_columns {
     () => {
         "id, code, created_by, created_by_machine, created_by_name, metadata, max_uses, \
          use_count, expires_at, active, page_url, application_id, page_registration, \
-         receiver_organization, receiver_site, mailbox_confirmed_at, display_inviter, \
+         receiver_organization, receiver_site, addressee, addressee_mailbox, display_inviter, \
          display_destination, created_at"
     };
 }
@@ -74,7 +74,10 @@ fn row_to_invite(row: &sqlx::sqlite::SqliteRow) -> SidResult<Invite> {
             col(row, "receiver_organization")?,
             col(row, "receiver_site")?,
         )?,
-        mailbox_confirmed_at: dt_col_opt(row, "mailbox_confirmed_at")?,
+        addressee: InviteAddressee::from_columns(
+            col::<Option<String>>(row, "addressee")?.as_deref(),
+            col(row, "addressee_mailbox")?,
+        )?,
         created_at: dt_col(row, "created_at")?,
     })
 }
@@ -143,8 +146,8 @@ impl SqliteBackend {
                 InviteCreator::MachineUser(id) => (None, Some(id)),
             };
             sqlx::query(
-                "INSERT INTO invites (id, code, created_by, created_by_machine, created_by_name, metadata, max_uses, use_count, expires_at, active, page_url, application_id, created_at, page_registration, receiver_organization, receiver_site, mailbox_confirmed_at, display_inviter, display_destination) \
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO invites (id, code, created_by, created_by_machine, created_by_name, metadata, max_uses, use_count, expires_at, active, page_url, application_id, created_at, page_registration, receiver_organization, receiver_site, addressee, addressee_mailbox, display_inviter, display_destination) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             )
             .bind(invite.id)
             .bind(&invite.code)
@@ -162,7 +165,13 @@ impl SqliteBackend {
             .bind(invite.page.as_ref().and_then(|p| p.registration()))
             .bind(invite.receiver.map(|r| r.organization))
             .bind(invite.receiver.map(|r| r.site))
-            .bind(fmt_dt_opt(invite.mailbox_confirmed_at))
+            .bind(invite.addressee.as_ref().map(InviteAddressee::kind))
+            .bind(
+                invite
+                    .addressee
+                    .as_ref()
+                    .and_then(InviteAddressee::sealed_mailbox),
+            )
             .bind(invite.display.as_ref().map(|d| &d.inviter_name))
             .bind(invite.display.as_ref().map(|d| &d.destination_name))
             .execute(&mut *tx)
@@ -270,34 +279,6 @@ impl SqliteBackend {
                 })
             })
             .collect()
-    }
-
-    pub(crate) async fn try_use_invite_impl(
-        &self,
-        id: InviteId,
-        audit: MutationContext,
-    ) -> SidResult<Option<Invite>> {
-        let mut tx = self.begin_write().await?;
-        let row = sqlx::query(concat!(
-            "UPDATE invites SET use_count = use_count + 1 \
-             WHERE id = ? AND active = 1 \
-               AND (max_uses = 0 OR use_count < max_uses) \
-               AND (expires_at IS NULL OR expires_at > ?) \
-             RETURNING ",
-            invite_columns!()
-        ))
-        .bind(id)
-        .bind(fmt_dt(&jiff::Timestamp::now()))
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(|e| SidError::Storage(format!("Try use invite failed: {e}")))?;
-        // No use, nothing recorded: the transaction is dropped uncommitted.
-        let Some(row) = row else {
-            return Ok(None);
-        };
-        let invite = row_to_invite(&row)?;
-        Self::commit_mutation(tx, &format!("invite:{id}"), audit).await?;
-        Ok(Some(invite))
     }
 
     pub(crate) async fn revoke_invite_impl(

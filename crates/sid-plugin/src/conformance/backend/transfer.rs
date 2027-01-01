@@ -603,7 +603,7 @@ pub async fn test_enrollment_records_move_as_stored(backend: &dyn StorageBackend
             inviter_name: "Олекса".into(),
             destination_name: "Sunday 'lunch'".into(),
         }),
-        mailbox_confirmed_at: Some(instant()),
+        addressee: Some(sid_core::models::InviteAddressee::Mailbox(vec![3; 40])),
         created_at: instant(),
     };
     backend
@@ -651,12 +651,12 @@ pub async fn test_enrollment_records_move_as_stored(backend: &dyn StorageBackend
         vec![redemption]
     );
     assert_eq!(
-        backend.get_invite(invite.id).await.unwrap().map(|i| (
-            i.use_count,
-            i.mailbox_confirmed_at,
-            i.display
-        )),
-        Some((1, invite.mailbox_confirmed_at, invite.display))
+        backend
+            .get_invite(invite.id)
+            .await
+            .unwrap()
+            .map(|i| (i.use_count, i.addressee, i.display)),
+        Some((1, invite.addressee, invite.display))
     );
 
     let mut source = RegistrationSource::from_invite(invite.id, Some("app".into()));

@@ -1655,11 +1655,15 @@ CREATE TABLE invites (
     -- The other installation that took the invite's notice, kept once.
     receiver_organization uuid,
     receiver_site uuid,
-    -- When the mailed link confirmed a new account's address: it does once.
-    mailbox_confirmed_at timestamp with time zone,
+    -- Whom the invite is addressed to, null for one shared by hand; a mailbox
+    -- with its address, sealed for the invite.
+    addressee text,
+    addressee_mailbox bytea,
     -- Who invites and to what, as the inviting application words it.
     display_inviter text,
     display_destination text,
+    CONSTRAINT invites_addressee CHECK ((addressee IN ('mailbox', 'local_holder', 'federated_holder'))),
+    CONSTRAINT invites_addressed_mailbox CHECK (((addressee IS NOT DISTINCT FROM 'mailbox') = (addressee_mailbox IS NOT NULL))),
     CONSTRAINT invites_whole_display CHECK (((display_inviter IS NULL) = (display_destination IS NULL))),
     CONSTRAINT invites_whole_receiver CHECK (((receiver_organization IS NULL) = (receiver_site IS NULL))),
     CONSTRAINT invites_one_creator CHECK (((created_by IS NULL) <> (created_by_machine IS NULL))),

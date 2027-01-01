@@ -3040,10 +3040,6 @@ impl StorageBackend for CoordinodeBackend {
         CoordinodeBackend::purge_ended_received_invitations(self).await
     }
 
-    async fn try_use_invite(&self, id: InviteId, ctx: MutationContext) -> Result<Option<Invite>> {
-        CoordinodeBackend::try_use_invite(self, id, ctx).await
-    }
-
     async fn revoke_invite(&self, id: InviteId, ctx: MutationContext) -> Result<()> {
         CoordinodeBackend::revoke_invite(self, id, ctx).await
     }

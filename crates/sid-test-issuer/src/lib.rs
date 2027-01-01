@@ -839,7 +839,6 @@ impl TestIssuer {
                     registration_request: started.request.clone(),
                     claim_token,
                     invite_code: None,
-                    mailbox_proof: None,
                 },
             ))
             .await

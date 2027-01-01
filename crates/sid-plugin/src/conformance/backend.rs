@@ -994,7 +994,7 @@ fn test_invite(created_by: ProfileId, max_uses: u32) -> sid_core::models::Invite
         page: None,
         receiver: None,
         display: None,
-        mailbox_confirmed_at: None,
+        addressee: None,
         created_at: Timestamp::now(),
     }
 }
@@ -1199,19 +1199,17 @@ pub async fn test_received_invitations(backend: &dyn StorageBackend) {
         ..received[0].clone()
     };
     assert_eq!(kept, [dismissed, received[2].clone()]);
-    assert!(
-        backend
-            .try_use_invite(received[0].invite_id, test_audit())
-            .await
-            .unwrap()
-            .is_some()
-    );
+    let invite = backend
+        .get_invite(received[0].invite_id)
+        .await
+        .unwrap()
+        .expect("stored");
+    assert!(invite.is_usable(), "dismissing ended the invitation");
 }
 
-/// An invite is found by id and by its code in any case, is used at most
-/// `max_uses` times (once across concurrent registrations), never after it
-/// expired or was revoked (a repeated create does not bring it back), and a
-/// status filter applies before paging and counting.
+/// An invite is found by id and by its code in any case, stays revoked when
+/// it is created again, and a status filter applies before paging and
+/// counting.
 pub async fn test_invite_lifecycle(backend: &dyn StorageBackend) {
     use sid_core::models::{InviteFilter, InviteStatus};
 
@@ -1233,37 +1231,6 @@ pub async fn test_invite_lifecycle(backend: &dyn StorageBackend) {
         .expect("code is case-insensitive");
     assert_eq!(by_code.id, twice.id);
 
-    for expected in [1, 2] {
-        let used = backend
-            .try_use_invite(twice.id, test_audit())
-            .await
-            .unwrap()
-            .expect("uses left");
-        assert_eq!(used.use_count, expected);
-    }
-    assert!(
-        backend
-            .try_use_invite(twice.id, test_audit())
-            .await
-            .unwrap()
-            .is_none(),
-        "a third use of a two-use invite"
-    );
-
-    let mut expired = test_invite(admin.id, 0);
-    expired.expires_at = Some(Timestamp::now() - Duration::from_mins(1));
-    backend
-        .create_invites(std::slice::from_ref(&expired), test_audit())
-        .await
-        .unwrap();
-    assert!(
-        backend
-            .try_use_invite(expired.id, test_audit())
-            .await
-            .unwrap()
-            .is_none()
-    );
-
     let revoked = test_invite(admin.id, 0);
     backend
         .create_invites(std::slice::from_ref(&revoked), test_audit())
@@ -1279,13 +1246,8 @@ pub async fn test_invite_lifecycle(backend: &dyn StorageBackend) {
         .await
         .expect_err("a create over a revoked invite");
     assert!(matches!(err, sid_core::Error::Conflict(_)), "{err:?}");
-    assert!(
-        backend
-            .try_use_invite(revoked.id, test_audit())
-            .await
-            .unwrap()
-            .is_none()
-    );
+    let kept = backend.get_invite(revoked.id).await.unwrap().unwrap();
+    assert_eq!(kept.status(), InviteStatus::Revoked);
 
     // The newest invite is active: a filter applied after paging would
     // return an empty first page of revoked invites.
@@ -2796,33 +2758,6 @@ pub async fn test_notification_preferences_roundtrip(backend: &dyn StorageBacken
             .categories,
         prefs.categories
     );
-}
-
-/// Of concurrent registrations on a single-use invite exactly one gets it.
-pub async fn test_invite_single_use_under_concurrency(backend: &dyn StorageBackend) {
-    let admin = create_test_profile("inviter_race");
-    backend.create_profile(&admin, test_audit()).await.unwrap();
-    let once = test_invite(admin.id, 1);
-    backend
-        .create_invites(std::slice::from_ref(&once), test_audit())
-        .await
-        .unwrap();
-
-    let (a, b, c, d) = tokio::join!(
-        backend.try_use_invite(once.id, test_audit()),
-        backend.try_use_invite(once.id, test_audit()),
-        backend.try_use_invite(once.id, test_audit()),
-        backend.try_use_invite(once.id, test_audit()),
-    );
-    let winners = [a, b, c, d]
-        .into_iter()
-        .map(|r| r.unwrap())
-        .filter(Option::is_some)
-        .count();
-
-    assert_eq!(winners, 1);
-    let stored = backend.get_invite(once.id).await.unwrap().unwrap();
-    assert_eq!(stored.use_count, 1);
 }
 
 pub async fn test_session_delete_by_profile(backend: &dyn StorageBackend) {

@@ -3132,13 +3132,7 @@ impl sid_plugin::StorageBackend for MockStorage {
     ) -> Result<Vec<sid_core::models::InviteRedemption>> {
         Ok(vec![])
     }
-    async fn try_use_invite(
-        &self,
-        _: sid_core::models::InviteId,
-        _: MutationContext,
-    ) -> Result<Option<sid_core::models::Invite>> {
-        Ok(None)
-    }
+
     async fn revoke_invite(&self, _: sid_core::models::InviteId, _: MutationContext) -> Result<()> {
         Ok(())
     }

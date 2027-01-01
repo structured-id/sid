@@ -1899,7 +1899,8 @@ pub struct InviteRow {
     pub page_registration: Option<uuid::Uuid>,
     pub receiver_organization: Option<uuid::Uuid>,
     pub receiver_site: Option<uuid::Uuid>,
-    pub mailbox_confirmed_at: Option<PgTime>,
+    pub addressee: Option<String>,
+    pub addressee_mailbox: Option<Vec<u8>>,
     pub display_inviter: Option<String>,
     pub display_destination: Option<String>,
     pub created_at: PgTime,
@@ -1944,7 +1945,10 @@ impl InviteRow {
                 self.receiver_organization,
                 self.receiver_site,
             )?,
-            mailbox_confirmed_at: self.mailbox_confirmed_at.jiff(),
+            addressee: models::InviteAddressee::from_columns(
+                self.addressee.as_deref(),
+                self.addressee_mailbox,
+            )?,
             created_at: self.created_at.jiff(),
         })
     }

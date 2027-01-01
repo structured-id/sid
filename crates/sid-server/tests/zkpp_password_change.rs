@@ -86,7 +86,6 @@ async fn registered_with(
             registration_request: started.request.clone(),
             claim_token: None,
             invite_code: None,
-            mailbox_proof: None,
         }))
         .await
         .expect("registration start")
@@ -510,7 +509,6 @@ async fn server_registration_response(svc: &TestServices) -> Vec<u8> {
             registration_request: started.request,
             claim_token: None,
             invite_code: None,
-            mailbox_proof: None,
         }))
         .await
         .expect("a registration start")
@@ -548,7 +546,6 @@ async fn test_a_replaced_history_key_keeps_the_retained_password_refused() {
             registration_request: started.request.clone(),
             claim_token: None,
             invite_code: None,
-            mailbox_proof: None,
         }))
         .await
         .unwrap()
@@ -699,7 +696,6 @@ async fn server_public_key(svc: &TestServices) -> Vec<u8> {
             registration_request: started.request,
             claim_token: None,
             invite_code: None,
-            mailbox_proof: None,
         }))
         .await
         .expect("a registration start")
@@ -1002,7 +998,6 @@ async fn a_change_proved_against_a_replaced_password_does_not_commit() {
             registration_request: started.request.clone(),
             claim_token: None,
             invite_code: None,
-            mailbox_proof: None,
         }))
         .await
         .unwrap()

@@ -11,10 +11,10 @@ use sid_authn::caller::{Caller, CallerError};
 use sid_authn::operation::{CommandError, Effect, KeyedCommand, OperationError};
 use sid_core::Error as SidError;
 use sid_core::models::{
-    AuditEntry, BoundPage, EnrollmentMode, EnrollmentPolicy, Invite, InviteCreator, InviteDisplay,
-    InviteFilter, InviteId, InviteStatus, MAX_INVITE_LABEL, MachineUserId, MutationContext,
-    NewWork, OperationContext, PagePurpose, PrincipalType, ProfileId, SecurityPolicy,
-    generate_invite_code,
+    AuditEntry, BoundPage, EnrollmentMode, EnrollmentPolicy, Invite, InviteAddressee,
+    InviteCreator, InviteDisplay, InviteFilter, InviteId, InviteStatus, MAX_INVITE_LABEL,
+    MachineUserId, MutationContext, NewWork, OperationContext, PagePurpose, PrincipalType,
+    ProfileId, SecurityPolicy, generate_invite_code,
 };
 use sid_plugin::storage::StorageBackend;
 use sid_proto::keyed::admin::enrollment_service as keyed;
@@ -512,7 +512,7 @@ impl Enrollment {
                         req.never_expires,
                     )
                     .await?;
-                let invite = Invite {
+                let mut invite = Invite {
                     id: InviteId::generate(),
                     code: generate_invite_code(),
                     created_by: inviter.creator(),
@@ -525,17 +525,19 @@ impl Enrollment {
                     page: self.invite_page(req.application_id.as_ref()).await?,
                     display: shown_labels(req.display.as_ref())?,
                     receiver: None,
-                    mailbox_confirmed_at: None,
+                    addressee: None,
                     created_at: jiff::Timestamp::now(),
                 };
                 let response = invite_to_proto(&invite, None);
                 let mut ctx =
                     MutationContext::from(inviter.audit("invite.create", invite.id.to_string()))
                         .with_operation(command.completion(response.encode_to_vec()));
-                if let Some(destination) = &req.destination
-                    && let Some(delivery) = self.delivery(&invite, destination).await?
-                {
-                    ctx = ctx.with_work(delivery);
+                if let Some(destination) = &req.destination {
+                    let (addressee, delivery) = self.delivery(&invite, destination).await?;
+                    invite.addressee = Some(addressee);
+                    if let Some(delivery) = delivery {
+                        ctx = ctx.with_work(delivery);
+                    }
                 }
                 self.storage
                     .create_invites(std::slice::from_ref(&invite), ctx)
@@ -550,14 +552,15 @@ impl Enrollment {
         Ok(created)
     }
 
-    /// The work delivering `invite` to `destination`; `None` when nobody holds
-    /// the username it names. Refused for what the request and this
+    /// Whom `destination` addresses `invite` to, and the work delivering it
+    /// there; no work when nobody holds the username it names, whose invite
+    /// is then used by nobody. Refused for what the request and this
     /// installation alone decide, never for who is or is not reached.
     async fn delivery(
         &self,
         invite: &Invite,
         destination: &v1::InviteDestination,
-    ) -> Result<Option<NewWork>, EnrollmentError> {
+    ) -> Result<(InviteAddressee, Option<NewWork>), EnrollmentError> {
         use v1::invite_destination::To;
         let to = destination
             .to
@@ -579,10 +582,15 @@ impl Enrollment {
                     Some(mail) if mail.provider.configured().await? => mail,
                     _ => return Err(EnrollmentError::NotConfigured("email_provider")),
                 };
-                crate::invitation_delivery::to_mailbox(mail.keys.as_ref(), invite, mailbox)
+                let sealing = |e| internal("seal an invitation's address", e);
+                let addressee =
+                    crate::invited_mailbox::addressee(mail.keys.as_ref(), invite.id, &mailbox)
+                        .await
+                        .map_err(sealing)?;
+                let delivery = crate::invitation_delivery::to_mailbox(mail.keys.as_ref(), invite)
                     .await
-                    .map(Some)
-                    .map_err(|e| internal("seal an invitation's address", e))
+                    .map_err(sealing)?;
+                Ok((addressee, Some(delivery)))
             }
             To::LocalUsername(name) => {
                 let refused = |reason: String| invalid_field("destination.local_username", reason);
@@ -607,7 +615,7 @@ impl Enrollment {
                 let Some(holder) = holder else {
                     // The inviter is answered as for a name someone holds.
                     info!("invite {} names a username nobody holds", invite.id);
-                    return Ok(None);
+                    return Ok((InviteAddressee::LocalHolder, None));
                 };
                 crate::invitation_delivery::to_holder(
                     mail.keys.as_ref(),
@@ -617,7 +625,7 @@ impl Enrollment {
                     by_mail,
                 )
                 .await
-                .map(Some)
+                .map(|delivery| (InviteAddressee::LocalHolder, Some(delivery)))
                 .map_err(|e| internal("seal an invitation's receiver", e))
             }
             To::FederatedUsername(name) => {
@@ -639,7 +647,7 @@ impl Enrollment {
                 }
                 crate::invitation_delivery::to_platform(mail.keys.as_ref(), invite, name.normalized)
                     .await
-                    .map(Some)
+                    .map(|delivery| (InviteAddressee::FederatedHolder, Some(delivery)))
                     .map_err(|e| internal("seal an invitation's receiver", e))
             }
         }
@@ -868,7 +876,7 @@ impl Enrollment {
                         page: page.clone(),
                         display: None,
                         receiver: None,
-                        mailbox_confirmed_at: None,
+                        addressee: None,
                         created_at: now,
                     })
                     .collect();

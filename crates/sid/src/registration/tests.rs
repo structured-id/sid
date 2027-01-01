@@ -187,7 +187,6 @@ async fn started(
             principal,
             Some(claim),
             None,
-            None,
             client.message.serialize().to_vec(),
             false,
         )
@@ -419,12 +418,13 @@ async fn an_assigned_account_takes_its_first_password_once() {
     let request = opaque.finish(password, start);
     let enrollment = context(&backend).await;
     let answered = registration
-        .finish_assigned(
+        .finish_in_context(
             &operations,
             zkpp.clone(),
             request.clone(),
             365,
-            AssignedFinish::Context {
+            false,
+            ContextFinish::Enrollment {
                 consumption: enrollment.clone(),
                 account,
             },
@@ -465,12 +465,13 @@ async fn an_assigned_account_takes_its_first_password_once() {
     // A lost reply's retry, its context spent, is answered from the
     // recorded result.
     let repeated = registration
-        .finish_assigned(
+        .finish_in_context(
             &operations,
             zkpp.clone(),
             request,
             365,
-            AssignedFinish::Recorded,
+            false,
+            ContextFinish::Recorded,
         )
         .await
         .unwrap();
@@ -489,12 +490,13 @@ async fn an_assigned_account_takes_its_first_password_once() {
         .await
         .unwrap();
     let refused = registration
-        .finish_assigned(
+        .finish_in_context(
             &operations,
             zkpp.clone(),
             opaque.finish(password, start),
             365,
-            AssignedFinish::Context {
+            false,
+            ContextFinish::Enrollment {
                 consumption: context(&backend).await,
                 account,
             },
@@ -558,12 +560,13 @@ async fn an_enrollment_context_finishes_only_its_assigned_account() {
         .await
         .unwrap();
     let refused = registration
-        .finish_assigned(
+        .finish_in_context(
             &operations,
             zkpp.clone(),
             opaque.finish(password, start),
             365,
-            AssignedFinish::Recorded,
+            false,
+            ContextFinish::Recorded,
         )
         .await
         .unwrap_err();
@@ -597,12 +600,13 @@ async fn an_enrollment_context_finishes_only_its_assigned_account() {
     .await;
     let enrollment = context(&backend).await;
     let refused = registration
-        .finish_assigned(
+        .finish_in_context(
             &operations,
             zkpp.clone(),
             request,
             365,
-            AssignedFinish::Context {
+            false,
+            ContextFinish::Enrollment {
                 consumption: enrollment.clone(),
                 account,
             },
@@ -659,12 +663,13 @@ async fn a_refused_admission_leaves_the_operation_pending() {
         "{refused:?}"
     );
     let refused = registration
-        .finish_assigned(
+        .finish_in_context(
             &operations,
             zkpp.clone(),
             request.clone(),
             365,
-            AssignedFinish::Recorded,
+            false,
+            ContextFinish::Recorded,
         )
         .await
         .unwrap_err();
@@ -673,12 +678,13 @@ async fn a_refused_admission_leaves_the_operation_pending() {
         "{refused:?}"
     );
     registration
-        .finish_assigned(
+        .finish_in_context(
             &operations,
             zkpp.clone(),
             request,
             365,
-            AssignedFinish::Context {
+            false,
+            ContextFinish::Enrollment {
                 consumption: context(&backend).await,
                 account,
             },
@@ -732,7 +738,7 @@ async fn held_finish_follows_policy_in_force() {
     let held = |by_authority| PendingRegistration::ExistingAccount {
         principal_type: PrincipalType::Username,
         value: "alice".to_string(),
-        invite_code: None,
+        invite: None,
         by_authority,
     };
     assert!(matches!(
@@ -745,14 +751,15 @@ async fn held_finish_follows_policy_in_force() {
     ));
 }
 
-/// An invitation by `creator` for one use, stored.
-async fn invited(
+/// An invitation by `creator` for one use, mailed to `kim@example.com`.
+async fn mailed(
     storage: &dyn StorageBackend,
     creator: ProfileId,
     expires_at: Option<jiff::Timestamp>,
 ) -> sid_core::models::Invite {
+    let id = sid_core::models::InviteId::generate();
     let invite = sid_core::models::Invite {
-        id: sid_core::models::InviteId::generate(),
+        id,
         code: sid_core::models::generate_invite_code(),
         created_by: sid_core::models::InviteCreator::Profile(creator),
         created_by_name: "Admin".into(),
@@ -764,7 +771,11 @@ async fn invited(
         page: None,
         receiver: None,
         display: None,
-        mailbox_confirmed_at: None,
+        addressee: Some(
+            crate::invited_mailbox::addressee(keys().as_ref(), id, "Kim@example.com")
+                .await
+                .unwrap(),
+        ),
         created_at: jiff::Timestamp::now(),
     };
     storage
@@ -777,18 +788,18 @@ async fn invited(
     invite
 }
 
-/// The proof the mail of `invite` to `mailbox` carries.
-async fn proof_mailed(
-    keys: &dyn sid_keys::KeyManager,
-    invite: &sid_core::models::Invite,
-    mailbox: &str,
-) -> String {
-    let page = url::Url::parse("https://shop.example.com/join?invite=CODE").unwrap();
-    let link = crate::mailbox_proof::mailed_link(keys, invite.id, page, mailbox)
+/// Store `mode` as the installation's enrollment mode.
+async fn set_mode(storage: &dyn StorageBackend, mode: EnrollmentMode) {
+    storage
+        .set_enrollment_policy(
+            &sid_core::models::EnrollmentPolicy {
+                mode,
+                ..sid_core::models::SecurityPolicy::ce_default().enrollment
+            },
+            AuditEntry::system("test", "policy").into(),
+        )
         .await
         .unwrap();
-    let fragment = link.fragment().unwrap();
-    fragment.strip_prefix("mailbox=").unwrap().to_owned()
 }
 
 /// A claimed installation with ordinary self-registration open, and its
@@ -814,27 +825,20 @@ async fn open_installation(
         .commit(pending, password(profile_id), None, None, false)
         .await
         .unwrap();
-    storage
-        .set_enrollment_policy(
-            &sid_core::models::EnrollmentPolicy {
-                mode: EnrollmentMode::Open,
-                ..sid_core::models::SecurityPolicy::ce_default().enrollment
-            },
-            AuditEntry::system("test", "policy").into(),
-        )
-        .await
-        .unwrap();
+    set_mode(storage, EnrollmentMode::Open).await;
     profile_id
 }
 
-/// A password registration showing the proof from its invitation's mail is
-/// created with the address confirmed, through a real start and client
-/// finish. A repeat after a lost answer gets the same one. Once that account
-/// released the address, the same link registers an ordinary account
-/// whose address is unconfirmed. Bug prevented: a mail kept or passed on
-/// confirming the address of whoever registers with it later.
+/// The first password of a registration whose address was confirmed, through
+/// a real start and client finish, is committed only with that registration's
+/// own context: the ordinary finish and another registration's context are
+/// refused and leave the invitation unspent. The commit writes the address
+/// confirmed and spends the invitation once; a repeat after a lost answer,
+/// the context spent, gets the same answer. A start made again before the
+/// finish is no obstacle. Bug prevented: a confirmation in one browser
+/// finishing a registration in another.
 #[tokio::test]
-async fn a_mailed_invitation_confirms_a_password_accounts_address_once() {
+async fn a_confirmed_registration_takes_its_password_in_its_own_context() {
     let backend = Arc::new(
         sid_storage::sqlite::SqliteBackend::new_in_memory()
             .await
@@ -845,125 +849,147 @@ async fn a_mailed_invitation_confirms_a_password_accounts_address_once() {
     let admin = open_installation(&registration, storage.as_ref(), keys.as_ref()).await;
     let operations = operations(&backend);
     let zkpp = zkpp();
-    let invite = invited(storage.as_ref(), admin, None).await;
-    let proof = proof_mailed(keys.as_ref(), &invite, "Kim@example.com").await;
+    set_mode(storage.as_ref(), EnrollmentMode::InviteOnly).await;
+    let invite = mailed(storage.as_ref(), admin, None).await;
+    let uses = async || {
+        let stored = storage.get_invite(invite.id).await.unwrap().unwrap();
+        stored.use_count
+    };
     let secret = b"Str0ngP@ssword1";
-
-    for confirmed in [true, false] {
-        let opaque = client(secret);
-        let start = registration
-            .start(
+    let own = context(&backend).await;
+    let other = context(&backend).await;
+    let pending = registration
+        .begin_confirming("kim@example.com", None, Some(&invite.code), true)
+        .await
+        .unwrap();
+    assert!(pending.by_mailed_invite());
+    let start = async |message| {
+        registration
+            .start_confirmed(
                 &operations,
                 &zkpp,
                 "kim@example.com",
-                None,
-                Some(&invite.code),
-                Some(&proof),
-                opaque.message.clone(),
-                true,
+                pending.clone(),
+                own.key.to_string(),
+                message,
             )
             .await
-            .unwrap();
-        // Opening the registration uses nothing of the invitation.
-        let before = storage.get_invite(invite.id).await.unwrap().unwrap();
-        assert_eq!(before.mailbox_confirmed_at.is_none(), confirmed);
-        let request = opaque.finish(secret, start);
-        let finish = || registration.finish(&operations, zkpp.clone(), request.clone(), 365, true);
-        let answered = finish().await.unwrap();
-        assert_eq!(finish().await.unwrap(), answered);
+            .unwrap()
+    };
+    start(client(secret).message).await;
+    let opaque = client(secret);
+    let started = start(opaque.message.clone()).await;
+    let request = opaque.finish(secret, started);
+    let confirmed_at = jiff::Timestamp::now();
+    let confirmed = |by: &sid_core::models::CeremonyConsumption| ContextFinish::Confirmed {
+        consumption: by.clone(),
+        context: by.key.to_string(),
+        confirmed_at,
+    };
+    let finish = |admission| {
+        registration.finish_in_context(
+            &operations,
+            zkpp.clone(),
+            request.clone(),
+            365,
+            true,
+            admission,
+        )
+    };
 
-        let account = storage
-            .get_profile_by_principal(PrincipalType::Email, "kim@example.com")
-            .await
-            .unwrap()
-            .expect("registered");
-        let contact = storage
-            .get_primary_profile_email(account.id)
-            .await
-            .unwrap()
-            .expect("its contact");
-        let principals = storage.get_principals_by_profile(account.id).await.unwrap();
-        assert_eq!(contact.verified, confirmed);
-        assert_eq!(principals[0].verified, confirmed);
+    let ordinary = registration
+        .finish(&operations, zkpp.clone(), request.clone(), 365, true)
+        .await;
+    for refused in [
+        ordinary,
+        finish(confirmed(&other)).await,
+        finish(ContextFinish::Recorded).await,
+    ] {
         assert!(
-            storage
-                .get_invite(invite.id)
-                .await
-                .unwrap()
-                .unwrap()
-                .mailbox_confirmed_at
-                .is_some()
+            matches!(refused, Err(RegistrationError::ContextEnded)),
+            "{refused:?}"
         );
-        // The account releases the address: anyone may register it again.
-        let released = storage
-            .unbind_principal(
-                principals[0].id,
-                account.id,
-                AuditEntry::system("test", "release").into(),
-            )
-            .await
-            .unwrap();
-        assert!(released);
     }
+    assert_eq!(uses().await, 0);
+
+    let answered = finish(confirmed(&own)).await.unwrap();
+    assert_eq!(finish(ContextFinish::Recorded).await.unwrap(), answered);
+    assert_eq!(uses().await, 1);
+    let account = storage
+        .get_profile_by_principal(PrincipalType::Email, "kim@example.com")
+        .await
+        .unwrap()
+        .expect("registered");
+    let contact = storage
+        .get_primary_profile_email(account.id)
+        .await
+        .unwrap()
+        .expect("its contact");
+    let principals = storage.get_principals_by_profile(account.id).await.unwrap();
+    assert!(contact.verified && principals[0].verified);
 }
 
-/// What confirms nothing: another address (also one a sign-in equates), a
-/// link of another, revoked or expired invitation, another invitation's
-/// code beside it, a changed proof and the code itself. The registration
-/// stays an ordinary one.
+/// What the code of a mailed invitation gives whoever holds it, in an open
+/// and in an invite-only installation. With the invited address it asks for
+/// that address to be confirmed, so a forwarded link and the exact address
+/// register nobody; only a confirming registration is its addressee's. With
+/// any other identifier (also an address a sign-in equates), or once it
+/// ended, it is nobody's invitation: an open installation registers them as
+/// without one, an invite-only one refuses them.
 #[tokio::test]
-async fn only_its_own_live_invitation_confirms_an_address() {
+async fn the_code_of_a_mailed_invitation_confirms_no_address() {
     let storage = storage().await;
     let (registration, keys) = registration(storage.clone());
     let admin = open_installation(&registration, storage.as_ref(), keys.as_ref()).await;
     let past = jiff::Timestamp::now() - jiff::SignedDuration::from_secs(1);
-    let invite = invited(storage.as_ref(), admin, None).await;
-    let other = invited(storage.as_ref(), admin, None).await;
-    let expired = invited(storage.as_ref(), admin, Some(past)).await;
-    let revoked = invited(storage.as_ref(), admin, None).await;
+    let live = mailed(storage.as_ref(), admin, None).await;
+    let expired = mailed(storage.as_ref(), admin, Some(past)).await;
+    let revoked = mailed(storage.as_ref(), admin, None).await;
     storage
         .revoke_invite(revoked.id, AuditEntry::system("test", "revoke").into())
         .await
         .unwrap();
-    let mailed = |invite| proof_mailed(keys.as_ref(), invite, "kim@example.com");
-    let proof = mailed(&invite).await;
-    // The sealed address of one invitation under the name of another.
-    let transplanted = {
-        use base64::Engine as _;
-        let encoding = base64::engine::general_purpose::URL_SAFE_NO_PAD;
-        let mut bytes = encoding.decode(&proof).unwrap();
-        bytes[..16].copy_from_slice(other.id.as_uuid().as_bytes());
-        encoding.encode(bytes)
-    };
-    let confirms = async |principal: &str, code: Option<&str>, proof: &str| {
-        let mut pending = registration
-            .begin(principal, None, code, true)
-            .await
-            .unwrap();
-        registration
-            .confirm_mailbox(&mut pending, proof)
-            .await
-            .unwrap()
-    };
 
-    assert!(confirms("kim@example.com", None, &proof).await);
-    assert!(confirms("KIM@example.com", Some(&invite.code), &proof).await);
-    for (principal, code, proof) in [
-        ("lee@example.com", None, proof.clone()),
-        ("kim+x@example.com", None, proof.clone()),
-        ("kim", None, proof.clone()),
-        ("kim@example.com", Some(&other.code), proof.clone()),
-        ("kim@example.com", None, mailed(&revoked).await),
-        ("kim@example.com", None, mailed(&expired).await),
-        ("kim@example.com", None, transplanted),
-        ("kim@example.com", None, format!("{proof}AAAA")),
-        ("kim@example.com", None, invite.code.clone()),
-        ("kim@example.com", None, String::new()),
-    ] {
-        assert!(
-            !confirms(principal, code.map(String::as_str), &proof).await,
-            "{principal} {code:?}"
-        );
+    for mode in [EnrollmentMode::Open, EnrollmentMode::InviteOnly] {
+        set_mode(storage.as_ref(), mode).await;
+        for address in ["kim@example.com", "KIM@example.com"] {
+            let by_code = registration
+                .begin(address, None, Some(&live.code), true)
+                .await;
+            assert!(
+                matches!(
+                    by_code,
+                    Err(RegistrationError::Restricted("verified_email"))
+                ),
+                "{mode:?} {address}: {by_code:?}"
+            );
+            let confirming = registration
+                .begin_confirming(address, None, Some(&live.code), true)
+                .await
+                .unwrap();
+            assert!(confirming.by_mailed_invite(), "{mode:?} {address}");
+        }
+        for (principal, invite) in [
+            ("lee@example.com", &live),
+            ("kim+x@example.com", &live),
+            ("kim@example.com", &expired),
+            ("kim@example.com", &revoked),
+        ] {
+            let other = registration
+                .begin_confirming(principal, None, Some(&invite.code), true)
+                .await;
+            match mode {
+                EnrollmentMode::Open => assert!(!other.unwrap().by_mailed_invite(), "{principal}"),
+                _ => assert!(
+                    matches!(other, Err(RegistrationError::Restricted("invite"))),
+                    "{principal}: {other:?}"
+                ),
+            }
+        }
+        let username = registration
+            .begin("kim", None, Some(&live.code), true)
+            .await;
+        assert_eq!(username.is_ok(), mode == EnrollmentMode::Open);
     }
 }
 

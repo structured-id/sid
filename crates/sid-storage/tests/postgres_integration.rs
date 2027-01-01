@@ -2440,7 +2440,6 @@ fn self_registration(name: &str) -> sid_core::models::NewRegistration {
     .admitted_by(sid_core::models::EnrollmentGate {
         email: None,
         invite: None,
-        mailbox_confirmed_by: None,
     })
 }
 

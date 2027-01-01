@@ -48,7 +48,6 @@ async fn register_and_sign_in(svc: &TestServices, registered: &str, typed: &str)
             registration_request: started.request.clone(),
             claim_token: None,
             invite_code: None,
-            mailbox_proof: None,
         }))
         .await
         .unwrap_or_else(|e| panic!("registration start for {registered}: {e:?}"))

@@ -2,9 +2,9 @@
 //! New-account unit committed by the storage layer in one transaction.
 
 use super::{
-    Credential, EmailLabel, HistoryCommit, InviteId, PhoneLabel, Principal, PrincipalId,
-    PrincipalType, Profile, ProfileEmail, ProfileEmailId, ProfilePhone, ProfilePhoneId,
-    RegistrationSource, WebAuthnUserHandle,
+    Credential, EmailLabel, HistoryCommit, InviteId, PhoneLabel, PresentedInvite, Principal,
+    PrincipalId, PrincipalType, Profile, ProfileEmail, ProfileEmailId, ProfilePhone,
+    ProfilePhoneId, RegistrationSource, WebAuthnUserHandle,
 };
 use super::{EnrollmentMode, EnrollmentPolicy, SecurityPolicy};
 use crate::enrollment::{EnrollmentDecision, EnrollmentDenialReason, evaluate_enrollment};
@@ -55,21 +55,6 @@ pub struct EnrollmentGate {
     pub email: Option<String>,
     /// The invitation presented, for an invite-only policy.
     pub invite: Option<PresentedInvite>,
-    /// The invitation whose mailed link confirmed the account's address,
-    /// under any policy: that confirmation is used up in the account's
-    /// transaction, and a used or ended one refuses the registration.
-    pub mailbox_confirmed_by: Option<InviteId>,
-}
-
-/// How a registrant showed the invitation it registers by.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PresentedInvite {
-    /// By its bearer code, whoever holds it.
-    Code(String),
-    /// By being the holder it was delivered to, which the authority that
-    /// received it confirmed for this very registration. Its identifier
-    /// alone, which is no secret, never makes one of these.
-    ConfirmedHolder(InviteId),
 }
 
 impl EnrollmentGate {
@@ -349,12 +334,11 @@ impl NewRegistration {
         self
     }
 
-    /// The signup email was confirmed before the account is committed: a code,
-    /// or an invitation's proof, was delivered to it and returned at
-    /// `accepted_at`. The principal
-    /// and its contact are written verified at that time, which a later step
-    /// of the registration (its passkey) does not move. Only an email signup
-    /// has an address to confirm.
+    /// The signup email was confirmed before the account is committed: a code
+    /// was delivered to it and returned at `accepted_at`. The principal and
+    /// its contact are written verified at that time, which a later step of
+    /// the registration (its first factor) does not move. Only an email
+    /// signup has an address to confirm.
     pub fn with_confirmed_email(mut self, accepted_at: jiff::Timestamp) -> Result<Self> {
         let now = accepted_at;
         let Some(email) = self

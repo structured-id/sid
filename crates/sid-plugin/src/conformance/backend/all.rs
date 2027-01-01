@@ -271,7 +271,7 @@ macro_rules! __storage_conformance {
                 test_admission_records_its_source
                 test_invite_creator_and_redemptions
                 test_outside_identity_spends_its_invitation
-                test_mailed_link_confirms_one_account
+                test_addressed_invite_spent_by_its_addressee
                 test_enrollment_policy_stored_and_replaced
                 test_enrollment_policy_revision_counts_committed_changes
                 test_enrollment_policy_keeps_invite_range
@@ -521,7 +521,7 @@ macro_rules! __storage_shared_scenarios {
             test_password_reset_completes_once test_password_change_replaces_sessions
             test_password_reset_ends_and_fences_old_sign_ins
             test_scim_outbound_roundtrip
-            test_notification_preferences_roundtrip test_invite_single_use_under_concurrency
+            test_notification_preferences_roundtrip
             test_session_delete_by_profile test_session_get_nonexistent test_ensure_system_project
             test_cannot_delete_system_project test_oauth2_client_save_and_get
             test_oauth2_client_update test_oauth2_client_settings_roundtrip

@@ -43,7 +43,7 @@ fn make_test_invite() -> Invite {
         page: None,
         receiver: None,
         display: None,
-        mailbox_confirmed_at: None,
+        addressee: None,
         created_at: Timestamp::now(),
     }
 }
@@ -94,6 +94,67 @@ fn test_invite_revoke_overrides_expiry() {
     invite.expires_at = Some(Timestamp::now() + jiff::SignedDuration::from_hours(24));
     invite.revoke();
     assert_eq!(invite.status(), InviteStatus::Revoked);
+}
+
+/// An invite is used only by the way its addressee shows it: a code uses one
+/// addressed to nobody, and nothing else uses that one.
+/// Bug prevented: a forwarded link registering somebody the invitation was
+/// not sent to.
+#[test]
+fn an_invite_is_used_only_by_its_addressee() {
+    let id = InviteId::generate();
+    let addressees = [
+        None,
+        Some(InviteAddressee::Mailbox(vec![1])),
+        Some(InviteAddressee::LocalHolder),
+        Some(InviteAddressee::FederatedHolder),
+    ];
+    let admitted = |presented: PresentedInvite| {
+        addressees.clone().map(|addressee| {
+            let mut invite = make_test_invite();
+            invite.addressee = addressee;
+            invite.is_used_by(&presented)
+        })
+    };
+    assert_eq!(
+        admitted(PresentedInvite::Code("ABCD1234".into())),
+        [true, false, false, false]
+    );
+    assert_eq!(
+        admitted(PresentedInvite::ConfirmedMailbox(id)),
+        [false, true, false, false]
+    );
+    assert_eq!(
+        admitted(PresentedInvite::ConfirmedHolder(id)),
+        [false, false, false, true]
+    );
+}
+
+/// The two stored columns give back the addressee they were written from, and
+/// a pair no addressee writes is an error, never an invite addressed to
+/// nobody, which its bare code would use.
+#[test]
+fn an_addressee_is_read_from_its_columns_only() {
+    for addressee in [
+        InviteAddressee::Mailbox(vec![1, 2]),
+        InviteAddressee::LocalHolder,
+        InviteAddressee::FederatedHolder,
+    ] {
+        let read = InviteAddressee::from_columns(
+            Some(addressee.kind()),
+            addressee.sealed_mailbox().map(<[u8]>::to_vec),
+        );
+        assert_eq!(read.unwrap(), Some(addressee));
+    }
+    assert_eq!(InviteAddressee::from_columns(None, None).unwrap(), None);
+    for (kind, mailbox) in [
+        (Some("mailbox"), None),
+        (Some("local_holder"), Some(vec![1])),
+        (Some("somebody"), None),
+        (None, Some(vec![1])),
+    ] {
+        assert!(InviteAddressee::from_columns(kind, mailbox).is_err());
+    }
 }
 
 #[test]

@@ -14,10 +14,10 @@ use jiff::Timestamp;
 use sid_core::enrollment::EnrollmentDenialReason;
 use sid_core::models::{
     AuditEntry, BootstrapPolicy, CentralAdoption, CredentialId, EnrollmentGate, EnrollmentPolicy,
-    InstanceSecret, Invite, InviteConfig, InviteCreator, InviteDisplay, InviteFilter, InviteId,
-    InviteReceiver, InviteRedemption, MachineUserId, MutationContext, NewRegistration,
-    PresentedInvite, ProfileId, ReceivedInvitation, RegistrationSource, RegistrationSourceType,
-    RegistrationTarget, SourceRecording, UtmParams,
+    InstanceSecret, Invite, InviteAddressee, InviteConfig, InviteCreator, InviteDisplay,
+    InviteFilter, InviteId, InviteReceiver, InviteRedemption, MachineUserId, MutationContext,
+    NewRegistration, PresentedInvite, ProfileId, ReceivedInvitation, RegistrationSource,
+    RegistrationSourceType, RegistrationTarget, SourceRecording, UtmParams,
 };
 use sid_core::{Error as SidError, Result as SidResult};
 
@@ -38,7 +38,8 @@ const INVITE: &str = "i.id AS id, i.code AS code, i.created_by AS created_by,
     i.active AS active, i.page_url AS page_url, i.application_id AS application_id,
     i.page_registration AS page_registration,
     i.receiver_organization AS receiver_organization, i.receiver_site AS receiver_site,
-    i.mailbox_confirmed_at AS mailbox_confirmed_at, i.display_inviter AS display_inviter,
+    i.addressee AS addressee, i.addressee_mailbox AS addressee_mailbox,
+    i.display_inviter AS display_inviter,
     i.display_destination AS display_destination, i.created_at AS created_at";
 
 const SOURCE: &str = "s.profile_id AS profile_id, s.source_type AS source_type,
@@ -349,7 +350,10 @@ fn invite(row: &Row) -> SidResult<Invite> {
             get_opt_uuid(row, "receiver_organization")?,
             get_opt_uuid(row, "receiver_site")?,
         )?,
-        mailbox_confirmed_at: get_opt_time(row, "mailbox_confirmed_at")?,
+        addressee: InviteAddressee::from_columns(
+            get_opt_text(row, "addressee")?.as_deref(),
+            get_opt_bytes(row, "addressee_mailbox")?,
+        )?,
         created_at: get_time(row, "created_at")?,
     })
 }
@@ -363,9 +367,19 @@ fn invite_by_code(tx: &Statements<'_>, code: &str) -> SidResult<Option<Invite>> 
     rows.first().map(invite).transpose()
 }
 
-/// Spend one use of the invite `filter` (over `i`, with `$value`) selects
-/// while it is usable; the invite after the use, or `None` when it was not.
-fn spend(tx: &Statements<'_>, filter: &str, value: Value) -> SidResult<Option<Invite>> {
+/// Spend one use of the invite `presented` shows while it is usable and
+/// addressed to who shows it so, which never changes; the invite after the
+/// use, or `None` when it was not.
+fn spend(tx: &Statements<'_>, presented: &PresentedInvite) -> SidResult<Option<Invite>> {
+    let (filter, value) = match presented {
+        PresentedInvite::Code(code) => (
+            "i.code_key = $value",
+            Value::String(code.trim().to_uppercase()),
+        ),
+        PresentedInvite::ConfirmedMailbox(id) | PresentedInvite::ConfirmedHolder(id) => {
+            ("i.id = $value", uuid(id.as_uuid()))
+        }
+    };
     let rows = tx.run(
         &format!("MATCH (i:SidInvite) WHERE {filter} RETURN {INVITE}"),
         Params::default().with("value", value),
@@ -373,7 +387,7 @@ fn spend(tx: &Statements<'_>, filter: &str, value: Value) -> SidResult<Option<In
     let Some(stored) = rows.first().map(invite).transpose()? else {
         return Ok(None);
     };
-    if !stored.is_usable() {
+    if !stored.is_usable() || !stored.is_used_by(presented) {
         return Ok(None);
     }
     // Written at the read count: a use committed meanwhile conflicts.
@@ -387,30 +401,6 @@ fn spend(tx: &Statements<'_>, filter: &str, value: Value) -> SidResult<Option<In
             .with("count", Value::Int(i64::from(stored.use_count))),
     )?;
     used.first().map(invite).transpose()
-}
-
-/// Use up the mailbox confirmation of the invite `id` while the invite is
-/// usable; `false` when it was used before or the invite ended.
-fn use_mailbox_confirmation(tx: &Statements<'_>, id: InviteId) -> SidResult<bool> {
-    let rows = tx.run(
-        &format!("MATCH (i:SidInvite) WHERE i.id = $id RETURN {INVITE}"),
-        Params::default().with("id", uuid(id.as_uuid())),
-    )?;
-    let Some(stored) = rows.first().map(invite).transpose()? else {
-        return Ok(false);
-    };
-    if !stored.is_usable() || stored.mailbox_confirmed_at.is_some() {
-        return Ok(false);
-    }
-    // Both of two concurrent registrations write this property: one commits,
-    // the other conflicts, runs again and reads it used.
-    tx.run(
-        "MATCH (i:SidInvite) WHERE i.id = $id SET i.mailbox_confirmed_at = $now",
-        Params::default()
-            .with("id", uuid(id.as_uuid()))
-            .with("now", time(Timestamp::now())),
-    )?;
-    Ok(true)
 }
 
 /// Admit a self-registration in `tx`: decide it by the policy stored now
@@ -427,31 +417,10 @@ fn admit(
     let admission = gate
         .admit(held_enrollment_policy(tx)?)
         .map_err(SidError::RegistrationRestricted)?;
-    // Before the use below, which may be the invite's last.
-    if let Some(id) = gate.mailbox_confirmed_by {
-        if !use_mailbox_confirmation(tx, id)? {
-            return Err(SidError::RegistrationRestricted(
-                EnrollmentDenialReason::InviteInvalid,
-            ));
-        }
-        super::audit::append(
-            tx,
-            &format!("invite:{id}"),
-            crate::invite_mailbox_entry(registration, id),
-            Timestamp::now(),
-        )?;
-    }
     let Some(presented) = admission.invite else {
         return Ok((admission.source(given, None), None));
     };
-    let (filter, value) = match presented {
-        PresentedInvite::Code(code) => (
-            "i.code_key = $value",
-            Value::String(code.trim().to_uppercase()),
-        ),
-        PresentedInvite::ConfirmedHolder(id) => ("i.id = $value", uuid(id.as_uuid())),
-    };
-    let Some(spent) = spend(tx, filter, value)? else {
+    let Some(spent) = spend(tx, presented)? else {
         return Err(SidError::RegistrationRestricted(
             EnrollmentDenialReason::InviteInvalid,
         ));
@@ -974,7 +943,7 @@ impl CoordinodeBackend {
                         page_registration: $page_registration,
                         receiver_organization: $receiver_organization,
                         receiver_site: $receiver_site,
-                        mailbox_confirmed_at: $mailbox_confirmed_at,
+                        addressee: $addressee, addressee_mailbox: $addressee_mailbox,
                         display_inviter: $display_inviter,
                         display_destination: $display_destination,
                         created_at: $created_at})",
@@ -1016,7 +985,17 @@ impl CoordinodeBackend {
                             "receiver_site",
                             opt_uuid(i.receiver.as_ref().map(|r| &r.site)),
                         )
-                        .with("mailbox_confirmed_at", opt_time(i.mailbox_confirmed_at))
+                        .with(
+                            "addressee",
+                            opt_text(i.addressee.as_ref().map(InviteAddressee::kind)),
+                        )
+                        .with(
+                            "addressee_mailbox",
+                            i.addressee
+                                .as_ref()
+                                .and_then(InviteAddressee::sealed_mailbox)
+                                .map_or(Value::Null, |sealed| Value::Binary(sealed.to_vec())),
+                        )
                         .with(
                             "display_inviter",
                             opt_text(i.display.as_ref().map(|d| d.inviter_name.as_str())),
@@ -1132,22 +1111,6 @@ impl CoordinodeBackend {
                 offset,
                 limit,
             ))
-        })
-        .await
-    }
-
-    pub(super) async fn try_use_invite(
-        &self,
-        id: InviteId,
-        ctx: MutationContext,
-    ) -> SidResult<Option<Invite>> {
-        self.transaction(move |tx| {
-            // No use, nothing recorded.
-            let Some(used) = spend(tx, "i.id = $value", uuid(id.as_uuid()))? else {
-                return Ok(Decision::Abandon(None));
-            };
-            finalize(tx, &format!("invite:{id}"), ctx.clone())?;
-            Ok(Decision::Commit(Some(used)))
         })
         .await
     }

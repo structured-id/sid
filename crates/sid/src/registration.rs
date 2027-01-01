@@ -16,7 +16,6 @@ use sid_proto::sid::v1::{
     OpaqueZkppRegistrationStartResponse,
 };
 
-use crate::mailbox_proof::{ConfirmedMailbox, ProofError};
 use crate::password_operation::{Finish, OperationPurpose, PasswordOperations};
 use sid_core::Error as SidError;
 use sid_core::enrollment::{EnrollmentDecision, EnrollmentDenialReason, evaluate_enrollment};
@@ -24,7 +23,7 @@ use sid_core::models::event::{Event, event_types};
 use sid_core::models::principal::PrincipalType;
 use sid_core::models::{
     AuditEntry, Credential, CredentialId, EnrollmentMode, HistoryCommit, MutationContext,
-    NewRegistration, OperationCompletion, Profile, ProfileId, RegistrationTarget,
+    NewRegistration, OperationCompletion, PresentedInvite, Profile, ProfileId, RegistrationTarget,
 };
 use sid_plugin::crypto::StoredCredential;
 use sid_plugin::storage::StorageBackend;
@@ -54,14 +53,14 @@ pub enum PendingRegistration {
         /// nothing from the commit.
         #[serde(default)]
         presenter: Option<ProfileId>,
-        /// The invite code presented, spent with the account when the
+        /// The invite it registers by, spent with the account when the
         /// enrollment mode is invite-only.
-        #[serde(default)]
-        invite_code: Option<String>,
-        /// The confirmation of the address by a mailed invitation, used up
-        /// when the account commits.
-        #[serde(default)]
-        mailbox: Option<ConfirmedMailbox>,
+        invite: Option<PresentedInvite>,
+        /// The confirmed registration whose context alone finishes this one,
+        /// by the key of that context: its first password's operation. None
+        /// for a registration no address was confirmed for, and while it is
+        /// held by its context itself.
+        context: Option<String>,
     },
     /// The first sign-in factor of the account `profile_id`, assigned before
     /// and named by the host's verified enrollment context, never by the
@@ -84,13 +83,29 @@ pub enum PendingRegistration {
         principal_type: PrincipalType,
         #[serde(default)]
         value: String,
-        #[serde(default)]
-        invite_code: Option<String>,
+        invite: Option<PresentedInvite>,
         /// The start was admitted by an authority (the open instance claim,
         /// an assigned account's enrollment context) instead of the policy.
         #[serde(default)]
         by_authority: bool,
     },
+}
+
+impl PendingRegistration {
+    /// Whether it registers the address its invite was mailed to, which its
+    /// registrant confirms.
+    pub(crate) fn by_mailed_invite(&self) -> bool {
+        matches!(
+            self,
+            Self::NewAccount {
+                invite: Some(PresentedInvite::ConfirmedMailbox(_)),
+                ..
+            } | Self::ExistingAccount {
+                invite: Some(PresentedInvite::ConfirmedMailbox(_)),
+                ..
+            }
+        )
+    }
 }
 
 /// Why a registration is refused or failed.
@@ -100,7 +115,7 @@ pub enum RegistrationError {
     #[error("registration is not enabled")]
     NotEnabled,
     /// Self-registration needs `requirement` first (`instance_claim`,
-    /// `admin_only`, `invite`, `email`, `email_domain`).
+    /// `admin_only`, `invite`, `email`, `email_domain`, [`VERIFIED_EMAIL`]).
     #[error("registration needs {0}")]
     Restricted(&'static str),
     /// The identifier of this kind is already registered.
@@ -136,6 +151,10 @@ fn internal(operation: &'static str, cause: impl std::fmt::Display) -> Registrat
     RegistrationError::Internal
 }
 
+/// The requirement of a registration with the address its invite was mailed
+/// to: the registrant confirms that address first.
+const VERIFIED_EMAIL: &str = "verified_email";
+
 /// The requirement a refusal names for `reason`; an invalid invite asks for a
 /// (valid) invite, as a missing one does.
 fn requirement(reason: &EnrollmentDenialReason) -> &'static str {
@@ -163,21 +182,33 @@ struct Commit {
     history: Option<HistoryCommit>,
     /// The first passkey of a registration whose address was confirmed.
     first_passkey: Option<FirstPasskey>,
+    /// When the address of a registration with a first password was
+    /// confirmed, if it was.
+    confirmed_at: Option<jiff::Timestamp>,
     /// The result a retry of the installing operation gets.
     completion: Option<OperationCompletion>,
     /// The registration context the commit spends.
     consumption: Option<sid_core::models::CeremonyConsumption>,
 }
 
-/// What admits an assigned account's first-password finish.
+/// What admits the first-password finish of a registration its context
+/// continues.
 #[derive(Debug)]
-pub enum AssignedFinish {
+pub enum ContextFinish {
     /// The live enrollment context the caller verified, spent by the commit,
     /// and the account it enrolls: it finishes only that account's
     /// registration.
-    Context {
+    Enrollment {
         consumption: sid_core::models::CeremonyConsumption,
         account: ProfileId,
+    },
+    /// The live context of a registration whose address was confirmed at
+    /// `confirmed_at`, spent by the commit, and its key: it finishes only an
+    /// operation started in it.
+    Confirmed {
+        consumption: sid_core::models::CeremonyConsumption,
+        context: String,
+        confirmed_at: jiff::Timestamp,
     },
     /// No live context (spent by the committed finish, or ended): only that
     /// finish's recorded answer is given.
@@ -186,19 +217,27 @@ pub enum AssignedFinish {
 
 /// Whether a finish under `admission` may take the operation of `pending`:
 /// a new account or a held identifier's decoy only by an ordinary finish,
-/// an assigned account's first factor only with a live enrollment context
-/// for that very account. Without a context only a committed finish's
-/// record is answered, before this is asked.
+/// one started in a confirmed registration's context only with that context
+/// alive, an assigned account's first factor only with a live enrollment
+/// context for that very account. Without a context only a committed
+/// finish's record is answered, before this is asked.
 fn admitted(
     pending: &PendingRegistration,
-    admission: Option<&AssignedFinish>,
+    admission: Option<&ContextFinish>,
 ) -> Result<(), RegistrationError> {
     match (pending, admission) {
-        (PendingRegistration::NewAccount { .. }, None)
+        (PendingRegistration::NewAccount { context: None, .. }, None)
         | (PendingRegistration::ExistingAccount { .. }, _) => Ok(()),
         (
+            PendingRegistration::NewAccount {
+                context: Some(started),
+                ..
+            },
+            Some(ContextFinish::Confirmed { context, .. }),
+        ) if started == context => Ok(()),
+        (
             PendingRegistration::AssignedAccount { profile_id, .. },
-            Some(AssignedFinish::Context { account, .. }),
+            Some(ContextFinish::Enrollment { account, .. }),
         ) if profile_id == account => Ok(()),
         _ => Err(RegistrationError::ContextEnded),
     }
@@ -309,7 +348,9 @@ impl Registration {
     /// self-registration switched on when `enabled`. Admission is decided
     /// before anything about the identifier is looked up, so a closed policy
     /// tells nobody which accounts exist; a held identifier's start is
-    /// answered like a new one but can never be committed to.
+    /// answered like a new one but can never be committed to. The code of an
+    /// invite mailed to `principal` needs the address confirmed first
+    /// ([`Self::begin_confirming`]), whoever presents it.
     pub async fn begin(
         &self,
         principal: &str,
@@ -317,7 +358,22 @@ impl Registration {
         invite_code: Option<&str>,
         enabled: bool,
     ) -> Result<PendingRegistration, RegistrationError> {
-        self.begin_as(principal, claim_token, invite_code, enabled, None)
+        self.begin_as(principal, claim_token, invite_code, enabled, None, false)
+            .await
+    }
+
+    /// [`Self::begin`] for a caller that commits the registration only after
+    /// the registrant confirmed the address `principal` for it: that
+    /// confirmation, and no code, makes them the addressee of an invite
+    /// mailed there.
+    pub(crate) async fn begin_confirming(
+        &self,
+        principal: &str,
+        claim_token: Option<&str>,
+        invite_code: Option<&str>,
+        enabled: bool,
+    ) -> Result<PendingRegistration, RegistrationError> {
+        self.begin_as(principal, claim_token, invite_code, enabled, None, true)
             .await
     }
 
@@ -331,8 +387,15 @@ impl Registration {
         claim_token: &str,
         presenter: ProfileId,
     ) -> Result<PendingRegistration, RegistrationError> {
-        self.begin_as(principal, Some(claim_token), None, false, Some(presenter))
-            .await
+        self.begin_as(
+            principal,
+            Some(claim_token),
+            None,
+            false,
+            Some(presenter),
+            false,
+        )
+        .await
     }
 
     /// Decide what the first sign-in factor of the assigned account
@@ -353,7 +416,7 @@ impl Registration {
             return Ok(PendingRegistration::ExistingAccount {
                 principal_type,
                 value: handle.normalized,
-                invite_code: None,
+                invite: None,
                 by_authority: true,
             });
         }
@@ -391,20 +454,35 @@ impl Registration {
         invite_code: Option<&str>,
         enabled: bool,
         presenter: Option<ProfileId>,
+        confirming: bool,
     ) -> Result<PendingRegistration, RegistrationError> {
         let invite_code = invite_code.map(str::trim).filter(|c| !c.is_empty());
         let handle = normalize_principal(principal)
             .map_err(|e| RegistrationError::InvalidIdentifier(e.to_string()))?;
         let principal_type = handle.principal_type.to_principal_type();
-        let instance_claim = self
-            .admit(
-                principal_type,
-                &handle.normalized,
-                claim_token,
-                invite_code,
-                enabled,
-            )
-            .await?;
+        let instance_claim = self.claim(claim_token).await?;
+        // The claim token alone admits its registration, whatever the mode.
+        let invite = if instance_claim.is_some() {
+            None
+        } else {
+            let mode = self
+                .admitted_by_policy(
+                    principal_type,
+                    &handle.normalized,
+                    invite_code.is_some(),
+                    enabled,
+                )
+                .await?;
+            let invite = match invite_code {
+                Some(code) => Some(
+                    self.presented(code, handle.email.as_ref(), confirming)
+                        .await?,
+                ),
+                None => None,
+            };
+            self.require_usable(mode, invite.as_ref()).await?;
+            invite
+        };
         // The presenter's entry is the claim's and nothing else's.
         if presenter.is_some() && instance_claim.is_none() {
             return Err(RegistrationError::Restricted("instance_claim"));
@@ -421,7 +499,7 @@ impl Registration {
             return Ok(PendingRegistration::ExistingAccount {
                 principal_type,
                 value: handle.normalized,
-                invite_code: invite_code.map(str::to_string),
+                invite,
                 by_authority: instance_claim.is_some(),
             });
         }
@@ -432,43 +510,45 @@ impl Registration {
             email: handle.email,
             instance_claim,
             presenter,
-            invite_code: invite_code.map(str::to_string),
-            mailbox: None,
+            invite,
+            context: None,
         })
     }
 
-    /// Confirm the address of `pending` with `proof`, which the link of a
-    /// mailed invitation carried; whether it did. Only a new account an
-    /// ordinary registration creates for that very address is confirmed: the
-    /// claim of an installation admits its account by itself.
-    pub async fn confirm_mailbox(
+    /// What the invite `code` is presented as by a registrant with the
+    /// address `email`. The code of a usable invite mailed to that address
+    /// is not enough, whoever holds it: the registrant is its addressee once
+    /// they confirmed the address for this registration, which a
+    /// `confirming` caller sees to and any other is refused without.
+    async fn presented(
         &self,
-        pending: &mut PendingRegistration,
-        proof: &str,
-    ) -> Result<bool, RegistrationError> {
-        let PendingRegistration::NewAccount {
-            email: Some(email),
-            instance_claim: None,
-            invite_code,
-            mailbox,
-            ..
-        } = pending
-        else {
-            return Ok(false);
+        code: &str,
+        email: Option<&sid_authn::email::EmailHandle>,
+        confirming: bool,
+    ) -> Result<PresentedInvite, RegistrationError> {
+        let by_code = || PresentedInvite::Code(code.to_owned());
+        let Some(email) = email else {
+            return Ok(by_code());
         };
-        *mailbox = crate::mailbox_proof::confirmed(
-            self.storage.as_ref(),
-            self.keys.as_ref(),
-            proof,
-            email,
-            invite_code.as_deref(),
-        )
-        .await
-        .map_err(|e| match e {
-            ProofError::Keys(e) => internal("open a mailbox proof", e),
-            ProofError::Store(e) => RegistrationError::Store(e),
-        })?;
-        Ok(mailbox.is_some())
+        let Some(invite) = self
+            .storage
+            .get_invite_by_code(code)
+            .await?
+            .filter(|invite| invite.is_usable())
+        else {
+            return Ok(by_code());
+        };
+        let mailbox = crate::invited_mailbox::of(self.keys.as_ref(), &invite)
+            .await
+            .map_err(|e| internal("open an invitation's address", e))?;
+        if !mailbox.is_some_and(|mailbox| crate::invited_mailbox::same(&mailbox, email)) {
+            return Ok(by_code());
+        }
+        if confirming {
+            Ok(PresentedInvite::ConfirmedMailbox(invite.id))
+        } else {
+            Err(RegistrationError::Restricted(VERIFIED_EMAIL))
+        }
     }
 
     /// Decide again whether `pending`, admitted when it started, may still
@@ -490,8 +570,7 @@ impl Registration {
             principal_type,
             value,
             instance_claim,
-            invite_code,
-            mailbox,
+            invite,
             ..
         } = pending
         else {
@@ -507,21 +586,7 @@ impl Registration {
                 Err(RegistrationError::Restricted("instance_claim"))
             };
         }
-        // Another account may have used the confirmation, or the invitation
-        // ended: told before a passkey is created for nothing.
-        if let Some(mailbox) = mailbox {
-            let stands = self
-                .storage
-                .get_invite(mailbox.invite)
-                .await?
-                .is_some_and(|invite| crate::mailbox_proof::may_confirm(&invite));
-            if !stands {
-                return Err(RegistrationError::Restricted(requirement(
-                    &EnrollmentDenialReason::InviteInvalid,
-                )));
-            }
-        }
-        self.admitted_by_enrollment(*principal_type, value, invite_code.as_deref(), enabled)
+        self.admitted_by_enrollment(*principal_type, value, invite.as_ref(), enabled)
             .await
     }
 
@@ -545,6 +610,7 @@ impl Registration {
             Commit {
                 history: None,
                 first_passkey: Some(first),
+                confirmed_at: None,
                 completion: Some(completion),
                 consumption: Some(consumption),
             },
@@ -573,6 +639,7 @@ impl Registration {
             Commit {
                 history,
                 first_passkey: None,
+                confirmed_at: None,
                 completion,
                 consumption: None,
             },
@@ -639,6 +706,7 @@ impl Registration {
         let Commit {
             history,
             first_passkey,
+            confirmed_at,
             completion,
             consumption,
         } = commit;
@@ -649,8 +717,8 @@ impl Registration {
             email,
             instance_claim,
             presenter,
-            invite_code,
-            mailbox,
+            invite,
+            context: _,
         } = pending
         else {
             return Err(self.refuse_held(&pending, enabled).await);
@@ -682,8 +750,8 @@ impl Registration {
             registration =
                 registration.with_source(sid_core::models::RegistrationSource::self_signup(None));
         }
-        // A passwordless registration confirmed its address before its
-        // passkey: the account signs in with both from its first commit.
+        // An address confirmed before the first factor: the account signs in
+        // with both from its first commit.
         if let Some(FirstPasskey {
             user_handle,
             confirmed_at,
@@ -693,9 +761,9 @@ impl Registration {
                 .with_confirmed_email(confirmed_at)
                 .map_err(|e| RegistrationError::InvalidIdentifier(e.to_string()))?
                 .with_webauthn_user_handle(user_handle.rp_id, user_handle.handle);
-        } else if let Some(mailbox) = &mailbox {
+        } else if let Some(confirmed_at) = confirmed_at {
             registration = registration
-                .with_confirmed_email(mailbox.at)
+                .with_confirmed_email(confirmed_at)
                 .map_err(|e| RegistrationError::InvalidIdentifier(e.to_string()))?;
         }
         // The claim registration is admitted by its token whatever the mode;
@@ -707,8 +775,7 @@ impl Registration {
             }
             registration = registration.admitted_by(sid_core::models::EnrollmentGate {
                 email: matches!(principal_type, PrincipalType::Email).then(|| value.clone()),
-                invite: invite_code.map(sid_core::models::PresentedInvite::Code),
-                mailbox_confirmed_by: mailbox.map(|mailbox| mailbox.invite),
+                invite,
             });
         }
         if let Some(history) = history {
@@ -778,6 +845,8 @@ impl Registration {
         let Commit {
             history,
             first_passkey,
+            // An enrollment context confirms no address.
+            confirmed_at: _,
             completion,
             consumption,
         } = commit;
@@ -829,9 +898,7 @@ impl Registration {
     /// Start a registration of `principal` through `operations`: the
     /// operation is prepared for the new account (or as a decoy for a held
     /// identifier) and the client's OPAQUE request answered under the new
-    /// password's own OPRF key. The proof arrives at the finish. A
-    /// `mailbox_proof` that confirms nothing leaves the address unconfirmed
-    /// and the registration an ordinary one.
+    /// password's own OPRF key. The proof arrives at the finish.
     #[allow(clippy::too_many_arguments)]
     pub async fn start(
         &self,
@@ -840,16 +907,12 @@ impl Registration {
         principal: &str,
         claim_token: Option<&str>,
         invite_code: Option<&str>,
-        mailbox_proof: Option<&str>,
         registration_request: Vec<u8>,
         enabled: bool,
     ) -> Result<OpaqueZkppRegistrationStartResponse, RegistrationError> {
-        let mut pending = self
+        let pending = self
             .begin(principal, claim_token, invite_code, enabled)
             .await?;
-        if let Some(proof) = mailbox_proof {
-            self.confirm_mailbox(&mut pending, proof).await?;
-        }
         self.start_pending(operations, zkpp, principal, pending, registration_request)
             .await
     }
@@ -873,7 +936,7 @@ impl Registration {
 
     /// [`Self::start`] for the first password of the assigned account
     /// `account` its caller's verified enrollment context names
-    /// ([`Self::begin_assigned`]), finished by [`Self::finish_assigned`].
+    /// ([`Self::begin_assigned`]), finished by [`Self::finish_in_context`].
     pub async fn start_assigned(
         &self,
         operations: &PasswordOperations,
@@ -883,6 +946,40 @@ impl Registration {
         registration_request: Vec<u8>,
     ) -> Result<OpaqueZkppRegistrationStartResponse, RegistrationError> {
         let pending = self.begin_assigned(principal, account).await?;
+        self.start_pending(operations, zkpp, principal, pending, registration_request)
+            .await
+    }
+
+    /// [`Self::start`] for the first password of `pending`, whose address
+    /// `principal` was confirmed in the context with the key `context`,
+    /// finished by [`Self::finish_in_context`] with that context alone. Each
+    /// start reserves an account of its own: a password history is prepared
+    /// once for a new account, and a registrant may start again.
+    pub(crate) async fn start_confirmed(
+        &self,
+        operations: &PasswordOperations,
+        zkpp: &ZkppOpaqueServer,
+        principal: &str,
+        mut pending: PendingRegistration,
+        context: String,
+        registration_request: Vec<u8>,
+    ) -> Result<OpaqueZkppRegistrationStartResponse, RegistrationError> {
+        let PendingRegistration::NewAccount {
+            profile_id,
+            instance_claim,
+            context: started_in,
+            ..
+        } = &mut pending
+        else {
+            return Err(internal(
+                "start a confirmed registration",
+                "a confirmed registration is a new account",
+            ));
+        };
+        *started_in = Some(context);
+        if instance_claim.is_none() {
+            *profile_id = ProfileId::generate();
+        }
         self.start_pending(operations, zkpp, principal, pending, registration_request)
             .await
     }
@@ -957,19 +1054,20 @@ impl Registration {
         }
     }
 
-    /// [`Self::finish`] for an assigned account's first password, admitted
-    /// as `admission` says: by the enrollment context its caller verified,
-    /// which the commit spends with the factor, so one context enrolls one
-    /// factor; or, once that context is spent, only as a repeat of the
-    /// committed finish. A repeat gets the answer it recorded; any other
-    /// operation is refused with nothing written.
-    pub async fn finish_assigned(
+    /// [`Self::finish`] for a first password its context continues, admitted
+    /// as `admission` says: by the context its caller verified, which the
+    /// commit spends with the factor, so one context enrolls one factor; or,
+    /// once that context is spent, only as a repeat of the committed finish.
+    /// A repeat gets the answer it recorded; any other operation is refused
+    /// with nothing written.
+    pub async fn finish_in_context(
         &self,
         operations: &PasswordOperations,
         zkpp: Arc<ZkppOpaqueServer>,
         request: OpaqueZkppRegistrationFinishRequest,
         history_max_age_days: u32,
-        admission: AssignedFinish,
+        enabled: bool,
+        admission: ContextFinish,
     ) -> Result<OpaqueZkppRegistrationFinishResponse, RegistrationError> {
         match self
             .prepare_finish_with(
@@ -977,7 +1075,7 @@ impl Registration {
                 zkpp,
                 request,
                 history_max_age_days,
-                false,
+                enabled,
                 Some(admission),
             )
             .await?
@@ -1017,10 +1115,9 @@ impl Registration {
         .await
     }
 
-    /// [`Self::prepare_finish`] under an assigned account's `admission`: its
-    /// first factor is finished only with the enrollment context that admits
-    /// it, and only it is finished with one; without that context only its
-    /// committed result is answered.
+    /// [`Self::prepare_finish`] under the `admission` of a context: what was
+    /// started in one is finished only with it, and nothing else is;
+    /// without the context only its committed result is answered.
     async fn prepare_finish_with(
         &self,
         operations: &PasswordOperations,
@@ -1028,7 +1125,7 @@ impl Registration {
         request: OpaqueZkppRegistrationFinishRequest,
         history_max_age_days: u32,
         enabled: bool,
-        admission: Option<AssignedFinish>,
+        admission: Option<ContextFinish>,
     ) -> Result<PreparedFinish, RegistrationError> {
         let id = sid_authn::password_operation::operation_id(request.operation_id.as_ref())?;
         let done = match operations
@@ -1061,12 +1158,20 @@ impl Registration {
             return Err(PasswordOperationError::NotPending.into());
         };
         let pending = pending.clone();
-        let (profile_id, context) = match (&pending, admission) {
-            (PendingRegistration::NewAccount { profile_id, .. }, None) => (*profile_id, None),
+        let (profile_id, context, confirmed_at) = match (&pending, admission) {
+            (PendingRegistration::NewAccount { profile_id, .. }, None) => (*profile_id, None, None),
+            (
+                PendingRegistration::NewAccount { profile_id, .. },
+                Some(ContextFinish::Confirmed {
+                    consumption,
+                    confirmed_at,
+                    ..
+                }),
+            ) => (*profile_id, Some(consumption), Some(confirmed_at)),
             (
                 PendingRegistration::AssignedAccount { profile_id, .. },
-                Some(AssignedFinish::Context { consumption, .. }),
-            ) => (*profile_id, Some(consumption)),
+                Some(ContextFinish::Enrollment { consumption, .. }),
+            ) => (*profile_id, Some(consumption), None),
             (PendingRegistration::ExistingAccount { .. }, _) => {
                 return Err(self.refuse_held(&pending, enabled).await);
             }
@@ -1090,6 +1195,7 @@ impl Registration {
                 Commit {
                     history,
                     first_passkey: None,
+                    confirmed_at,
                     completion: Some(completion),
                     consumption: context,
                 },
@@ -1114,7 +1220,7 @@ impl Registration {
         let PendingRegistration::ExistingAccount {
             principal_type,
             value,
-            invite_code,
+            invite,
             by_authority,
         } = pending
         else {
@@ -1122,7 +1228,7 @@ impl Registration {
         };
         if !by_authority
             && let Err(refused) = self
-                .admitted_by_enrollment(*principal_type, value, invite_code.as_deref(), enabled)
+                .admitted_by_enrollment(*principal_type, value, invite.as_ref(), enabled)
                 .await
         {
             return refused;
@@ -1130,19 +1236,12 @@ impl Registration {
         RegistrationError::AlreadyRegistered(*principal_type)
     }
 
-    /// Gate a new self-registration. While the installation has no
-    /// administrator, the only registration accepted is one presenting the
-    /// instance claim token, whatever the mode; it returns the sealed claim
-    /// to consume with the account. Otherwise the registration switch and
-    /// the enrollment policy decide.
-    async fn admit(
-        &self,
-        principal_type: PrincipalType,
-        value: &str,
-        claim_token: Option<&str>,
-        invite_code: Option<&str>,
-        enabled: bool,
-    ) -> Result<Option<Vec<u8>>, RegistrationError> {
+    /// The sealed instance claim a new self-registration consumes with its
+    /// account. While the installation has no administrator, the only
+    /// registration accepted is one presenting the claim token, whatever the
+    /// mode; `None` leaves the decision to the registration switch and the
+    /// enrollment policy.
+    async fn claim(&self, claim_token: Option<&str>) -> Result<Option<Vec<u8>>, RegistrationError> {
         use sid_authn::admin_claim::{self, ClaimError};
         if admin_claim::is_open(self.storage.as_ref())
             .await
@@ -1171,8 +1270,6 @@ impl Registration {
                 Err(e) => return Err(internal("verify instance claim", e)),
             }
         }
-        self.admitted_by_enrollment(principal_type, value, invite_code, enabled)
-            .await?;
         Ok(None)
     }
 
@@ -1184,34 +1281,61 @@ impl Registration {
         &self,
         principal_type: PrincipalType,
         value: &str,
-        invite_code: Option<&str>,
+        invite: Option<&PresentedInvite>,
         enabled: bool,
     ) -> Result<(), RegistrationError> {
+        let mode = self
+            .admitted_by_policy(principal_type, value, invite.is_some(), enabled)
+            .await?;
+        self.require_usable(mode, invite).await
+    }
+
+    /// The enrollment mode in force, when the registration switch and the
+    /// policy admit a registration of `value` that presents an invite as
+    /// `invited` says; whether that invite is usable is asked apart.
+    async fn admitted_by_policy(
+        &self,
+        principal_type: PrincipalType,
+        value: &str,
+        invited: bool,
+        enabled: bool,
+    ) -> Result<EnrollmentMode, RegistrationError> {
         if !enabled {
             return Err(RegistrationError::NotEnabled);
         }
         let policy = crate::enrollment::stored_or_default(self.storage.as_ref()).await?;
         let email = matches!(principal_type, PrincipalType::Email).then_some(value);
-        if let EnrollmentDecision::Deny(reason) =
-            evaluate_enrollment(&policy, email, invite_code.is_some())
-        {
-            return Err(RegistrationError::Restricted(requirement(&reason)));
-        }
-        if policy.mode == EnrollmentMode::InviteOnly
-            && let Some(code) = invite_code
-        {
-            let usable = self
-                .storage
-                .get_invite_by_code(code)
-                .await?
-                .is_some_and(|invite| invite.is_usable());
-            if !usable {
-                return Err(RegistrationError::Restricted(requirement(
-                    &EnrollmentDenialReason::InviteInvalid,
-                )));
+        match evaluate_enrollment(&policy, email, invited) {
+            EnrollmentDecision::Allow => Ok(policy.mode),
+            EnrollmentDecision::Deny(reason) => {
+                Err(RegistrationError::Restricted(requirement(&reason)))
             }
         }
-        Ok(())
+    }
+
+    /// Refuse an `invite` that showing it so cannot use now, where `mode`
+    /// spends one.
+    async fn require_usable(
+        &self,
+        mode: EnrollmentMode,
+        invite: Option<&PresentedInvite>,
+    ) -> Result<(), RegistrationError> {
+        let Some(presented) = invite.filter(|_| mode == EnrollmentMode::InviteOnly) else {
+            return Ok(());
+        };
+        let stored = match presented {
+            PresentedInvite::Code(code) => self.storage.get_invite_by_code(code).await?,
+            PresentedInvite::ConfirmedMailbox(id) | PresentedInvite::ConfirmedHolder(id) => {
+                self.storage.get_invite(*id).await?
+            }
+        };
+        if stored.is_some_and(|invite| invite.is_usable() && invite.is_used_by(presented)) {
+            Ok(())
+        } else {
+            Err(RegistrationError::Restricted(requirement(
+                &EnrollmentDenialReason::InviteInvalid,
+            )))
+        }
     }
 
     /// Refuse to create an account for an upstream sign-in this installation
