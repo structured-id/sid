@@ -3161,16 +3161,116 @@ async fn test_audit_insert_lands_in_partition() {
             .await
             .unwrap();
 
-    // Should be in a monthly partition like 'audit_records_2026_03', not 'audit_records_default'.
-    assert!(
-        partition.0.starts_with("audit_records_2026_"),
-        "Record should be in monthly partition, got: {}",
-        partition.0
-    );
-    assert_ne!(
-        partition.0, "audit_records_default",
-        "Record should NOT be in default partition"
-    );
+    // The partition of the month the record was written in, not the default one.
+    assert_eq!(partition.0, now.strftime("audit_records_%Y_%m").to_string());
+}
+
+/// A new installation holds the partitions of the month it is created in and
+/// of the next one before its maintenance first runs. Bug prevented: a schema
+/// listing fixed months sends the first records of a later year to the
+/// default partition.
+#[tokio::test]
+async fn test_a_new_schema_has_this_and_next_months_audit_partitions() {
+    let created_in = jiff::Timestamp::now();
+    let (own, own_schema) = schema_installation("partition_new").await;
+    let outcome = tokio::spawn({
+        let (own, own_schema) = (own.clone(), own_schema.clone());
+        async move {
+            let this = created_in.to_zoned_datetime(jiff::tz::TimeZone::UTC).date();
+            let next = this.first_of_month() + jiff::Span::new().months(1);
+            for month in [this, next] {
+                let partition = month.strftime("audit_records_%Y_%m");
+                let held: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                    "SELECT to_regclass('\"{own_schema}\".{partition}') IS NOT NULL"
+                )))
+                .fetch_one(own.pool())
+                .await
+                .unwrap();
+                assert!(held, "no {partition} in a new schema");
+            }
+        }
+    })
+    .await;
+    drop_schema_installation(&own, &own_schema, outcome).await;
+}
+
+/// A month whose records were written before its partition existed gets the
+/// partition: its records move there unchanged, another month's stay where
+/// they are, and every record remains append-only. Bug prevented: PostgreSQL
+/// refuses a partition whose rows the default one holds, so the month could
+/// never be prepared, removed by retention or imported.
+#[tokio::test]
+async fn test_audit_partition_takes_its_records_from_the_default_one() {
+    let (own, own_schema) = schema_installation("partition_parked").await;
+    let outcome = tokio::spawn({
+        let own = own.clone();
+        async move {
+            let pool = own.pool();
+            let write = async |at: &str| {
+                let id = uuid::Uuid::now_v7().to_string();
+                sqlx::query(
+                    "INSERT INTO audit_records (id, timestamp, chain_id, sequence, actor_id,
+                     actor_type, action, resource, outcome, prev_hash, hash)
+                     VALUES ($1, $2::text::timestamptz, $1, 1, 'system', 'system',
+                             'test.parked', 'test-resource', 'success', $3, $4)",
+                )
+                .bind(&id)
+                .bind(at)
+                .bind(AuditDigest::GENESIS.as_bytes().as_slice())
+                .bind([1u8; 32].as_slice())
+                .execute(pool)
+                .await
+                .unwrap();
+                id
+            };
+            let stored = async |id: &str| -> (String, String) {
+                sqlx::query_as(
+                    "SELECT tableoid::regclass::text, to_jsonb(r)::text
+                     FROM audit_records r WHERE id = $1",
+                )
+                .bind(id)
+                .fetch_one(pool)
+                .await
+                .unwrap()
+            };
+            let first = write("2002-03-01T00:00:00Z").await;
+            let last = write("2002-03-31T23:59:59.999999Z").await;
+            let other = write("2002-04-01T00:00:00Z").await;
+            let before = (stored(&first).await, stored(&last).await);
+            assert_eq!(before.0.0, "audit_records_default");
+
+            let month = jiff::civil::date(2002, 3, 1);
+            assert!(own.ensure_audit_partition(month).await.unwrap());
+            assert!(!own.ensure_audit_partition(month).await.unwrap());
+
+            for (id, (_, content)) in [(&first, before.0), (&last, before.1)] {
+                assert_eq!(
+                    stored(id).await,
+                    ("audit_records_2002_03".to_owned(), content)
+                );
+            }
+            assert_eq!(stored(&other).await.0, "audit_records_default");
+            // The default partition still takes a month with no partition.
+            let later = write("2002-05-10T00:00:00Z").await;
+            assert_eq!(stored(&later).await.0, "audit_records_default");
+            for id in [&first, &other, &later] {
+                for change in [
+                    "UPDATE audit_records SET action = 'changed' WHERE id = $1",
+                    "DELETE FROM audit_records WHERE id = $1",
+                ] {
+                    let refused = sqlx::query(change).bind(id).execute(pool).await;
+                    assert!(
+                        refused
+                            .as_ref()
+                            .is_err_and(|e| e.to_string().contains("append-only")),
+                        "{change}: {refused:?}"
+                    );
+                }
+            }
+        }
+    })
+    .await;
+    drop_schema_installation(&own, &own_schema, outcome).await;
 }
 
 /// Replicas that run partition maintenance at the same moment all succeed and
@@ -3210,13 +3310,13 @@ async fn test_audit_create_partition_function() {
     let backend = setup().await;
     let pool = backend.pool();
 
-    // Ensure partition doesn't exist from prior test runs.
-    let _ = sqlx::query("DROP TABLE IF EXISTS audit_records_2027_01")
+    // A month no other test writes to, left by an earlier run of this one.
+    let _ = sqlx::query("DROP TABLE IF EXISTS audit_records_1998_03")
         .execute(pool)
         .await;
 
-    // Call create_audit_partition for 2027-01 (doesn't exist yet).
-    let result: (String,) = sqlx::query_as("SELECT create_audit_partition(2027, 1)")
+    // Call create_audit_partition for a month without a partition.
+    let result: (String,) = sqlx::query_as("SELECT create_audit_partition(1998, 3)")
         .fetch_one(pool)
         .await
         .unwrap();
@@ -3227,7 +3327,7 @@ async fn test_audit_create_partition_function() {
     );
 
     // Calling again should return "already exists".
-    let result2: (String,) = sqlx::query_as("SELECT create_audit_partition(2027, 1)")
+    let result2: (String,) = sqlx::query_as("SELECT create_audit_partition(1998, 3)")
         .fetch_one(pool)
         .await
         .unwrap();
@@ -3242,10 +3342,10 @@ async fn test_audit_create_partition_function() {
     sqlx::query(
         "INSERT INTO audit_records (id, timestamp, chain_id, sequence, actor_id, actor_type,
          action, resource, outcome, prev_hash, hash)
-         VALUES ($1, '2027-01-15'::timestamptz, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+         VALUES ($1, '1998-03-15'::timestamptz, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
     )
     .bind(&record_id)
-    .bind("profile:test_2027")
+    .bind("profile:test_1998")
     .bind(1i64)
     .bind("system")
     .bind("system")
@@ -3264,7 +3364,7 @@ async fn test_audit_create_partition_function() {
             .fetch_one(pool)
             .await
             .unwrap();
-    assert_eq!(partition.0, "audit_records_2027_01");
+    assert_eq!(partition.0, "audit_records_1998_03");
 }
 
 #[tokio::test]

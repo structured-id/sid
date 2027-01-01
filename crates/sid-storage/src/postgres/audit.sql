@@ -21,18 +21,24 @@ BEGIN
 END;
 $$;
 
+-- The partition of a month (UTC) in the current schema, created when missing.
+-- Records of the month written before it existed are in the default partition,
+-- and PostgreSQL refuses a partition whose rows the default one holds: they
+-- are moved. A detached partition has no append-only triggers, attaching it
+-- again restores them, and no other transaction sees the steps between.
 CREATE OR REPLACE FUNCTION create_audit_partition(year integer, month integer) RETURNS text
     LANGUAGE plpgsql
     AS $$
 DECLARE
     partition_name TEXT;
-    start_date DATE;
-    end_date DATE;
+    start_date TIMESTAMPTZ;
+    end_date TIMESTAMPTZ;
+    create_partition TEXT;
 BEGIN
     partition_name := format('audit_records_%s_%s',
         year, lpad(month::TEXT, 2, '0'));
-    start_date := make_date(year, month, 1);
-    end_date := start_date + INTERVAL '1 month';
+    start_date := make_date(year, month, 1)::TIMESTAMP AT TIME ZONE 'UTC';
+    end_date := (make_date(year, month, 1) + INTERVAL '1 month') AT TIME ZONE 'UTC';
 
     PERFORM pg_advisory_xact_lock(
         hashtextextended(current_schema() || '.' || partition_name, 0));
@@ -41,11 +47,28 @@ BEGIN
         RETURN partition_name || ' (already exists)';
     END IF;
 
-    EXECUTE format(
+    create_partition := format(
         'CREATE TABLE %I.%I PARTITION OF %I.audit_records
          FOR VALUES FROM (%L) TO (%L)',
         current_schema(), partition_name, current_schema(), start_date, end_date
     );
+    BEGIN
+        EXECUTE create_partition;
+    EXCEPTION WHEN check_violation THEN
+        EXECUTE format(
+            'ALTER TABLE %I.audit_records DETACH PARTITION %I.audit_records_default',
+            current_schema(), current_schema());
+        EXECUTE create_partition;
+        EXECUTE format(
+            'WITH moved AS (
+                 DELETE FROM %I.audit_records_default
+                 WHERE "timestamp" >= %L AND "timestamp" < %L RETURNING *)
+             INSERT INTO %I.%I SELECT * FROM moved',
+            current_schema(), start_date, end_date, current_schema(), partition_name);
+        EXECUTE format(
+            'ALTER TABLE %I.audit_records ATTACH PARTITION %I.audit_records_default DEFAULT',
+            current_schema(), current_schema());
+    END;
 
     RETURN partition_name || ' (created)';
 END;
