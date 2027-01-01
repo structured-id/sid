@@ -121,9 +121,12 @@ account pages afterwards goes through the sign-in endpoint of the issuer, so
 your users' browsers must be able to open the address of `SID_ISSUER` as well.
 
 A server built without its own web UI sends links to the account pages you
-serve at `SID_ACCOUNT_URL`. When those pages are on a subdomain of the public
-URL, let the session cookie cover all subdomains (Settings, General), so that
-signing in there carries over to the issuer.
+serve at `SID_ACCOUNT_URL`. The session cookie belongs to one host by default,
+so a sign-in at pages on a subdomain of the public URL does not carry over to
+the issuer. It does when the cookie covers the domain and all its subdomains
+(Settings, General). Choose that only if you trust every host under the domain,
+including ones added later: each of them receives the session cookie.
+Otherwise serve the pages on the host of the public URL.
 
 An application can have its own pages for these links. Register them in the
 console with the application: the address of its frontend and the path of each

@@ -119,9 +119,10 @@ another account and a request with no session are refused.
   Compose file for each.
 - **Who may register.** Decide it before the address is public (console,
   enrollment settings).
-- **Where the console is.** The console's address is an installation setting
-  (Settings, Addresses): another path on the installation's address or a host
-  of the same site. The account pages stay at `/account/`.
+  [Inviting users](#inviting-users) keeps it closed to everyone else.
+- **Addresses.** The address users reach the installation at and the console's
+  address are installation settings:
+  [The addresses behind a proxy](#the-addresses-behind-a-proxy).
 
 | Variable | Default in the images | Meaning |
 |---|---|---|
@@ -153,6 +154,49 @@ be read.
 
 A build of your own, outside the images, has no database until you name one,
 and evaluates neither rule.
+
+### Inviting users
+
+With the enrollment mode **Invite Only**, a registration needs an invitation.
+The console creates one (**Create Invite**) or many (**Bulk Generate**) and
+copies the links. You deliver them: SID sends no mail for an invitation.
+
+An invitation leads to the installation's own registration page or to an
+application's. For the second, register the application's pages in the console
+with the application, the address of its frontend and the path of its
+invitation page, then choose the application in the invitation. Any
+application of the installation can be chosen. The page registers the user
+through the API and needs the code from the link.
+
+A service of yours can invite as well: `EnrollmentService.CreateInvite`, or
+`BulkCreateInvites`, with a machine user's token that carries the scope
+`enrollment.invite.create`. Name the application in `application_id` and
+deliver `Invite.link` exactly as the answer gives it. Both calls need an
+`idempotency-key` and the `sid-operation-period` that
+`OperationService.GetOperationPeriod` returns: repeat a call whose answer was
+lost with the same pair, and it creates no second invitation. The call fails with
+`FAILED_PRECONDITION`, reason `FEATURE_NOT_CONFIGURED`, and creates nothing
+when the application has no invitation page.
+
+### The addresses behind a proxy
+
+Three addresses are separate. None of them follows the `Host` or a forwarding
+header of a request.
+
+| Address | Where it is set | What uses it |
+|---|---|---|
+| The issuer | `SID_ISSUER`, kept from the first start | The identity of accounts in applications, and their sign-in endpoints. Keep it stable |
+| Public URL | Console: Settings, General | The links in mail, and the host of the session cookie. It starts as the address of the issuer |
+| Console URL | Console: Settings, General | The console: another path on the installation's address, or a host of the same site. It starts as `/admin/` |
+
+Put the installation on a host of its own at the proxy and pass the whole host
+through: besides `/account/` and `/admin/`, sign-in uses paths at its root.
+The issuer can stay another address, as long as your users' browsers can open
+it too: signing in to the account pages and to applications goes through it.
+
+[The address in the links](examples/mail/README.md#the-address-in-the-links)
+covers links that open an application's own pages, and account pages served
+apart from the server.
 
 ### Client addresses behind a proxy
 
