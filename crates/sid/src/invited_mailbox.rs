@@ -14,15 +14,13 @@ fn sealing_context(invite: InviteId) -> String {
     format!("invite.mailbox:{invite}")
 }
 
-/// The addressee `invite` is stored with when it is mailed to `mailbox`.
-pub(crate) async fn addressee(
+/// `mailbox` sealed for `invite`, as the invite's addressee holds it.
+pub(crate) async fn sealed(
     keys: &dyn KeyManager,
     invite: InviteId,
     mailbox: &str,
-) -> Result<InviteAddressee, SealedSecretError> {
-    sealed_secret::seal(keys, &sealing_context(invite), mailbox.as_bytes())
-        .await
-        .map(InviteAddressee::Mailbox)
+) -> Result<Vec<u8>, SealedSecretError> {
+    sealed_secret::seal(keys, &sealing_context(invite), mailbox.as_bytes()).await
 }
 
 /// The mailbox `invite` was addressed to; `None` for any other addressee.

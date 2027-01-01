@@ -90,7 +90,7 @@ fn notice() -> Notice {
     Notice {
         by: inviter(),
         invitation: id(1),
-        username: "alice#acme.example.com".into(),
+        to: Invited::Username("alice#acme.example.com".into()),
         inviter: "Recipes".into(),
         application: Some("Cookbook".into()),
         display: Some(labels("Alex", "Sunday lunch")),
@@ -218,8 +218,28 @@ fn a_notice_has_one_spelling_and_plain_names() {
         ends_at: None,
         ..notice()
     };
-    for stated in [notice(), bare.clone()] {
+    let mailed = Notice {
+        to: Invited::Email("alice@example.com".into()),
+        ..notice()
+    };
+    for stated in [notice(), bare.clone(), mailed.clone()] {
         assert_eq!(Notice::read(&stated.payload()), Ok(stated));
+    }
+    // Which of two addressees is meant, or that there is none, is nobody's
+    // to guess.
+    let mut both: Value = serde_json::from_slice(&mailed.payload()).unwrap();
+    both["username"] = json!("alice");
+    let mut neither = both.clone();
+    for member in ["email", "username"] {
+        neither.as_object_mut().unwrap().remove(member);
+    }
+    for stated in [both, neither] {
+        assert_eq!(
+            Notice::read(&serde_json::to_vec(&stated).unwrap()),
+            Err(SiteStatementError::Statement(
+                "not for exactly one addressee"
+            ))
+        );
     }
     for name in [
         String::new(),

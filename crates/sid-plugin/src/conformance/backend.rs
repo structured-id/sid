@@ -1006,7 +1006,7 @@ fn test_invite(created_by: ProfileId, max_uses: u32) -> sid_core::models::Invite
 /// whose confirmation would then spend it.
 pub async fn test_invite_keeps_its_first_receiver(backend: &dyn StorageBackend) {
     use sid_core::models::{InviteId, InviteReceiver};
-    let receiver = || InviteReceiver {
+    let receiver = || InviteReceiver::Site {
         organization: uuid::Uuid::now_v7(),
         site: uuid::Uuid::now_v7(),
     };
@@ -1025,7 +1025,8 @@ pub async fn test_invite_keeps_its_first_receiver(backend: &dyn StorageBackend) 
     assert_eq!(stored(noticed.id).await, None);
     assert_eq!(stored(given.id).await, given.receiver);
 
-    let (one, other) = (receiver(), receiver());
+    // The platform and a site exclude each other as two sites do.
+    let (one, other) = (InviteReceiver::Platform, receiver());
     let (a, b) = tokio::join!(
         backend.keep_invite_receiver(noticed.id, one, test_audit()),
         backend.keep_invite_receiver(noticed.id, other, test_audit()),

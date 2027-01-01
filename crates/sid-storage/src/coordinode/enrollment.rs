@@ -979,11 +979,11 @@ impl CoordinodeBackend {
                         )
                         .with(
                             "receiver_organization",
-                            opt_uuid(i.receiver.as_ref().map(|r| &r.organization)),
+                            opt_uuid(i.receiver.map(|r| r.columns().0).as_ref()),
                         )
                         .with(
                             "receiver_site",
-                            opt_uuid(i.receiver.as_ref().map(|r| &r.site)),
+                            opt_uuid(i.receiver.map(|r| r.columns().1).as_ref()),
                         )
                         .with(
                             "addressee",
@@ -1143,13 +1143,14 @@ impl CoordinodeBackend {
             if held.receiver.is_some() {
                 return Ok(Decision::Abandon(held.receiver));
             }
+            let (organization, site) = receiver.columns();
             tx.run(
                 "MATCH (i:SidInvite) WHERE i.id = $id
                  SET i.receiver_organization = $organization, i.receiver_site = $site",
                 Params::default()
                     .with("id", uuid(id.as_uuid()))
-                    .with("organization", uuid(&receiver.organization))
-                    .with("site", uuid(&receiver.site)),
+                    .with("organization", uuid(&organization))
+                    .with("site", uuid(&site)),
             )?;
             finalize(tx, &format!("invite:{id}"), ctx.clone())?;
             Ok(Decision::Commit(Some(receiver)))

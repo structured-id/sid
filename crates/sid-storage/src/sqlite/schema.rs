@@ -1926,7 +1926,8 @@ CREATE TABLE IF NOT EXISTS invites (
     page_url           TEXT,
     application_id     BLOB CHECK (length(application_id) = 16),
     page_registration  BLOB CHECK (length(page_registration) = 16),
-    -- The other installation that took the invite's notice, kept once.
+    -- The other installation told of the invite, kept once; the nil pair is
+    -- the federation's platform.
     receiver_organization BLOB CHECK (length(receiver_organization) = 16),
     receiver_site      BLOB CHECK (length(receiver_site) = 16),
     -- Whom the invite is addressed to, null for one shared by hand; a mailbox
@@ -1939,7 +1940,8 @@ CREATE TABLE IF NOT EXISTS invites (
     CONSTRAINT invites_whole_display
         CHECK ((display_inviter IS NULL) = (display_destination IS NULL)),
     CONSTRAINT invites_addressed_mailbox
-        CHECK ((addressee IS 'mailbox') = (addressee_mailbox IS NOT NULL)),
+        CHECK (addressee IS 'federated_holder'
+               OR (addressee IS 'mailbox') = (addressee_mailbox IS NOT NULL)),
     CONSTRAINT invites_whole_receiver
         CHECK ((receiver_organization IS NULL) = (receiver_site IS NULL)),
     CONSTRAINT invites_one_creator

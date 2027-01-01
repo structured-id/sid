@@ -108,6 +108,7 @@ fn an_invite_is_used_only_by_its_addressee() {
         Some(InviteAddressee::Mailbox(vec![1])),
         Some(InviteAddressee::LocalHolder),
         Some(InviteAddressee::FederatedHolder),
+        Some(InviteAddressee::FederatedMailbox(vec![1])),
     ];
     let admitted = |presented: PresentedInvite| {
         addressees.clone().map(|addressee| {
@@ -118,15 +119,15 @@ fn an_invite_is_used_only_by_its_addressee() {
     };
     assert_eq!(
         admitted(PresentedInvite::Code("ABCD1234".into())),
-        [true, false, false, false]
+        [true, false, false, false, false]
     );
     assert_eq!(
         admitted(PresentedInvite::ConfirmedMailbox(id)),
-        [false, true, false, false]
+        [false, true, false, false, false]
     );
     assert_eq!(
         admitted(PresentedInvite::ConfirmedHolder(id)),
-        [false, false, false, true]
+        [false, false, false, true, true]
     );
 }
 
@@ -139,6 +140,7 @@ fn an_addressee_is_read_from_its_columns_only() {
         InviteAddressee::Mailbox(vec![1, 2]),
         InviteAddressee::LocalHolder,
         InviteAddressee::FederatedHolder,
+        InviteAddressee::FederatedMailbox(vec![1, 2]),
     ] {
         let read = InviteAddressee::from_columns(
             Some(addressee.kind()),
@@ -154,6 +156,31 @@ fn an_addressee_is_read_from_its_columns_only() {
         (None, Some(vec![1])),
     ] {
         assert!(InviteAddressee::from_columns(kind, mailbox).is_err());
+    }
+}
+
+/// The platform and a site are read back as written, and half of a receiver
+/// is an error. Bug prevented: a site's invite taken for the platform's,
+/// whose confirmation would then count.
+#[test]
+fn a_receiver_is_read_from_its_columns_only() {
+    let (organization, site) = (Uuid::now_v7(), Uuid::now_v7());
+    for receiver in [
+        InviteReceiver::Platform,
+        InviteReceiver::Site { organization, site },
+    ] {
+        let (organization, site) = receiver.columns();
+        let read = InviteReceiver::from_columns(Some(organization), Some(site));
+        assert_eq!(read.unwrap(), Some(receiver));
+    }
+    assert_eq!(InviteReceiver::from_columns(None, None).unwrap(), None);
+    for (organization, site) in [
+        (Some(organization), None),
+        (None, Some(site)),
+        (Some(organization), Some(Uuid::nil())),
+        (Some(Uuid::nil()), Some(site)),
+    ] {
+        assert!(InviteReceiver::from_columns(organization, site).is_err());
     }
 }
 

@@ -10728,8 +10728,8 @@ impl StorageBackend for PostgresBackend {
             .bind(invite.page.as_ref().and_then(|p| p.application()))
             .bind(invite.created_at.pg())
             .bind(invite.page.as_ref().and_then(|p| p.registration()))
-            .bind(invite.receiver.map(|r| r.organization))
-            .bind(invite.receiver.map(|r| r.site))
+            .bind(invite.receiver.map(|r| r.columns().0))
+            .bind(invite.receiver.map(|r| r.columns().1))
             .bind(invite.addressee.as_ref().map(|a| a.kind()))
             .bind(invite.addressee.as_ref().and_then(|a| a.sealed_mailbox()))
             .bind(invite.display.as_ref().map(|d| &d.inviter_name))
@@ -11044,14 +11044,15 @@ impl StorageBackend for PostgresBackend {
         ctx: MutationContext,
     ) -> SidResult<Option<sid_core::models::InviteReceiver>> {
         let storage = |e: sqlx::Error| SidError::Storage(format!("keep invite receiver: {e}"));
+        let (organization, site) = receiver.columns();
         let mut tx = self.pool.begin().await.map_err(storage)?;
         let kept = sqlx::query(
             "UPDATE invites SET receiver_organization = $2, receiver_site = $3
              WHERE id = $1 AND receiver_site IS NULL",
         )
         .bind(id)
-        .bind(receiver.organization)
-        .bind(receiver.site)
+        .bind(organization)
+        .bind(site)
         .execute(&mut *tx)
         .await
         .map_err(storage)?;

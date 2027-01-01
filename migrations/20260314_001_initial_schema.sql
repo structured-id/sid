@@ -1652,7 +1652,8 @@ CREATE TABLE invites (
     page_url text,
     application_id uuid,
     page_registration uuid,
-    -- The other installation that took the invite's notice, kept once.
+    -- The other installation told of the invite, kept once; the nil pair is
+    -- the federation's platform.
     receiver_organization uuid,
     receiver_site uuid,
     -- Whom the invite is addressed to, null for one shared by hand; a mailbox
@@ -1663,7 +1664,7 @@ CREATE TABLE invites (
     display_inviter text,
     display_destination text,
     CONSTRAINT invites_addressee CHECK ((addressee IN ('mailbox', 'local_holder', 'federated_holder'))),
-    CONSTRAINT invites_addressed_mailbox CHECK (((addressee IS NOT DISTINCT FROM 'mailbox') = (addressee_mailbox IS NOT NULL))),
+    CONSTRAINT invites_addressed_mailbox CHECK (((addressee IS NOT DISTINCT FROM 'federated_holder') OR ((addressee IS NOT DISTINCT FROM 'mailbox') = (addressee_mailbox IS NOT NULL)))),
     CONSTRAINT invites_whole_display CHECK (((display_inviter IS NULL) = (display_destination IS NULL))),
     CONSTRAINT invites_whole_receiver CHECK (((receiver_organization IS NULL) = (receiver_site IS NULL))),
     CONSTRAINT invites_one_creator CHECK (((created_by IS NULL) <> (created_by_machine IS NULL))),

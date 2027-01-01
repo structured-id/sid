@@ -539,6 +539,12 @@ impl Enrollment {
         Ok(created)
     }
 
+    /// Whether this installation is enrolled as a site of the federation: by
+    /// its stored enrollment, whatever this process was started to reach.
+    async fn is_member(&self) -> Result<bool, EnrollmentError> {
+        Ok(self.storage.site_enrollment().await?.is_some())
+    }
+
     /// Whom `destination` addresses `invite` to, and the work delivering it
     /// there; no work when nobody holds the username it names, whose invite
     /// is then used by nobody. Refused for what the request and this
@@ -565,15 +571,35 @@ impl Enrollment {
                     .email
                     .ok_or_else(|| refused("not an email address".to_owned()))?
                     .delivery;
-                let mail = match &self.mail {
-                    Some(mail) if mail.provider.configured().await? => mail,
-                    _ => return Err(EnrollmentError::NotConfigured("email_provider")),
+                let Some(mail) = &self.mail else {
+                    return Err(EnrollmentError::NotConfigured("email_provider"));
                 };
+                // Decided here for the invitation's whole life: a member of
+                // the federation leaves the address to its authority, and
+                // never mails it itself when that fails; any other
+                // installation mails it and looks nothing up.
+                let federated = self.is_member().await?;
+                if federated {
+                    if !self.notices.get().is_some_and(|n| n.reaches_sites()) {
+                        return Err(EnrollmentError::NotConfigured("federation"));
+                    }
+                    let domain = mailbox.rsplit_once('@').map(|(_, domain)| domain);
+                    if !domain.is_some_and(is_full_domain) {
+                        return Err(refused("not an address at a full domain".to_owned()));
+                    }
+                } else if !mail.provider.configured().await? {
+                    return Err(EnrollmentError::NotConfigured("email_provider"));
+                }
                 let sealing = |e| internal("seal an invitation's address", e);
-                let addressee =
-                    crate::invited_mailbox::addressee(mail.keys.as_ref(), invite.id, &mailbox)
+                let sealed =
+                    crate::invited_mailbox::sealed(mail.keys.as_ref(), invite.id, &mailbox)
                         .await
                         .map_err(sealing)?;
+                let addressee = if federated {
+                    InviteAddressee::FederatedMailbox(sealed)
+                } else {
+                    InviteAddressee::Mailbox(sealed)
+                };
                 let delivery = crate::invitation_delivery::to_mailbox(mail.keys.as_ref(), invite)
                     .await
                     .map_err(sealing)?;
@@ -626,14 +652,13 @@ impl Enrollment {
                 let (Some(mail), Some(notices)) = (&self.mail, self.notices.get()) else {
                     return Err(EnrollmentError::NotConfigured("federation"));
                 };
-                if !notices.is_member().await? {
+                if !self.is_member().await? {
                     return Err(EnrollmentError::NotConfigured("federation"));
                 }
-                let keys = mail.keys.as_ref();
                 let name = name.normalized;
                 // A name with a domain is its domain's own, never the
                 // platform's name spelled alike.
-                let delivery = if name.contains('#') {
+                if name.contains('#') {
                     let (_, domain) =
                         validate_corporate_login(&name).map_err(|e| refused(e.to_string()))?;
                     if !is_full_domain(domain) {
@@ -642,12 +667,9 @@ impl Enrollment {
                     if !notices.reaches_sites() {
                         return Err(EnrollmentError::NotConfigured("federation"));
                     }
-                    let domain = domain.to_owned();
-                    crate::invitation_delivery::to_site(keys, invite, name, domain).await
-                } else {
-                    crate::invitation_delivery::to_platform(keys, invite, name).await
-                };
-                delivery
+                }
+                crate::invitation_delivery::to_authority(mail.keys.as_ref(), invite, name)
+                    .await
                     .map(|delivery| (InviteAddressee::FederatedHolder, Some(delivery)))
                     .map_err(|e| internal("seal an invitation's receiver", e))
             }

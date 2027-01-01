@@ -126,24 +126,41 @@ pub struct ReceivedInvitation {
     pub dismissed: bool,
 }
 
-/// The installation of another organization the notice of an invite goes to,
-/// fixed before the first attempt to hand it over: the only one that is told,
-/// and the one whose confirmation of the holder is accepted for the invite,
-/// whatever certificate that installation holds by then.
+/// The authority the notice of an invite goes to, fixed before the first
+/// attempt to hand it over: the only one that is told, and the one whose
+/// confirmation of the holder is accepted for the invite.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct InviteReceiver {
-    pub organization: Uuid,
-    pub site: Uuid,
+#[serde(rename_all = "snake_case")]
+pub enum InviteReceiver {
+    /// The federation's platform.
+    Platform,
+    /// The installation of another organization, whatever certificate it
+    /// holds by then.
+    Site { organization: Uuid, site: Uuid },
 }
 
 impl InviteReceiver {
+    /// The organization and site as two columns store them. The platform is
+    /// the nil pair, which no site has.
+    pub fn columns(&self) -> (Uuid, Uuid) {
+        match *self {
+            Self::Platform => (Uuid::nil(), Uuid::nil()),
+            Self::Site { organization, site } => (organization, site),
+        }
+    }
+
     /// The receiver two stored columns name; half of one is no receiver.
     pub fn from_columns(
         organization: Option<Uuid>,
         site: Option<Uuid>,
     ) -> crate::Result<Option<Self>> {
         match (organization, site) {
-            (Some(organization), Some(site)) => Ok(Some(Self { organization, site })),
+            (Some(organization), Some(site)) if organization.is_nil() && site.is_nil() => {
+                Ok(Some(Self::Platform))
+            }
+            (Some(organization), Some(site)) if !organization.is_nil() && !site.is_nil() => {
+                Ok(Some(Self::Site { organization, site }))
+            }
             (None, None) => Ok(None),
             _ => Err(crate::Error::Storage(
                 "an invite names half of its receiver".into(),
@@ -164,6 +181,10 @@ pub enum InviteAddressee {
     LocalHolder,
     /// The user whose username another authority keeps.
     FederatedHolder,
+    /// The owner of a mailbox, sealed as [`Self::Mailbox`], whom another
+    /// authority is told to reach: used, as [`Self::FederatedHolder`], by
+    /// whom that authority confirms, which has the address confirmed itself.
+    FederatedMailbox(Vec<u8>),
 }
 
 /// The stored name of an [`InviteAddressee::Mailbox`].
@@ -172,19 +193,19 @@ const LOCAL_HOLDER: &str = "local_holder";
 const FEDERATED_HOLDER: &str = "federated_holder";
 
 impl InviteAddressee {
-    /// The addressee's kind, as it is stored.
+    /// The addressee's kind, as it is stored: who proves to be the one.
     pub fn kind(&self) -> &'static str {
         match self {
             Self::Mailbox(_) => MAILBOX,
             Self::LocalHolder => LOCAL_HOLDER,
-            Self::FederatedHolder => FEDERATED_HOLDER,
+            Self::FederatedHolder | Self::FederatedMailbox(_) => FEDERATED_HOLDER,
         }
     }
 
     /// The sealed address of a mailbox.
     pub fn sealed_mailbox(&self) -> Option<&[u8]> {
         match self {
-            Self::Mailbox(sealed) => Some(sealed),
+            Self::Mailbox(sealed) | Self::FederatedMailbox(sealed) => Some(sealed),
             Self::LocalHolder | Self::FederatedHolder => None,
         }
     }
@@ -199,6 +220,7 @@ impl InviteAddressee {
             (Some(MAILBOX), Some(sealed)) => Ok(Some(Self::Mailbox(sealed))),
             (Some(LOCAL_HOLDER), None) => Ok(Some(Self::LocalHolder)),
             (Some(FEDERATED_HOLDER), None) => Ok(Some(Self::FederatedHolder)),
+            (Some(FEDERATED_HOLDER), Some(sealed)) => Ok(Some(Self::FederatedMailbox(sealed))),
             (kind, _) => Err(crate::Error::Storage(format!(
                 "an invite's addressee is not readable: {kind:?}"
             ))),
@@ -329,8 +351,9 @@ pub struct Invite {
     #[serde(default)]
     pub display: Option<InviteDisplay>,
 
-    /// The installation that took the invite's notice; `None` while none
-    /// did, and for an invite delivered here or by hand.
+    /// Who is told of the invite in another installation's place; `None`
+    /// before the first attempt, for a username only the platform keeps, and
+    /// for an invite delivered here or by hand.
     #[serde(default)]
     pub receiver: Option<InviteReceiver>,
 

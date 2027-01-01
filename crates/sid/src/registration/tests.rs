@@ -771,11 +771,11 @@ async fn mailed(
         page: None,
         receiver: None,
         display: None,
-        addressee: Some(
-            crate::invited_mailbox::addressee(keys().as_ref(), id, "Kim@example.com")
+        addressee: Some(sid_core::models::InviteAddressee::Mailbox(
+            crate::invited_mailbox::sealed(keys().as_ref(), id, "Kim@example.com")
                 .await
                 .unwrap(),
-        ),
+        )),
         created_at: jiff::Timestamp::now(),
     };
     storage

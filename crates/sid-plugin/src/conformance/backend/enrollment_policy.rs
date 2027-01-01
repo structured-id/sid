@@ -394,7 +394,7 @@ pub async fn test_outside_identity_spends_its_invitation(backend: &dyn StorageBa
 /// Under an invite-only policy an invite is spent only by the one it is
 /// addressed to: one shared by hand by its code, one mailed to an address by
 /// the registrant who confirmed that address, one sent to another
-/// authority's user by its confirmed holder, and one sent to a user of this
+/// authority's user, by username or mailbox, by its confirmed holder, and one sent to a user of this
 /// installation by no registration. Shown any other way it registers nobody
 /// and stays unspent; shown rightly by two at once it admits one. An ended
 /// or unknown one admits nobody. Bug prevented: a forwarded invitation
@@ -446,6 +446,10 @@ pub async fn test_addressed_invite_spent_by_its_addressee(backend: &dyn StorageB
         (None, Some(0)),
         (mailbox(), Some(1)),
         (Some(InviteAddressee::FederatedHolder), Some(2)),
+        (
+            Some(InviteAddressee::FederatedMailbox(vec![7; 40])),
+            Some(2),
+        ),
         (Some(InviteAddressee::LocalHolder), None),
     ] {
         let invite = addressed(addressee);

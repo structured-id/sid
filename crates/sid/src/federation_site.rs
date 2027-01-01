@@ -665,15 +665,15 @@ impl FederationSite {
         Ok(platform.issue(&signed).await?)
     }
 
-    /// The site's signed notice of `invite` for the holder of `username`,
-    /// which the installation it is handed to keeps; `application` is the one
-    /// the invite leads to. The holder is shown the site's name, or its host
+    /// The site's signed notice of `invite` for whom `to` names, whom the
+    /// installation it is handed to reaches; `application` is the one the
+    /// invite leads to. They are shown the site's name, or its host
     /// while it has none. The holder returns through the site's first
     /// certified entry, whichever issuer the application belongs to.
     pub async fn invitation_notice(
         &self,
         invite: &sid_core::models::Invite,
-        username: &str,
+        to: sid_fed::invitation_notice::Invited,
         application: Option<&str>,
     ) -> Result<Vec<u8>, FederationSiteError> {
         use sid_fed::invitation_notice::{NOTICE, Notice};
@@ -715,7 +715,7 @@ impl FederationSite {
                 chain: held.chain,
             },
             invitation: invite.id.into_uuid(),
-            username: username.to_owned(),
+            to,
             inviter: name.as_deref().and_then(shown_name).unwrap_or(host),
             application: application.and_then(shown_name),
             display: invite.display.clone(),
@@ -751,7 +751,7 @@ impl FederationSite {
         let mount = Mount::parse(&answered.mount)
             .filter(|mount| accepted.participant.admits(mount))
             .ok_or_else(|| FederationSiteError::NotAnEntry(answered.mount.clone()))?;
-        let site = InviteReceiver {
+        let site = InviteReceiver::Site {
             organization: accepted.participant.organization.into_uuid(),
             site: accepted.participant.site.into_uuid(),
         };
@@ -774,7 +774,7 @@ impl FederationSite {
             .accept_invitation_receipt(receipt, (sent, mount), &policy, SystemTime::now())
             .await
             .map_err(FederationSiteError::Refused)?;
-        Ok(InviteReceiver {
+        Ok(InviteReceiver::Site {
             organization: took.organization,
             site: took.site,
         })

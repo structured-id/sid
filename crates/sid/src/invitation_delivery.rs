@@ -17,9 +17,10 @@ use sid_authn::auth_mail::{MailError, outcome_of};
 use sid_authn::sealed_secret::{self, SealedSecretError};
 use sid_authn::work_runner::{RetrySchedule, WorkHandler, WorkOutcome};
 use sid_core::models::{
-    AuditEntry, ClaimedWork, Invite, InviteDisplay, InviteId, NewWork, PrincipalType, ProfileEmail,
-    ProfileEmailId, ProfileId, ReceivedInvitation, WorkKind,
+    AuditEntry, ClaimedWork, Invite, InviteAddressee, InviteDisplay, InviteId, NewWork,
+    PrincipalType, ProfileEmail, ProfileEmailId, ProfileId, ReceivedInvitation, WorkKind,
 };
+use sid_fed::invitation_notice::Invited;
 use sid_keys::KeyManager;
 use sid_plugin::storage::StorageBackend;
 
@@ -46,7 +47,8 @@ const RETRIES: RetrySchedule = RetrySchedule::new(&[
 /// Where one invitation is delivered.
 #[derive(Serialize, Deserialize)]
 enum Destination {
-    /// The mailbox the invite is addressed to.
+    /// The mailbox the invite is addressed to, by mail from here or through
+    /// the authority the invite leaves it to.
     Mailbox,
     /// The address `contact` of the Profile an invitation was listed to,
     /// mailed only while that Profile holds the username and the address is
@@ -64,19 +66,16 @@ enum Destination {
         /// Also mail the holder's primary address, when it is confirmed.
         mail: bool,
     },
-    /// The platform, for the holder of this global username: it finds the
-    /// holder and tells them, and keeps to that holder on a repeat.
-    Platform { username: String },
-    /// The site serving `domain`, for the holder of its `username`
-    /// (`login#domain`): it finds the holder as the platform does.
-    Site { username: String, domain: String },
+    /// The authority keeping this username, global or `login#domain`: it
+    /// finds the holder and tells them, and keeps to that holder on a repeat.
+    Authority { username: String },
 }
 
 fn sealing_context(invite: InviteId) -> String {
     format!("{INVITE_DELIVERY_KIND}:{invite}")
 }
 
-/// The work mailing `invite` to the mailbox it is addressed to, owed until
+/// The work delivering `invite` to the mailbox it is addressed to, owed until
 /// the invite ends.
 pub async fn to_mailbox(
     keys: &dyn KeyManager,
@@ -103,25 +102,14 @@ pub async fn to_holder(
     owed(keys, invite, &destination).await
 }
 
-/// The work having the platform tell the holder of the global `username` of
+/// The work having the authority that keeps `username` tell its holder of
 /// `invite`.
-pub async fn to_platform(
+pub async fn to_authority(
     keys: &dyn KeyManager,
     invite: &Invite,
     username: String,
 ) -> Result<NewWork, SealedSecretError> {
-    owed(keys, invite, &Destination::Platform { username }).await
-}
-
-/// The work having the site that serves `domain` tell the holder of its
-/// `username` of `invite`.
-pub async fn to_site(
-    keys: &dyn KeyManager,
-    invite: &Invite,
-    username: String,
-    domain: String,
-) -> Result<NewWork, SealedSecretError> {
-    owed(keys, invite, &Destination::Site { username, domain }).await
+    owed(keys, invite, &Destination::Authority { username }).await
 }
 
 async fn owed(
@@ -184,7 +172,7 @@ pub struct InvitationDelivery {
     /// Whether the page an invitation was bound to may still receive it.
     pages: Arc<ActionPages>,
     mailer: Arc<dyn InvitationMailer>,
-    /// What tells the authority of a username kept elsewhere, set once the
+    /// What tells the authority of a user reached elsewhere, set once the
     /// host is assembled; unset where the build names no platform.
     notices: std::sync::OnceLock<Arc<InvitationNotices>>,
 }
@@ -206,7 +194,7 @@ impl InvitationDelivery {
         }
     }
 
-    /// Tell holders of usernames kept elsewhere through `notices`; set once,
+    /// Tell users reached elsewhere through `notices`; set once,
     /// a later call keeps the first.
     pub fn notice_through(&self, notices: Arc<InvitationNotices>) {
         if self.notices.set(notices).is_err() {
@@ -214,14 +202,9 @@ impl InvitationDelivery {
         }
     }
 
-    /// Have the authority of `username` tell its holder of `invite`: the site
-    /// serving `domain`, or the platform for a name without one.
-    async fn notice(
-        &self,
-        invite: &Invite,
-        username: &str,
-        domain: Option<&str>,
-    ) -> Result<WorkOutcome, WorkOutcome> {
+    /// Have the authority that reaches `to` tell them of `invite`. One that
+    /// cannot be told now is never replaced by a mail from here.
+    async fn notice(&self, invite: &Invite, to: Invited) -> Result<WorkOutcome, WorkOutcome> {
         let notices = self.notices.get().ok_or_else(|| {
             WorkOutcome::Retry("this installation notices no invitations now".into())
         })?;
@@ -229,16 +212,9 @@ impl InvitationDelivery {
             .application(invite)
             .await
             .map_err(|e| WorkOutcome::Retry(format!("read the application: {e}")))?;
-        let application = application.as_deref();
-        let noticed = match domain {
-            None => notices.notify_platform(invite, username, application).await,
-            Some(domain) => {
-                let name = (username, domain);
-                notices
-                    .notify_site(self.storage.as_ref(), invite, name, application)
-                    .await
-            }
-        };
+        let noticed = notices
+            .notify(self.storage.as_ref(), invite, to, application.as_deref())
+            .await;
         noticed.map(|()| WorkOutcome::Done(None)).map_err(|e| {
             let why = format!("notice the invitation: {e}");
             if e.is_final() {
@@ -379,22 +355,25 @@ impl InvitationDelivery {
             .map_err(|e| retry("read the invitation's page", e))?
             .ok_or_else(|| ended("the page the invitation opens is no longer registered"))?;
         let mailbox = match self.destination(id, sealed).await? {
-            Destination::Mailbox => crate::invited_mailbox::of(self.keys.as_ref(), &invite)
-                .await
-                .map_err(unopened)?
-                .ok_or_else(|| {
-                    WorkOutcome::Permanent("the invitation is addressed to no mailbox".into())
-                })?,
+            Destination::Mailbox => {
+                let mailbox = crate::invited_mailbox::of(self.keys.as_ref(), &invite)
+                    .await
+                    .map_err(unopened)?
+                    .ok_or_else(|| {
+                        WorkOutcome::Permanent("the invitation is addressed to no mailbox".into())
+                    })?;
+                if let Some(InviteAddressee::FederatedMailbox(_)) = invite.addressee {
+                    return self.notice(&invite, Invited::Email(mailbox)).await;
+                }
+                mailbox
+            }
             Destination::Holder {
                 profile,
                 username,
                 mail,
             } => return self.list_to_holder(&invite, profile, username, mail).await,
-            Destination::Platform { username } => {
-                return self.notice(&invite, &username, None).await;
-            }
-            Destination::Site { username, domain } => {
-                return self.notice(&invite, &username, Some(&domain)).await;
+            Destination::Authority { username } => {
+                return self.notice(&invite, Invited::Username(username)).await;
             }
             Destination::HolderContact {
                 profile,

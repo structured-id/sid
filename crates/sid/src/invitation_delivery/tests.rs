@@ -121,11 +121,11 @@ async fn delivering_over(
         page: pages.for_invite(Some(application.id)).await.unwrap(),
         receiver: None,
         display: None,
-        addressee: Some(
-            crate::invited_mailbox::addressee(keys().as_ref(), id, "kim@example.com")
+        addressee: Some(sid_core::models::InviteAddressee::Mailbox(
+            crate::invited_mailbox::sealed(keys().as_ref(), id, "kim@example.com")
                 .await
                 .unwrap(),
-        ),
+        )),
         created_at: now,
     };
     storage

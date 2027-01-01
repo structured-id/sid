@@ -163,8 +163,8 @@ impl SqliteBackend {
             .bind(invite.page.as_ref().and_then(|p| p.application()))
             .bind(fmt_dt(&invite.created_at))
             .bind(invite.page.as_ref().and_then(|p| p.registration()))
-            .bind(invite.receiver.map(|r| r.organization))
-            .bind(invite.receiver.map(|r| r.site))
+            .bind(invite.receiver.map(|r| r.columns().0))
+            .bind(invite.receiver.map(|r| r.columns().1))
             .bind(invite.addressee.as_ref().map(InviteAddressee::kind))
             .bind(
                 invite
@@ -301,13 +301,14 @@ impl SqliteBackend {
         receiver: InviteReceiver,
         ctx: MutationContext,
     ) -> SidResult<Option<InviteReceiver>> {
+        let (organization, site) = receiver.columns();
         let mut tx = self.begin_write().await?;
         let kept = sqlx::query(
             "UPDATE invites SET receiver_organization = ?, receiver_site = ? \
              WHERE id = ? AND receiver_site IS NULL",
         )
-        .bind(receiver.organization)
-        .bind(receiver.site)
+        .bind(organization)
+        .bind(site)
         .bind(id)
         .execute(&mut *tx)
         .await

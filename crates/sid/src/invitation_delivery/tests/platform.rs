@@ -16,9 +16,9 @@ use crate::federation_site::tests::{Installed, installed, site_id};
 /// The platform: keeps what it is handed and gives its answers in order,
 /// then takes every notice.
 #[derive(Default)]
-struct Platform {
+pub(super) struct Platform {
     taken: Mutex<Vec<Vec<u8>>>,
-    answers: Mutex<VecDeque<NoticeError>>,
+    pub(super) answers: Mutex<VecDeque<NoticeError>>,
 }
 
 #[async_trait]
@@ -38,7 +38,7 @@ pub(super) struct Noticing {
     pub(super) site: Installed,
     pub(super) delivering: Delivering,
     notices: Arc<InvitationNotices>,
-    platform: Arc<Platform>,
+    pub(super) platform: Arc<Platform>,
     admin: ProfileId,
 }
 
@@ -85,21 +85,30 @@ impl Noticing {
         noticed: bool,
         key: &str,
     ) -> Result<v1::Invite, EnrollmentError> {
+        let to = v1::invite_destination::To::FederatedUsername(username.into());
+        self.invite_to(to, noticed, false, key).await
+    }
+
+    /// Invite `to` as an installation that notices invitations or not, with
+    /// a mail provider of its own or without one.
+    pub(super) async fn invite_to(
+        &self,
+        to: v1::invite_destination::To,
+        noticed: bool,
+        mail: bool,
+        key: &str,
+    ) -> Result<v1::Invite, EnrollmentError> {
         let d = &self.delivering;
         let operation = crate::test_support::operation(d.storage.as_ref(), key).await;
         let enrollment = Enrollment::new(d.storage.clone())
             .with_pages(action_pages(d.storage.clone()))
-            .with_mail(keys(), provider(&d.storage, false));
+            .with_mail(keys(), provider(&d.storage, mail));
         if noticed {
             enrollment.notice_through(self.notices.clone());
         }
         let request = v1::CreateInviteRequest {
             application_id: Some(d.application.id.into()),
-            destination: Some(v1::InviteDestination {
-                to: Some(v1::invite_destination::To::FederatedUsername(
-                    username.into(),
-                )),
-            }),
+            destination: Some(v1::InviteDestination { to: Some(to) }),
             ..Default::default()
         };
         enrollment
@@ -159,7 +168,7 @@ async fn the_platform_is_told_of_an_invitation_for_a_global_name() {
         panic!("one notice is handed over");
     };
     assert_eq!(notice.invitation, invite.into_uuid());
-    assert_eq!(notice.username, "kim");
+    assert_eq!(notice.to, Invited::Username("kim".into()));
     assert_eq!(notice.by.site, site_id());
     assert_eq!(notice.by.mount.as_str(), n.site.mount);
     assert_eq!(notice.inviter, "b.sid.example.com");

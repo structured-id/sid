@@ -1,16 +1,17 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Delivering an invitation to the holder of a username another
-//! installation keeps, and proving at the sign-in that it was theirs.
+//! Delivering an invitation to a user another installation reaches, and
+//! proving at the sign-in that it was theirs.
 //!
 //! In plain words: installation B invites somebody it knows only by a
-//! username installation A holds. Three signed statements pass between them,
-//! each with the key the platform enrolled its site with:
+//! username installation A holds, or by an address at a domain A serves.
+//! Three signed statements pass between them, each with the key the platform
+//! enrolled its site with:
 //!
-//! 1. the [`Notice`]: B tells A which invitation it is, for which username,
-//!    and what to show its holder;
+//! 1. the [`Notice`]: B tells A which invitation it is, for whom, and what to
+//!    show them;
 //! 2. the [`Receipt`]: A says it took exactly that notice. From it B knows
-//!    which site it dealt with, and nothing about the username: the receipt
-//!    is the same when nobody holds it;
+//!    which site it dealt with, and nothing about the user: the receipt is
+//!    the same when A knows nobody by that name;
 //! 3. the [`Confirmation`]: when somebody comes to B with an identity of A
 //!    and that invitation, A says that the Binding presented is the one the
 //!    notice was delivered to, for exactly the request B signed.
@@ -39,7 +40,7 @@ use crate::site_statement::{
     Kind, SiteStatementError, StatedBy, digest, identifier, payload, read, second, seconds,
 };
 
-/// B's notice to the installation that holds the username.
+/// B's notice to the installation that reaches the user.
 pub const NOTICE: Kind = Kind {
     typ: "sid-invitation-notice+jws",
     statement: "SIDInvitationNotice",
@@ -64,9 +65,10 @@ pub const CONFIRMATION: Kind = Kind {
 /// invitation's reference follows.
 pub const OPEN_ROUTE: &str = "/auth/invitations/";
 
-/// The longest username, in bytes: a login of 32 characters, `#` and a DNS
-/// name of 253 (RFC 1035 §2.3.4), with room for a name in Cyrillic.
-pub const MAX_USERNAME: usize = 320;
+/// The longest username or address, in bytes: a login of 32 characters, `#`
+/// and a DNS name of 253 (RFC 1035 §2.3.4), with room for a name in Cyrillic;
+/// a mailbox of 64 and 255 around its `@` (RFC 5321 §4.5.3.1).
+pub const MAX_INVITED: usize = 320;
 
 /// The longest name shown to the holder, in bytes.
 pub const MAX_SHOWN_NAME: usize = sid_core::models::MAX_INVITE_LABEL;
@@ -75,6 +77,18 @@ pub const MAX_SHOWN_NAME: usize = sid_core::models::MAX_INVITE_LABEL;
 /// answer to it binds to.
 pub fn statement_digest(jws: &[u8]) -> [u8; 32] {
     Sha256::digest(jws).into()
+}
+
+/// Whom a notice is for, as the inviter named them. Its form and scope are
+/// the receiver's to check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Invited {
+    /// The holder of a username the receiver keeps.
+    Username(String),
+    /// The owner of a mailbox, whether or not the receiver knows it. Naming
+    /// it confirms nothing: the receiver has the address confirmed by whom it
+    /// registers.
+    Email(String),
 }
 
 /// What a site states when it has an invitation delivered. Parsed is not
@@ -86,9 +100,7 @@ pub struct Notice {
     /// The invitation at that site: one invitation is one delivery, however
     /// often its notice is sent. No secret.
     pub invitation: Uuid,
-    /// The username as the inviter gave it. Its form and scope are the
-    /// receiver's to check.
-    pub username: String,
+    pub to: Invited,
     /// The inviting site, as it names itself to the holder.
     pub inviter: String,
     /// The application the holder is invited to; none for the site itself.
@@ -139,7 +151,10 @@ impl Notice {
         let mut own = vec![
             ("invitation", json!(self.invitation.to_string())),
             ("inviter", json!(self.inviter)),
-            ("username", json!(self.username)),
+            match &self.to {
+                Invited::Username(name) => ("username", json!(name)),
+                Invited::Email(address) => ("email", json!(address)),
+            },
         ];
         // Written only when present: one statement has one encoding.
         if let Some(application) = &self.application {
@@ -166,13 +181,22 @@ impl Notice {
         let (by, own) = read(
             NOTICE,
             bytes,
-            &["invitation", "inviter", "username"],
-            &["application", "display", "ends_at"],
+            &["invitation", "inviter"],
+            &["application", "display", "email", "ends_at", "username"],
         )?;
+        let to = match (own.get("username"), own.get("email")) {
+            (Some(name), None) => Invited::Username(shown(name, MAX_INVITED)?),
+            (None, Some(address)) => Invited::Email(shown(address, MAX_INVITED)?),
+            _ => {
+                return Err(SiteStatementError::Statement(
+                    "not for exactly one addressee",
+                ));
+            }
+        };
         let notice = Self {
             by,
             invitation: identifier(&own["invitation"])?,
-            username: shown(&own["username"], MAX_USERNAME)?,
+            to,
             inviter: shown(&own["inviter"], MAX_SHOWN_NAME)?,
             application: own
                 .get("application")
@@ -212,7 +236,8 @@ impl Notice {
 }
 
 /// What the receiving site states when it took a notice. It says nothing of
-/// the username: neither that somebody holds it nor that they were told.
+/// whom it is for: neither that somebody is known by it nor that they were
+/// told.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Receipt {
     /// The receiving site; its entry is the one the notice was sent to.

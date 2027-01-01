@@ -1048,7 +1048,7 @@ async fn activity(source: &SqliteBackend, installation: &Installation, profile: 
         active: true,
         page: None,
         // Filled, so a transfer that lost it would differ.
-        receiver: Some(sid_core::models::InviteReceiver {
+        receiver: Some(sid_core::models::InviteReceiver::Site {
             organization: uuid::Uuid::now_v7(),
             site: uuid::Uuid::now_v7(),
         }),
