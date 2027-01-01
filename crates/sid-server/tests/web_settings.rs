@@ -28,6 +28,7 @@ fn services() -> (RealmServiceImpl, Arc<MockStorage>) {
         test_jwt().shared_verifier(),
         test_revocation(),
         common::test_mail_settings(storage.clone()),
+        common::test_federation_site(storage.clone()),
         common::test_web_settings(storage.clone()),
     );
     (svc, storage)
@@ -53,6 +54,7 @@ fn addresses(console: Option<&str>) -> UpdateInstallationAddressesRequest {
     UpdateInstallationAddressesRequest {
         public_url: None,
         console_url: console.map(str::to_owned),
+        served_domains: None,
     }
 }
 
@@ -84,6 +86,7 @@ async fn console_moves_and_returns_to_its_default() {
             public_url: "https://sid.example.com/".into(),
             public_url_overridden: false,
             console_url: "https://sid.example.com/admin/".into(),
+            served_domains: Vec::new(),
         }
     );
     for (given, served) in [
@@ -342,6 +345,7 @@ async fn the_settings_snapshot_follows_changes() {
         test_jwt().shared_verifier(),
         test_revocation(),
         common::test_mail_settings(storage.clone()),
+        common::test_federation_site(storage.clone()),
         web.clone(),
     );
     assert!(web.last().is_none());
@@ -407,6 +411,7 @@ async fn cors_admits_the_console_on_a_sibling_host() {
         test_jwt().shared_verifier(),
         test_revocation(),
         common::test_mail_settings(storage.clone()),
+        common::test_federation_site(storage.clone()),
         web.clone(),
     );
     let cors = sid_server::serve::AdmittedOrigins {
@@ -518,6 +523,7 @@ async fn the_browser_session_admits_only_the_installations_own_origins() {
         test_jwt().shared_verifier(),
         test_revocation(),
         common::test_mail_settings(storage.clone()),
+        common::test_federation_site(storage.clone()),
         web.clone(),
     );
     let pages = sid_server::serve::InstallationPages::new(web.clone(), None);

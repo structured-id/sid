@@ -82,20 +82,7 @@ pub fn validated(mut policy: EnrollmentPolicy) -> Result<EnrollmentPolicy, Refus
     let mut domains = Vec::with_capacity(policy.allowed_domains.len());
     for domain in &policy.allowed_domains {
         let domain = domain.trim().to_ascii_lowercase();
-        // Host name syntax, RFC 1035 §2.3.1 as relaxed by RFC 1123 §2.1
-        // (labels may start with a digit); an IDN appears in its A-label form.
-        let valid = !domain.is_empty()
-            && domain.len() <= 253
-            && domain.split('.').all(|label| {
-                !label.is_empty()
-                    && label.len() <= 63
-                    && !label.starts_with('-')
-                    && !label.ends_with('-')
-                    && label
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-            });
-        if !valid {
+        if !sid_core::models::is_host_name(&domain) {
             return Err(Refusal::BadDomain(domain));
         }
         if !domains.contains(&domain) {

@@ -66,6 +66,7 @@ async fn services(admin_contact: Option<&str>) -> Services {
         test_jwt().shared_verifier(),
         test_revocation(),
         common::test_mail_settings(storage.clone()),
+        common::test_federation_site(storage.clone()),
         settings,
     );
     Services {
@@ -255,6 +256,7 @@ async fn the_name_and_the_addresses_keep_each_other() {
             UpdateInstallationAddressesRequest {
                 public_url: None,
                 console_url: Some("https://sid.example.com/console/".into()),
+                served_domains: None,
             },
             &token,
         ))
@@ -276,6 +278,7 @@ async fn the_name_and_the_addresses_keep_each_other() {
             UpdateInstallationAddressesRequest {
                 public_url: None,
                 console_url: Some(String::new()),
+                served_domains: None,
             },
             &token,
         ))

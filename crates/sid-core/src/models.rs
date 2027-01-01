@@ -329,7 +329,7 @@ pub use username::{
     SuspensionReason, UsernameError, UsernameStatus, validate_corporate_login, validate_username,
 };
 pub use web_settings::{
-    CookieScope, DEFAULT_CONSOLE_PATH, PasskeySignIn, PasskeySignInError, SiteCounts, WebSettings,
-    is_ui_mount,
+    CookieScope, DEFAULT_CONSOLE_PATH, PasskeySignIn, PasskeySignInError, ServedDomain, SiteCounts,
+    WebSettings, is_full_domain, is_host_name, is_ui_mount,
 };
 pub use webauthn::{AttestationFormat, WebAuthnCredential, WebAuthnTransport};

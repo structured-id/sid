@@ -125,11 +125,13 @@ async fn a_moved_sign_in_address_keeps_the_applications_account() {
         common::test_jwt().shared_verifier(),
         common::test_revocation(),
         common::test_mail_settings(svc.mock_storage.clone()),
+        common::test_federation_site(svc.mock_storage.clone()),
         common::test_web_settings(svc.mock_storage.clone()),
     );
     let mut moving = Request::new(UpdateInstallationAddressesRequest {
         public_url: Some("https://login.example.com/".to_string()),
         console_url: None,
+        served_domains: None,
     });
     let administrator =
         common::issue_admin_token(&common::test_jwt(), sid_core::models::ProfileId::generate());

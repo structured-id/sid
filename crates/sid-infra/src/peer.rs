@@ -57,6 +57,9 @@ pub enum PeerError {
 #[derive(Clone, Default)]
 pub struct Peers {
     open: Arc<Mutex<HashMap<String, Open>>>,
+    /// Roots trusted besides the system's.
+    #[cfg(test)]
+    pub(crate) trusted: Vec<tonic::transport::Certificate>,
 }
 
 struct Open {
@@ -102,22 +105,63 @@ impl Peers {
         })
     }
 
+    /// What answers at `host` and `port` with a TLS certificate for `name`:
+    /// a host found under another name than its own. It is asked as `name`,
+    /// at its gRPC root. Connects at the first call.
+    pub fn answering_for(&self, name: &str, host: &str, port: u16) -> Result<Peer, PeerError> {
+        let refused = || PeerError::Address(format!("{host}:{port}"));
+        let origin: http::Uri = match port {
+            443 => format!("https://{name}"),
+            port => format!("https://{name}:{port}"),
+        }
+        .parse()
+        .map_err(|_| refused())?;
+        let held_as = format!("{origin} at {host}:{port}");
+        let channel = match self.held(&held_as) {
+            Some(channel) => channel,
+            None => {
+                let endpoint = Endpoint::from_shared(format!("https://{host}:{port}"))?
+                    .origin(origin.clone())
+                    .connect_timeout(CONNECT_TIMEOUT)
+                    .tls_config(self.tls()?.domain_name(name))?;
+                self.hold(&held_as, endpoint.connect_lazy())
+            }
+        };
+        Ok(Peer {
+            channel: Deadline::new(channel, CALL_TIMEOUT),
+            origin,
+            handle: String::new(),
+        })
+    }
+
+    /// TLS under the system's trust roots.
+    fn tls(&self) -> Result<ClientTlsConfig, PeerError> {
+        // Without a selected provider tonic panics building the client.
+        if rustls::crypto::CryptoProvider::get_default().is_none() {
+            return Err(PeerError::ProviderNotSelected);
+        }
+        let tls = ClientTlsConfig::new().with_native_roots();
+        #[cfg(test)]
+        let tls = tls.ca_certificates(self.trusted.clone());
+        Ok(tls)
+    }
+
     fn channel(&self, authority: &str) -> Result<Channel, PeerError> {
         if let Some(channel) = self.held(authority) {
             return Ok(channel);
         }
-        // Built outside the lock: it reads the trust roots. Of two built at
-        // once the first held stays.
         let mut endpoint =
             Endpoint::from_shared(authority.to_owned())?.connect_timeout(CONNECT_TIMEOUT);
         if authority.starts_with("https:") {
-            // Without a selected provider tonic panics building the client.
-            if rustls::crypto::CryptoProvider::get_default().is_none() {
-                return Err(PeerError::ProviderNotSelected);
-            }
-            endpoint = endpoint.tls_config(ClientTlsConfig::new().with_native_roots())?;
+            endpoint = endpoint.tls_config(self.tls()?)?;
         }
-        let channel = endpoint.connect_lazy();
+        Ok(self.hold(authority, endpoint.connect_lazy()))
+    }
+
+    /// Hold `channel` as the connection to `authority`. Channels are built
+    /// outside the lock, as that reads the trust roots: of two built at once
+    /// the first held stays.
+    fn hold(&self, authority: &str, channel: Channel) -> Channel {
         let mut open = self.open.lock();
         if open.len() >= MAX_OPEN && !open.contains_key(authority) {
             let longest = open
@@ -132,7 +176,7 @@ impl Peers {
             channel,
             used: Instant::now(),
         });
-        Ok(held.channel.clone())
+        held.channel.clone()
     }
 
     /// The connection held to `authority`, if it is not idle too long; every

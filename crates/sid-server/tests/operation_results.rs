@@ -1460,6 +1460,7 @@ async fn test_email_settings_retry_keeps_a_later_change() {
         svc.jwt.shared_verifier(),
         svc.revocation_cache.clone(),
         common::test_mail_settings(svc.storage.clone()),
+        common::test_federation_site(svc.storage.clone()),
         common::test_web_settings(svc.storage.clone()),
     );
     let token = issue_admin_token(&svc.jwt, ProfileId::generate());

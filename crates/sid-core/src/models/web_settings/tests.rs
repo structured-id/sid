@@ -86,6 +86,10 @@ fn settings_round_trip() {
         passkey_sign_in: Some(
             PasskeySignIn::new("example.com", "https://login.example.com").unwrap(),
         ),
+        served_domains: vec![ServedDomain {
+            domain: "example.com".into(),
+            mount: "https://login.example.com".into(),
+        }],
         revision: 3,
     };
     let json = serde_json::to_vec(&settings).unwrap();

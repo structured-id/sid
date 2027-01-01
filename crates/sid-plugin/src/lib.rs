@@ -26,6 +26,7 @@ pub mod credential_store;
 pub mod crypto;
 pub mod entry_connection;
 pub mod event_bus;
+pub mod federated_sites;
 pub mod geoip;
 pub mod grant_store;
 pub mod history_keys;

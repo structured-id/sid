@@ -453,9 +453,16 @@ impl CeServices {
                     c.tokens.clone(),
                     c.revocation_cache.clone(),
                     c.mail_settings.clone(),
+                    site.clone(),
                     c.web_settings.clone(),
                 ),
             ))
+            .await
+            .add(
+                sid_proto::sid::v1::federation::site_lookup_service_server::SiteLookupServiceServer::new(
+                    crate::grpc::site_lookup_service::SiteLookupServiceImpl::new(site.clone()),
+                ),
+            )
             .await
             .add(
                 sid_proto::sid::v1::admin::site_service_server::SiteServiceServer::new(

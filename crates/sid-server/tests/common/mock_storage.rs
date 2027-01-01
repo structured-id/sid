@@ -7612,7 +7612,8 @@ impl StorageBackend for MockStorage {
             sid_core::models::Invite,
         )>,
     > {
-        unimplemented!("received invitations are tested against the real backends")
+        // Nothing is ever received here.
+        Ok(Vec::new())
     }
     async fn dismiss_received_invitation(
         &self,

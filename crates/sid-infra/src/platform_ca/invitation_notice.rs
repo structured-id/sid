@@ -35,24 +35,32 @@ impl PlatformNotices {
 #[async_trait::async_trait]
 impl NoticeTransport for PlatformNotices {
     async fn notify(&self, notice: &[u8]) -> Result<Vec<u8>, NoticeError> {
-        let peer = self
-            .peers
-            .at(self.platform.as_str())
-            .map_err(|e| NoticeError::Unavailable(e.to_string()))?;
-        InvitationNoticeServiceClient::with_origin(peer.channel(), peer.origin())
-            .max_decoding_message_size(MAX_ANSWER)
-            .notify_invitation(NotifyInvitationRequest {
-                notice: notice.to_vec(),
-            })
-            .await
-            .map(|answered| answered.into_inner().receipt)
-            .map_err(|status| match failure(&status) {
-                CallFailure::Refused { reason } => NoticeError::Refused(reason),
-                away @ (CallFailure::NotSent(_) | CallFailure::Uncertain(_)) => {
-                    NoticeError::Unavailable(away.to_string())
-                }
-            })
+        hand_over(&self.peers, self.platform.as_str(), notice).await
     }
+}
+
+/// Hand `notice` to the installation at `address`; the receipt it answered.
+pub(super) async fn hand_over(
+    peers: &Peers,
+    address: &str,
+    notice: &[u8],
+) -> Result<Vec<u8>, NoticeError> {
+    let peer = peers
+        .at(address)
+        .map_err(|e| NoticeError::Unavailable(e.to_string()))?;
+    InvitationNoticeServiceClient::with_origin(peer.channel(), peer.origin())
+        .max_decoding_message_size(MAX_ANSWER)
+        .notify_invitation(NotifyInvitationRequest {
+            notice: notice.to_vec(),
+        })
+        .await
+        .map(|answered| answered.into_inner().receipt)
+        .map_err(|status| match failure(&status) {
+            CallFailure::Refused { reason } => NoticeError::Refused(reason),
+            away @ (CallFailure::NotSent(_) | CallFailure::Uncertain(_)) => {
+                NoticeError::Unavailable(away.to_string())
+            }
+        })
 }
 
 #[cfg(test)]

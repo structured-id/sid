@@ -1325,6 +1325,10 @@ async fn activity(source: &SqliteBackend, installation: &Installation, profile: 
                         )
                         .unwrap(),
                     ),
+                    served_domains: vec![sid_core::models::ServedDomain {
+                        domain: "example.com".into(),
+                        mount: "https://login.sid.example.com".into(),
+                    }],
                     revision: 2,
                 },
                 None,

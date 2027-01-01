@@ -95,6 +95,7 @@ pub fn refusal(e: FederationSiteError) -> Status {
             )
             .into()
         }
+        FederationSiteError::NotServed(_) => super::site_lookup_service::not_served(),
         FederationSiteError::NotEnrolled => ApiError::new(
             ErrorReason::InvalidState,
             "this installation is not enrolled as a site",

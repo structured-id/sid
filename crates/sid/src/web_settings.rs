@@ -16,13 +16,16 @@ use sid_authn::operation::{CommandError, Effect, KeyedCommand, OperationError};
 use sid_core::Error as SidError;
 use sid_core::models::{
     AuditEntry, CookieScope, DEFAULT_CONSOLE_PATH, MutationContext, OperationContext,
-    RevocationReason, SessionEnd, WebSettings,
+    RevocationReason, ServedDomain, SessionEnd, WebSettings, is_full_domain,
 };
+use sid_fed::participant::Mount;
 use sid_plugin::storage::StorageBackend;
 use sid_proto::keyed::admin::realm_service as keyed;
 use sid_proto::keyed::admin::site_service as keyed_site;
 use sid_proto::sid::v1::admin as wire;
 use url::Url;
+
+use crate::federation_site::FederationSite;
 
 /// How many times a change is decided again when another change lands
 /// between its read and its write.
@@ -34,6 +37,9 @@ pub const RECENT_FOR: Duration = Duration::from_secs(1);
 
 /// The most subdomains a selected scope names.
 pub const MAX_SELECTED_SUBDOMAINS: usize = 100;
+
+/// The most domains an installation answers for.
+pub const MAX_SERVED_DOMAINS: usize = 100;
 
 /// The longest subdomain pattern accepted, in bytes.
 const MAX_PATTERN_LEN: usize = 512;
@@ -100,6 +106,8 @@ pub struct InForce {
     pub console_url: Url,
     /// The session cookie's domain scope.
     pub cookie_scope: CookieScope,
+    /// The domains bound to addresses of the installation.
+    pub served_domains: Vec<ServedDomain>,
     /// The stored settings' revision.
     pub revision: u64,
     /// The selected scope's pattern, compiled once for every host it is
@@ -257,6 +265,7 @@ fn resolve(own: &Url, stored: Option<&WebSettings>) -> InForce {
         public_url: public,
         console_url: console,
         cookie_scope: held.cookie_scope,
+        served_domains: held.served_domains,
         revision: held.revision,
         host_pattern,
     }
@@ -279,13 +288,7 @@ fn selected_hosts(hosts: &[String], base: &str) -> Result<Vec<String>, WebSettin
     let mut normalized = Vec::with_capacity(hosts.len());
     for host in hosts {
         let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
-        let label_ok = |l: &str| {
-            (1..=63).contains(&l.len())
-                && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-                && !l.starts_with('-')
-                && !l.ends_with('-')
-        };
-        if host.len() > 253 || !host.split('.').all(label_ok) {
+        if !sid_core::models::is_host_name(&host) {
             return Err(invalid(FIELD, format!("{host:?} is not a host name")));
         }
         if !host.ends_with(&suffix) {
@@ -296,6 +299,51 @@ fn selected_hosts(hosts: &[String], base: &str) -> Result<Vec<String>, WebSettin
         }
     }
     Ok(normalized)
+}
+
+/// The domains `given` binds to addresses of the installation, in order of
+/// domain. `entries` are the addresses it is entered at; none where the
+/// hosting platform assigns the domains, which then binds none here.
+fn served_domains(
+    given: &wire::ServedDomains,
+    entries: Option<&[Mount]>,
+) -> Result<Vec<ServedDomain>, WebSettingsError> {
+    const FIELD: &str = "served_domains";
+    if given.domains.is_empty() {
+        return Ok(Vec::new());
+    }
+    let entries =
+        entries.ok_or_else(|| invalid(FIELD, "the hosting platform assigns the domains here"))?;
+    if given.domains.len() > MAX_SERVED_DOMAINS {
+        return Err(invalid(FIELD, format!("at most {MAX_SERVED_DOMAINS}")));
+    }
+    let mut bound: Vec<ServedDomain> = Vec::with_capacity(given.domains.len());
+    for wire::ServedDomain { domain, mount } in &given.domains {
+        if !is_full_domain(domain) {
+            return Err(invalid(
+                FIELD,
+                format!("{domain:?} is not a whole lowercase domain"),
+            ));
+        }
+        if !entries.iter().any(|entry| entry.as_str() == mount) {
+            return Err(invalid(
+                FIELD,
+                format!("{mount:?} is not an address this installation is entered at"),
+            ));
+        }
+        bound.push(ServedDomain {
+            domain: domain.clone(),
+            mount: mount.clone(),
+        });
+    }
+    bound.sort_by(|a, b| a.domain.cmp(&b.domain));
+    if let Some(twice) = bound.windows(2).find(|w| w[0].domain == w[1].domain) {
+        return Err(invalid(
+            FIELD,
+            format!("{} is named twice", twice[0].domain),
+        ));
+    }
+    Ok(bound)
 }
 
 /// A subdomain pattern, compiled to check it; matched later against whole
@@ -367,6 +415,14 @@ fn addresses_view(in_force: &InForce) -> wire::InstallationAddresses {
         public_url: in_force.public_url.to_string(),
         public_url_overridden: in_force.public_url_overridden,
         console_url: in_force.console_url.to_string(),
+        served_domains: in_force
+            .served_domains
+            .iter()
+            .map(|served| wire::ServedDomain {
+                domain: served.domain.clone(),
+                mount: served.mount.clone(),
+            })
+            .collect(),
     }
 }
 
@@ -486,14 +542,15 @@ impl WebSettingsAdmin {
         Ok(scope_view(&self.in_force().await?))
     }
 
-    /// Change the addresses `req` names and keep the other as stored. A
-    /// public URL whose host differs from the current one is refused while
+    /// Change the addresses `req` names and keep the others as stored. Served
+    /// domains are bound only to addresses `site` is entered at. A public URL whose host differs from the current one is refused while
     /// the cookie scope reaches subdomains of the current host: the scope is
     /// narrowed first.
     pub async fn update_addresses(
         &self,
         caller: &Caller,
         operation: OperationContext,
+        site: &FederationSite,
         req: wire::UpdateInstallationAddressesRequest,
     ) -> Result<wire::InstallationAddresses, WebSettingsError> {
         caller.require_admin()?;
@@ -543,6 +600,10 @@ impl WebSettingsAdmin {
                     // public URL: it is checked again, not only when named.
                     if let Some(value) = &changed.console_url {
                         console_url(value, &public)?;
+                    }
+                    if let Some(given) = &req.served_domains {
+                        let entries = site.own_entries().await?;
+                        changed.served_domains = served_domains(given, entries.as_deref())?;
                     }
                     if changed != held {
                         changed.revision += 1;

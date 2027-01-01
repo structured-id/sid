@@ -217,6 +217,7 @@ async fn services(svc: TestServices) -> sid_serve::Services {
                 tokens,
                 revocation_cache,
                 common::test_mail_settings(storage.clone()),
+                common::test_federation_site(storage.clone()),
                 common::test_web_settings(storage),
             ),
         ))

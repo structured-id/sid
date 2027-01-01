@@ -48,6 +48,7 @@ fn replica(
         test_jwt().shared_verifier(),
         test_revocation(),
         MailSettings::new(storage.clone(), test_key_manager(), environment),
+        common::test_federation_site(storage.clone()),
         common::test_web_settings(storage.clone()),
     )
 }

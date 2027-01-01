@@ -13,6 +13,7 @@
 //! answer FEATURE_NOT_AVAILABLE.
 
 use sid::email_provider::{EmailProvider, EmailProviderError, MailSettings};
+use sid::federation_site::FederationSite;
 use sid::login_settings::{LoginSettingsAdmin, LoginSettingsError};
 use sid::web_settings::{WebSettingsAdmin, WebSettingsError};
 use sid_authn::caller::Caller;
@@ -43,6 +44,7 @@ pub struct RealmServiceImpl {
     email: EmailProvider,
     login: LoginSettingsAdmin,
     web: Arc<WebSettingsAdmin>,
+    site: Arc<FederationSite>,
 }
 
 /// The status a web settings refusal answers with.
@@ -105,15 +107,17 @@ fn refusal(e: EmailProviderError) -> Status {
 impl RealmServiceImpl {
     /// `mail` is the settings the installation sends its mail with; `web` its
     /// browser-facing settings, shared with the cookie issuer and the UI host
-    /// that apply them.
+    /// that apply them; `site` the addresses a domain can be bound to.
     pub fn new(
         storage: Arc<dyn StorageBackend>,
         tokens: Arc<TokenVerifier>,
         revocation: Arc<RevocationCache>,
         mail: MailSettings,
+        site: Arc<FederationSite>,
         web: Arc<WebSettingsAdmin>,
     ) -> Self {
         Self {
+            site,
             tokens,
             revocation,
             login: LoginSettingsAdmin::new(storage),
@@ -231,7 +235,7 @@ impl RealmService for RealmServiceImpl {
         let caller = self.caller(&request).await?;
         let operation = context(&request)?;
         self.web
-            .update_addresses(&caller, operation, request.into_inner())
+            .update_addresses(&caller, operation, &self.site, request.into_inner())
             .await
             .map(Response::new)
             .map_err(web_refusal)

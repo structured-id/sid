@@ -166,6 +166,9 @@ pub enum FederationSiteError {
     /// a statement was asked for one its certificate does not list.
     #[error("{0} is not an entry of this site")]
     NotAnEntry(String),
+    /// No certified entry of this installation serves the domain.
+    #[error("{0} is not served here")]
+    NotServed(String),
     /// The installation holds no enrollment yet.
     #[error("this installation is not enrolled as a site")]
     NotEnrolled,
@@ -233,6 +236,16 @@ pub struct EnrollmentRequest {
     pub mounts: Vec<Mount>,
 }
 
+/// An entry of this site with the certificate that lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CertifiedEntry {
+    pub mount: Mount,
+    /// The site's certificate (DER).
+    pub certificate: Vec<u8>,
+    /// The certificates above it (DER), its issuer first.
+    pub chain: Vec<Vec<u8>>,
+}
+
 /// The site of one installation.
 pub struct FederationSite {
     storage: Arc<dyn StorageBackend>,
@@ -243,6 +256,16 @@ pub struct FederationSite {
     /// The exact origin of the shared host this installation is served on,
     /// when it is: its issuers are entered at their addressed mounts there.
     shared: Option<url::Origin>,
+}
+
+/// Which of the certified `mounts` serves `domain`: exactly the one it is
+/// `bound` to, or, unbound, the only one there is, at exactly that host.
+fn entry_for(domain: &str, bound: Option<&str>, mounts: &[Mount]) -> Option<Mount> {
+    match (bound, mounts) {
+        (Some(bound), _) => mounts.iter().find(|m| m.as_str() == bound).cloned(),
+        (None, [only]) if only.host() == domain => Some(only.clone()),
+        (None, _) => None,
+    }
 }
 
 impl FederationSite {
@@ -286,7 +309,7 @@ impl FederationSite {
     /// The addresses this installation is entered at: the admitted mounts
     /// of the issuers it serves for its own organization, on the shared host
     /// when it is served there, else their exact URLs.
-    async fn served(&self) -> Result<Vec<Mount>, FederationSiteError> {
+    async fn served(&self) -> Result<Vec<Mount>, SidError> {
         let mut mounts = Vec::new();
         for issuer in self.storage.list_oidc_issuers().await? {
             if issuer.authority != IssuerAuthority::Local
@@ -304,6 +327,51 @@ impl FederationSite {
             }
         }
         Ok(mounts)
+    }
+
+    /// The addresses this installation may bind domains to: those it is
+    /// entered at. None on a shared host, whose platform assigns the domains.
+    pub(crate) async fn own_entries(&self) -> Result<Option<Vec<Mount>>, SidError> {
+        match self.shared {
+            Some(_) => Ok(None),
+            None => self.served().await.map(Some),
+        }
+    }
+
+    /// The certified entry that serves `domain` now. A domain bound to an
+    /// address is served there or not at all: once the certificate or the
+    /// installation no longer has that address, no other takes its place.
+    /// Any other domain is served only by an installation with one entry, at
+    /// exactly that host. On a shared host the platform's own assignment
+    /// answers, never this.
+    pub async fn entry_serving(&self, domain: &str) -> Result<CertifiedEntry, FederationSiteError> {
+        let not_served = || FederationSiteError::NotServed(domain.to_owned());
+        if self.shared.is_some() {
+            return Err(not_served());
+        }
+        let held = self
+            .storage
+            .site_enrollment()
+            .await?
+            .ok_or_else(not_served)?;
+        let bound = self
+            .storage
+            .web_settings()
+            .await?
+            .into_iter()
+            .flat_map(|settings| settings.served_domains)
+            .find(|served| served.domain == domain);
+        let accepted = self
+            .accept(&held.certificate, &held.chain, SystemTime::now())
+            .await?;
+        let bound = bound.as_ref().map(|served| served.mount.as_str());
+        let mount =
+            entry_for(domain, bound, &accepted.participant.mounts).ok_or_else(not_served)?;
+        Ok(CertifiedEntry {
+            mount,
+            certificate: held.certificate,
+            chain: held.chain,
+        })
     }
 
     /// What to take to the platform to enroll this site, for an

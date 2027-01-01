@@ -943,6 +943,23 @@ pub fn test_web_settings(
     ))
 }
 
+/// The site of a test installation over `storage`, enrolled nowhere and
+/// serving an organization of its own.
+pub fn test_federation_site(
+    storage: Arc<dyn sid_plugin::StorageBackend>,
+) -> Arc<sid::federation_site::FederationSite> {
+    let recipient = Arc::new(sid_fed::recipient::Recipient::new(
+        storage.clone(),
+        sid_fed::recipient::ClassicalVerdict,
+    ));
+    Arc::new(sid::federation_site::FederationSite::new(
+        storage,
+        test_key_manager(),
+        recipient,
+        sid_core::models::OrgId::generate(),
+    ))
+}
+
 /// The mail settings of a test installation over `storage`, whose
 /// environment configures no mail.
 pub fn test_mail_settings(

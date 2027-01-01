@@ -21,9 +21,13 @@ use crate::peer::{CallFailure, MAX_ANSWER, Peer, PeerError, Peers, failure};
 
 pub mod claim_freshness;
 pub mod discovery;
+#[cfg(feature = "platform-ca-dns")]
+pub mod federated_sites;
 pub mod invitation_notice;
 pub mod registration_invitation;
 pub mod site_admission;
+#[cfg(feature = "platform-ca-dns")]
+pub mod site_discovery;
 
 /// The proto file the publication's message is defined in.
 const PUBLICATION_FILE: &str = sid_proto::PLATFORM_CA_PROTO;

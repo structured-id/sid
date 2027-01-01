@@ -27,6 +27,7 @@ fn services() -> (RealmServiceImpl, Arc<MockStorage>) {
         test_jwt().shared_verifier(),
         test_revocation(),
         common::test_mail_settings(storage.clone()),
+        common::test_federation_site(storage.clone()),
         common::test_web_settings(storage.clone()),
     );
     (svc, storage)
