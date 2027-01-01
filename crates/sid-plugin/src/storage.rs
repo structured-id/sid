@@ -2762,8 +2762,8 @@ pub trait StorageBackend:
     /// Revoke an invite (set active = false).
     async fn revoke_invite(&self, id: InviteId, ctx: MutationContext) -> Result<()>;
 
-    /// Keep `receiver` as the installation that took the notice of invite
-    /// `id`, unless one is kept already: the first stays, with nothing
+    /// Keep `receiver` as the only installation the notice of invite `id`
+    /// is handed to, unless one is kept already: the first stays, with nothing
     /// written. Returns the one kept; `None` when there is no such invite.
     async fn keep_invite_receiver(
         &self,

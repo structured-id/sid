@@ -126,8 +126,9 @@ pub struct ReceivedInvitation {
     pub dismissed: bool,
 }
 
-/// The installation of another organization that took the notice of an
-/// invite: the one whose confirmation of the holder is accepted for it,
+/// The installation of another organization the notice of an invite goes to,
+/// fixed before the first attempt to hand it over: the only one that is told,
+/// and the one whose confirmation of the holder is accepted for the invite,
 /// whatever certificate that installation holds by then.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InviteReceiver {

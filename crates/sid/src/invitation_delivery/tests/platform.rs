@@ -7,7 +7,8 @@ use std::time::SystemTime;
 
 use sid_core::models::{OfflineLimits, StatusPolicy, StatusRequirement};
 use sid_fed::invitation_notice::Notice;
-use sid_plugin::invitation_notice::NoticeTransport;
+use sid_plugin::federated_sites::FederatedSites;
+use sid_plugin::invitation_notice::{NoticeError, NoticeTransport};
 
 use super::*;
 use crate::federation_site::tests::{Installed, installed, site_id};
@@ -31,16 +32,24 @@ impl NoticeTransport for Platform {
     }
 }
 
-/// An installation inviting through the platform.
-struct Noticing {
-    site: Installed,
-    delivering: Delivering,
+/// An installation inviting through the platform and, when it looks them up,
+/// the sites of other domains.
+pub(super) struct Noticing {
+    pub(super) site: Installed,
+    pub(super) delivering: Delivering,
     notices: Arc<InvitationNotices>,
     platform: Arc<Platform>,
     admin: ProfileId,
 }
 
 async fn noticing(member: bool) -> Noticing {
+    noticing_through(member, None).await
+}
+
+pub(super) async fn noticing_through(
+    member: bool,
+    sites: Option<Arc<dyn FederatedSites>>,
+) -> Noticing {
     let site = installed().await;
     if member {
         site.enrolled().await;
@@ -53,7 +62,11 @@ async fn noticing(member: bool) -> Noticing {
         site.recipient.clone(),
         site.organization,
     );
-    let notices = Arc::new(InvitationNotices::new(Arc::new(signing), platform.clone()));
+    let mut notices = InvitationNotices::new(Arc::new(signing), platform.clone());
+    if let Some(sites) = sites {
+        notices = notices.with_sites(sites);
+    }
+    let notices = Arc::new(notices);
     delivering.handler.notice_through(notices.clone());
     let admin = stored_profile(site.storage.as_ref(), "inviter").await;
     Noticing {
@@ -66,7 +79,7 @@ async fn noticing(member: bool) -> Noticing {
 }
 
 impl Noticing {
-    async fn invite(
+    pub(super) async fn invite(
         &self,
         username: &str,
         noticed: bool,
@@ -94,13 +107,18 @@ impl Noticing {
             .await
     }
 
-    /// The notices taken, each verified as the platform verifies it.
-    async fn taken(&self) -> Vec<Notice> {
+    /// The notices the platform took.
+    pub(super) async fn taken(&self) -> Vec<Notice> {
+        let taken = self.platform.taken.lock().unwrap().clone();
+        self.read(taken).await
+    }
+
+    /// The signed notices `taken`, each verified as its receiver verifies it.
+    pub(super) async fn read(&self, taken: Vec<Vec<u8>>) -> Vec<Notice> {
         let policy = StatusPolicy {
             issuer: StatusRequirement::Offline(OfflineLimits::ANY),
             authorities: StatusRequirement::Offline(OfflineLimits::ANY),
         };
-        let taken = self.platform.taken.lock().unwrap().clone();
         let mut read = Vec::new();
         for jws in taken {
             read.push(
@@ -190,9 +208,9 @@ async fn a_notice_is_repeated_until_the_platform_decides() {
 }
 
 // An installation outside the federation, or built for no platform, refuses
-// before an invitation exists, and so does a name of a domain's own
-// authority, which the platform does not hold; what is no username is a wrong
-// field. Bug prevented: an accepted invitation nobody would receive, or
+// before an invitation exists, and so does one that looks up no other sites
+// for a name of a domain, which the platform does not hold; what is no
+// username is a wrong field. Bug prevented: an accepted invitation nobody would receive, or
 // `kim#acme.corp` sent to the platform's own `kim`.
 #[tokio::test]
 async fn an_unreachable_authority_refuses_the_invitation() {

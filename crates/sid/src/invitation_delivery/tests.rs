@@ -18,6 +18,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 mod platform;
+mod site;
 
 /// The mails sent (mailbox, application and link), and whether the provider
 /// is down.

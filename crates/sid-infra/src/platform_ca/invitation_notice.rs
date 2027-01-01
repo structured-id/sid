@@ -51,6 +51,7 @@ pub(super) async fn hand_over(
     InvitationNoticeServiceClient::with_origin(peer.channel(), peer.origin())
         .max_decoding_message_size(MAX_ANSWER)
         .notify_invitation(NotifyInvitationRequest {
+            issuer_handle: peer.issuer_handle(),
             notice: notice.to_vec(),
         })
         .await

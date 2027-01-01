@@ -23,6 +23,7 @@ pub const PEER_METHODS: &[&str] = &[
     "/sid.v1.authn.OidcProviderService/GetJwks",
     "/sid.v1.authn.AuthService/OAuth2Token",
     "/sid.v1.federation.ClaimFreshnessService/CheckClaimFreshness",
+    "/sid.v1.federation.InvitationNoticeService/NotifyInvitation",
     "/sid.v1.federation.PlatformCaService/GetPlatformCas",
     "/sid.v1.federation.PlatformCaService/GetPlatformCaCrl",
 ];

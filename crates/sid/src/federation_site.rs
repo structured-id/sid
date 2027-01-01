@@ -25,8 +25,9 @@ use sid_authn::instance_secret::{self, InstanceSecretError};
 use sid_authn::work_runner::{RetrySchedule, WorkHandler, WorkOutcome};
 use sid_core::Error as SidError;
 use sid_core::models::{
-    AdmissionPublication, AuditEntry, ComparisonReason, InstanceSecret, IssuerAuthority,
-    LoginSettings, MutationContext, OrgId, PendingComparison, PlatformAdmissions, SiteEnrollment,
+    AdmissionPublication, AuditEntry, ComparisonReason, InstanceSecret, InviteReceiver,
+    IssuerAuthority, LoginSettings, MutationContext, OrgId, PendingComparison, PlatformAdmissions,
+    SiteEnrollment,
 };
 use sid_core::models::{ClaimedWork, NewWork, SITE_ADMISSION_PUBLICATION_KIND, WorkKind};
 use sid_fed::admission::{Admission, sealed};
@@ -36,6 +37,7 @@ use sid_fed::passport_path::AcceptedParticipant;
 use sid_fed::recipient::{PresentedIdentities, RecipientError};
 use sid_fed::site_key::{SiteKey, SiteKeyError};
 use sid_keys::KeyManager;
+use sid_plugin::federated_sites::AnsweredSite;
 use sid_plugin::registration_invitation::{InvitationError, InvitationTransport, IssuedInvitation};
 use sid_plugin::site_admission::{AdmissionPublisher, PublishError, Published};
 use sid_plugin::storage::StorageBackend;
@@ -722,6 +724,59 @@ impl FederationSite {
         let key = self.key().await?;
         sealed(NOTICE, &notice.payload(), |input| {
             Ok::<_, FederationSiteError>(key.sign(input))
+        })
+    }
+
+    /// The site another installation `answered` with, verified now: its
+    /// participant certificate under this installation's status policy, and
+    /// the entry as one that certificate lists. An answer naming any other
+    /// address is nobody's.
+    pub async fn verified_site(
+        &self,
+        answered: &AnsweredSite,
+    ) -> Result<(InviteReceiver, Mount), FederationSiteError> {
+        let policy = crate::login_settings::in_force(self.storage.as_ref())
+            .await?
+            .status_policy;
+        let accepted = self
+            .identities
+            .accept_participant(
+                &answered.certificate,
+                &answered.chain,
+                &policy,
+                SystemTime::now(),
+            )
+            .await
+            .map_err(FederationSiteError::Refused)?;
+        let mount = Mount::parse(&answered.mount)
+            .filter(|mount| accepted.participant.admits(mount))
+            .ok_or_else(|| FederationSiteError::NotAnEntry(answered.mount.clone()))?;
+        let site = InviteReceiver {
+            organization: accepted.participant.organization.into_uuid(),
+            site: accepted.participant.site.into_uuid(),
+        };
+        Ok((site, mount))
+    }
+
+    /// The site that took the notice `sent` to its entry `mount`, by its
+    /// signed `receipt`.
+    pub async fn receipt_signer(
+        &self,
+        receipt: &[u8],
+        sent: &[u8],
+        mount: &Mount,
+    ) -> Result<InviteReceiver, FederationSiteError> {
+        let policy = crate::login_settings::in_force(self.storage.as_ref())
+            .await?
+            .status_policy;
+        let took = self
+            .identities
+            .accept_invitation_receipt(receipt, (sent, mount), &policy, SystemTime::now())
+            .await
+            .map_err(FederationSiteError::Refused)?;
+        Ok(InviteReceiver {
+            organization: took.organization,
+            site: took.site,
         })
     }
 

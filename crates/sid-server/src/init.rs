@@ -2350,21 +2350,31 @@ pub(crate) fn build_platform_invitations(
 }
 
 /// What notices the invitations of the installation `site` stands for to the
-/// platform this build was made for; none for a build made for no platform.
+/// platform this build was made for and to the sites of other domains; none
+/// for a build made for no platform. Without a usable DNS resolver the
+/// platform alone is reached.
 pub(crate) fn invitation_notices(
     peers: &Peers,
     site: Arc<sid::federation_site::FederationSite>,
 ) -> anyhow::Result<Option<Arc<sid::invitation_notice::InvitationNotices>>> {
-    Ok(
-        sid_infra::platform_ca::invitation_notice::PlatformNotices::of_build(peers)
-            .context("the build's platform")?
-            .map(|platform| {
-                Arc::new(sid::invitation_notice::InvitationNotices::new(
-                    site,
-                    Arc::new(platform),
-                ))
-            }),
-    )
+    use sid::invitation_notice::InvitationNotices;
+    use sid_infra::platform_ca::federated_sites::DiscoveredSites;
+    use sid_infra::platform_ca::invitation_notice::PlatformNotices;
+    use sid_infra::platform_ca::site_discovery::SiteResolver;
+    let Some(platform) = PlatformNotices::of_build(peers).context("the build's platform")? else {
+        return Ok(None);
+    };
+    let mut notices = InvitationNotices::new(site, Arc::new(platform));
+    match SiteResolver::new() {
+        Ok(resolver) => {
+            notices = notices.with_sites(Arc::new(DiscoveredSites::new(peers, resolver)));
+        }
+        Err(reason) => tracing::warn!(
+            %reason,
+            "no DNS resolver for the sites of other domains; their usernames cannot be invited"
+        ),
+    }
+    Ok(Some(Arc::new(notices)))
 }
 
 /// The receivers `SID_EVENT_RECEIVERS` names (comma-separated; `none` for a

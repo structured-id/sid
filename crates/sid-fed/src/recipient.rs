@@ -474,6 +474,17 @@ pub trait PresentedIdentities: Send + Sync {
         at: SystemTime,
     ) -> Result<VerifiedAdmission, RecipientError>;
 
+    /// The receipt `jws` for the signed notice `sent` to exactly the entry
+    /// `mount`: the site that took it; see
+    /// [`Recipient::accept_invitation_receipt`].
+    async fn accept_invitation_receipt(
+        &self,
+        jws: &[u8],
+        sent: (&[u8], &Mount),
+        policy: &StatusPolicy,
+        at: SystemTime,
+    ) -> Result<crate::invitation_notice::ReceivingSite, RecipientError>;
+
     /// A site's question `jws` whether the fields it was given still hold,
     /// accepted as that site's own; see
     /// [`Recipient::accept_freshness_request`].
@@ -1886,6 +1897,16 @@ impl<V: Verdict> PresentedIdentities for Recipient<V> {
         at: SystemTime,
     ) -> Result<VerifiedAdmission, RecipientError> {
         Recipient::accept_admission(self, jws, policy, at).await
+    }
+
+    async fn accept_invitation_receipt(
+        &self,
+        jws: &[u8],
+        sent: (&[u8], &Mount),
+        policy: &StatusPolicy,
+        at: SystemTime,
+    ) -> Result<crate::invitation_notice::ReceivingSite, RecipientError> {
+        Recipient::accept_invitation_receipt(self, jws, sent, policy, at).await
     }
 
     async fn accept_freshness_request(

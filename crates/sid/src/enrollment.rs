@@ -14,7 +14,7 @@ use sid_core::models::{
     AuditEntry, BoundPage, EnrollmentMode, EnrollmentPolicy, Invite, InviteAddressee,
     InviteCreator, InviteDisplay, InviteFilter, InviteId, InviteStatus, MAX_INVITE_LABEL,
     MachineUserId, MutationContext, NewWork, OperationContext, PagePurpose, PrincipalType,
-    ProfileId, SecurityPolicy, generate_invite_code,
+    ProfileId, SecurityPolicy, generate_invite_code, is_full_domain, validate_corporate_login,
 };
 use sid_plugin::storage::StorageBackend;
 use sid_proto::keyed::admin::enrollment_service as keyed;
@@ -626,14 +626,28 @@ impl Enrollment {
                 let (Some(mail), Some(notices)) = (&self.mail, self.notices.get()) else {
                     return Err(EnrollmentError::NotConfigured("federation"));
                 };
-                // A name with a domain is its domain's own, never the
-                // platform's name spelled alike, and no such authority is
-                // reached from here.
-                if name.normalized.contains('#') || !notices.is_member().await? {
+                if !notices.is_member().await? {
                     return Err(EnrollmentError::NotConfigured("federation"));
                 }
-                crate::invitation_delivery::to_platform(mail.keys.as_ref(), invite, name.normalized)
-                    .await
+                let keys = mail.keys.as_ref();
+                let name = name.normalized;
+                // A name with a domain is its domain's own, never the
+                // platform's name spelled alike.
+                let delivery = if name.contains('#') {
+                    let (_, domain) =
+                        validate_corporate_login(&name).map_err(|e| refused(e.to_string()))?;
+                    if !is_full_domain(domain) {
+                        return Err(refused("not a username of a full domain".to_owned()));
+                    }
+                    if !notices.reaches_sites() {
+                        return Err(EnrollmentError::NotConfigured("federation"));
+                    }
+                    let domain = domain.to_owned();
+                    crate::invitation_delivery::to_site(keys, invite, name, domain).await
+                } else {
+                    crate::invitation_delivery::to_platform(keys, invite, name).await
+                };
+                delivery
                     .map(|delivery| (InviteAddressee::FederatedHolder, Some(delivery)))
                     .map_err(|e| internal("seal an invitation's receiver", e))
             }

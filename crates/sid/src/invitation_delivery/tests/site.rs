@@ -1,0 +1,296 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! Invitations for usernames of another domain: handed to the one site that
+//! serves the domain, which its own certificate and receipt prove.
+
+use std::collections::VecDeque;
+use std::time::{Duration, SystemTime};
+
+use sid_core::models::InviteReceiver;
+use sid_fed::invitation_notice::{RECEIPT, Receipt, statement_digest};
+use sid_fed::participant::Mount;
+use sid_fed::site_key::SiteKey;
+use sid_fed::site_statement::{StatedBy, sealed};
+use sid_fed::test_support::{OTHER_SITE_KEY, SITE_KEY, enroll, site_key, site_public_key};
+use sid_plugin::federated_sites::{
+    AnsweredSite, DomainSite, FederatedSites, SiteLookupError, Unpublished,
+};
+use sid_plugin::invitation_notice::NoticeError;
+use uuid::Uuid;
+
+use super::platform::{Noticing, noticing_through};
+use super::*;
+
+/// The entry of the receiving sites, on a host apart from the domain's.
+const MOUNT: &str = "https://b.sid.example.com";
+const DOMAIN: &str = "acme.example";
+
+fn id(last: u128) -> Uuid {
+    Uuid::from_u128(0x0192_f3a4_0000_7000_8000_0000_0000_0000 + last)
+}
+
+/// The site serving the domain, and another one of the same organization.
+fn serving() -> InviteReceiver {
+    InviteReceiver {
+        organization: id(0x0b0b),
+        site: id(0x0c0c),
+    }
+}
+
+fn sibling() -> InviteReceiver {
+    InviteReceiver {
+        site: id(1),
+        ..serving()
+    }
+}
+
+/// The key each of the two is enrolled with.
+fn seed(site: InviteReceiver) -> u8 {
+    if site == serving() {
+        OTHER_SITE_KEY
+    } else {
+        SITE_KEY
+    }
+}
+
+fn certificate(site: InviteReceiver) -> Vec<u8> {
+    let key = site_public_key(seed(site));
+    enroll(site.organization, site.site, &key, &[MOUNT])
+}
+
+fn answered(site: InviteReceiver) -> DomainSite {
+    DomainSite::Answered(AnsweredSite {
+        mount: MOUNT.into(),
+        certificate: certificate(site),
+        chain: vec![],
+    })
+}
+
+/// The federation: what the domain names, who signs receipts, and what was
+/// asked and handed over.
+struct Sites {
+    domain: Mutex<Result<DomainSite, SiteLookupError>>,
+    signer: Mutex<InviteReceiver>,
+    failures: Mutex<VecDeque<NoticeError>>,
+    asked: Mutex<Vec<(String, Unpublished)>>,
+    handed: Mutex<Vec<(String, Vec<u8>)>>,
+}
+
+impl Sites {
+    fn serving() -> Arc<Self> {
+        Arc::new(Self {
+            domain: Mutex::new(Ok(answered(serving()))),
+            signer: Mutex::new(serving()),
+            failures: Mutex::default(),
+            asked: Mutex::default(),
+            handed: Mutex::default(),
+        })
+    }
+
+    /// The domain names `site` from now on.
+    fn moves_to(&self, site: InviteReceiver) {
+        *self.domain.lock().unwrap() = Ok(answered(site));
+        *self.signer.lock().unwrap() = site;
+    }
+
+    fn handed(&self) -> Vec<Vec<u8>> {
+        let handed = self.handed.lock().unwrap();
+        handed.iter().map(|(_, notice)| notice.clone()).collect()
+    }
+}
+
+#[async_trait]
+impl FederatedSites for Sites {
+    async fn find(
+        &self,
+        domain: &str,
+        unpublished: Unpublished,
+    ) -> Result<DomainSite, SiteLookupError> {
+        let asked = (domain.to_owned(), unpublished);
+        self.asked.lock().unwrap().push(asked);
+        self.domain.lock().unwrap().clone()
+    }
+
+    async fn notify(&self, mount: &str, notice: &[u8]) -> Result<Vec<u8>, NoticeError> {
+        let handed = (mount.to_owned(), notice.to_vec());
+        self.handed.lock().unwrap().push(handed);
+        if let Some(failure) = self.failures.lock().unwrap().pop_front() {
+            return Err(failure);
+        }
+        let site = *self.signer.lock().unwrap();
+        let not_after = SystemTime::now() + Duration::from_secs(300);
+        let not_after = not_after.duration_since(SystemTime::UNIX_EPOCH).unwrap();
+        let receipt = Receipt {
+            by: StatedBy {
+                organization: site.organization,
+                site: site.site,
+                mount: Mount::parse(MOUNT).unwrap(),
+                not_after: not_after.as_secs().try_into().unwrap(),
+                certificate: certificate(site),
+                chain: vec![],
+            },
+            notice: statement_digest(notice),
+        };
+        let key = SiteKey::read(&site_key(seed(site))).unwrap();
+        Ok(sealed(RECEIPT, &receipt.payload(), |input| {
+            Ok::<_, std::convert::Infallible>(key.sign(input))
+        })
+        .unwrap())
+    }
+}
+
+/// An invitation for `kim` of the domain, and the delivery owed for it.
+async fn invited(sites: &Arc<Sites>) -> (Noticing, InviteId, ClaimedWork) {
+    let n = noticing_through(true, Some(sites.clone())).await;
+    let created = n
+        .invite(
+            "Kim#Acme.example",
+            true,
+            "0192f3a4-7c1e-4b2a-9d4e-3f5a6b7c8d41",
+        )
+        .await
+        .unwrap();
+    assert!(!format!("{created:?}").to_lowercase().contains("acme"));
+    let invite = created.id.unwrap().try_into().unwrap();
+    let [work] = <[ClaimedWork; 1]>::try_from(n.delivering.owed_deliveries().await).unwrap();
+    (n, invite, work)
+}
+
+async fn receiver(n: &Noticing, invite: InviteId) -> Option<InviteReceiver> {
+    let stored = n.site.storage.get_invite(invite).await.unwrap();
+    stored.unwrap().receiver
+}
+
+// A name of a domain is looked up by its domain alone and the notice goes to
+// the exact entry the domain's site answers with, which is kept as the
+// invite's receiver; neither the platform nor a local account spelled alike
+// is told. Bug prevented: the invited name leaking to a name server, or an
+// organization's user looked for at the platform.
+#[tokio::test]
+async fn a_name_of_a_domain_goes_to_the_site_serving_it() {
+    let sites = Sites::serving();
+    let (n, invite, work) = invited(&sites).await;
+    let local = n.delivering.holder("kim").await;
+    let outcome = n.delivering.handler.handle(&work).await;
+    assert_eq!(outcome, WorkOutcome::Done(None));
+
+    assert_eq!(
+        *sites.asked.lock().unwrap(),
+        [(DOMAIN.to_owned(), Unpublished::AskDomain)]
+    );
+    assert_eq!(sites.handed.lock().unwrap()[0].0, MOUNT);
+    let [notice] = &n.read(sites.handed()).await[..] else {
+        panic!("one notice is handed over");
+    };
+    assert_eq!(notice.username, "kim#acme.example");
+    assert_eq!(notice.invitation, invite.into_uuid());
+    assert_eq!(receiver(&n, invite).await, Some(serving()));
+    assert!(n.taken().await.is_empty());
+    assert!(n.delivering.listed(local).await.is_empty());
+}
+
+// Once a site may have taken the notice, only that site is ever told: the
+// domain naming another one, even of the same organization, ends the
+// delivery, and the same site is told again. Bug prevented: an answer lost on
+// the way inviting two users at two installations.
+#[tokio::test]
+async fn a_repeat_never_goes_to_another_site() {
+    for moved in [true, false] {
+        let sites = Sites::serving();
+        let (n, invite, work) = invited(&sites).await;
+        let lost = NoticeError::Unavailable("the answer was lost".into());
+        sites.failures.lock().unwrap().push_back(lost);
+        let handler = &n.delivering.handler;
+        let outcome = handler.handle(&work).await;
+        assert!(matches!(outcome, WorkOutcome::Retry(_)), "{outcome:?}");
+        if moved {
+            sites.moves_to(sibling());
+        }
+        let outcome = handler.handle(&work).await;
+        if moved {
+            assert!(matches!(outcome, WorkOutcome::Permanent(_)), "{outcome:?}");
+            assert_eq!(sites.handed().len(), 1);
+        } else {
+            assert_eq!(outcome, WorkOutcome::Done(None));
+            assert_eq!(sites.handed().len(), 2);
+        }
+        assert_eq!(receiver(&n, invite).await, Some(serving()));
+    }
+}
+
+// Nothing is handed over unless the domain's site is found and proven: an
+// outage is tried again, a disabled service and a refusal are final, and an
+// address the certificate does not list is nobody's. None of them falls back
+// to the platform. Bug prevented: an outage read as a missing site, or a
+// notice sent to whatever address an answer names.
+#[tokio::test]
+async fn only_a_proven_site_is_handed_the_notice() {
+    let elsewhere = DomainSite::Answered(AnsweredSite {
+        mount: "https://elsewhere.example.com".into(),
+        certificate: certificate(serving()),
+        chain: vec![],
+    });
+    for (domain, is_final) in [
+        (Ok(DomainSite::Disabled), true),
+        (Err(SiteLookupError::Refused("not served".into())), true),
+        (Err(SiteLookupError::Unavailable("away".into())), false),
+        (Ok(elsewhere), false),
+    ] {
+        let sites = Sites::serving();
+        let (n, invite, work) = invited(&sites).await;
+        *sites.domain.lock().unwrap() = domain.clone();
+        let outcome = n.delivering.handler.handle(&work).await;
+        match outcome {
+            WorkOutcome::Permanent(_) if is_final => {}
+            WorkOutcome::Retry(_) if !is_final => {}
+            other => panic!("{domain:?}: {other:?}"),
+        }
+        assert!(sites.handed().is_empty(), "{domain:?}");
+        assert!(n.taken().await.is_empty(), "{domain:?}");
+        assert_eq!(receiver(&n, invite).await, None, "{domain:?}");
+    }
+}
+
+// A receipt another site signed is not the receiver's word, though both
+// belong to one organization and share an entry. Bug prevented: a delivery
+// counted as done by a site that never took it.
+#[tokio::test]
+async fn a_receipt_of_another_site_is_refused() {
+    let sites = Sites::serving();
+    let (n, invite, work) = invited(&sites).await;
+    *sites.signer.lock().unwrap() = sibling();
+    let outcome = n.delivering.handler.handle(&work).await;
+    assert!(matches!(outcome, WorkOutcome::Permanent(_)), "{outcome:?}");
+    assert_eq!(receiver(&n, invite).await, Some(serving()));
+}
+
+// A name whose domain part is no full DNS domain names nobody's user: a
+// wrong field, and nothing is created or looked up.
+#[tokio::test]
+async fn a_name_without_a_full_domain_is_refused() {
+    let sites = Sites::serving();
+    let n = noticing_through(true, Some(sites.clone())).await;
+    for name in [
+        "kim#acme",
+        "kim#",
+        "kim#acme.example.",
+        "kim#a..example",
+        "#acme.example",
+    ] {
+        let refused = n
+            .invite(name, true, "0192f3a4-7c1e-4b2a-9d4e-3f5a6b7c8d42")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                refused,
+                EnrollmentError::InvalidField {
+                    field: "destination.federated_username",
+                    ..
+                }
+            ),
+            "{name}: {refused:?}"
+        );
+    }
+    assert!(n.delivering.owed_deliveries().await.is_empty());
+    assert!(sites.asked.lock().unwrap().is_empty());
+}

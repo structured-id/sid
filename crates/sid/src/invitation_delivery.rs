@@ -21,11 +21,10 @@ use sid_core::models::{
     ProfileEmailId, ProfileId, ReceivedInvitation, WorkKind,
 };
 use sid_keys::KeyManager;
-use sid_plugin::invitation_notice::NoticeError;
 use sid_plugin::storage::StorageBackend;
 
 use crate::action_pages::ActionPages;
-use crate::invitation_notice::{InvitationNotices, NotifyError};
+use crate::invitation_notice::InvitationNotices;
 
 /// The work delivering one invitation.
 pub const INVITE_DELIVERY_KIND: &str = "invite.delivery";
@@ -68,6 +67,9 @@ enum Destination {
     /// The platform, for the holder of this global username: it finds the
     /// holder and tells them, and keeps to that holder on a repeat.
     Platform { username: String },
+    /// The site serving `domain`, for the holder of its `username`
+    /// (`login#domain`): it finds the holder as the platform does.
+    Site { username: String, domain: String },
 }
 
 fn sealing_context(invite: InviteId) -> String {
@@ -109,6 +111,17 @@ pub async fn to_platform(
     username: String,
 ) -> Result<NewWork, SealedSecretError> {
     owed(keys, invite, &Destination::Platform { username }).await
+}
+
+/// The work having the site that serves `domain` tell the holder of its
+/// `username` of `invite`.
+pub async fn to_site(
+    keys: &dyn KeyManager,
+    invite: &Invite,
+    username: String,
+    domain: String,
+) -> Result<NewWork, SealedSecretError> {
+    owed(keys, invite, &Destination::Site { username, domain }).await
 }
 
 async fn owed(
@@ -201,10 +214,14 @@ impl InvitationDelivery {
         }
     }
 
-    /// Have the platform tell the holder of `username` of `invite`. Only its
-    /// refusal is final: a site whose certificate lapsed is renewed, and a
-    /// platform that is away answers later.
-    async fn notice(&self, invite: &Invite, username: &str) -> Result<WorkOutcome, WorkOutcome> {
+    /// Have the authority of `username` tell its holder of `invite`: the site
+    /// serving `domain`, or the platform for a name without one.
+    async fn notice(
+        &self,
+        invite: &Invite,
+        username: &str,
+        domain: Option<&str>,
+    ) -> Result<WorkOutcome, WorkOutcome> {
         let notices = self.notices.get().ok_or_else(|| {
             WorkOutcome::Retry("this installation notices no invitations now".into())
         })?;
@@ -212,16 +229,24 @@ impl InvitationDelivery {
             .application(invite)
             .await
             .map_err(|e| WorkOutcome::Retry(format!("read the application: {e}")))?;
-        notices
-            .notify_platform(invite, username, application.as_deref())
-            .await
-            .map(|()| WorkOutcome::Done(None))
-            .map_err(|e| match e {
-                NotifyError::Authority(NoticeError::Refused(why)) => {
-                    WorkOutcome::Permanent(format!("the platform refused the notice: {why}"))
-                }
-                other => WorkOutcome::Retry(other.to_string()),
-            })
+        let application = application.as_deref();
+        let noticed = match domain {
+            None => notices.notify_platform(invite, username, application).await,
+            Some(domain) => {
+                let name = (username, domain);
+                notices
+                    .notify_site(self.storage.as_ref(), invite, name, application)
+                    .await
+            }
+        };
+        noticed.map(|()| WorkOutcome::Done(None)).map_err(|e| {
+            let why = format!("notice the invitation: {e}");
+            if e.is_final() {
+                WorkOutcome::Permanent(why)
+            } else {
+                WorkOutcome::Retry(why)
+            }
+        })
     }
 
     /// The destination `sealed` holds for `invite`, or how the work ends
@@ -365,7 +390,12 @@ impl InvitationDelivery {
                 username,
                 mail,
             } => return self.list_to_holder(&invite, profile, username, mail).await,
-            Destination::Platform { username } => return self.notice(&invite, &username).await,
+            Destination::Platform { username } => {
+                return self.notice(&invite, &username, None).await;
+            }
+            Destination::Site { username, domain } => {
+                return self.notice(&invite, &username, Some(&domain)).await;
+            }
             Destination::HolderContact {
                 profile,
                 username,
