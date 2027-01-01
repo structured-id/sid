@@ -126,6 +126,31 @@ pub struct ReceivedInvitation {
     pub dismissed: bool,
 }
 
+/// The installation of another organization that took the notice of an
+/// invite: the one whose confirmation of the holder is accepted for it,
+/// whatever certificate that installation holds by then.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InviteReceiver {
+    pub organization: Uuid,
+    pub site: Uuid,
+}
+
+impl InviteReceiver {
+    /// The receiver two stored columns name; half of one is no receiver.
+    pub fn from_columns(
+        organization: Option<Uuid>,
+        site: Option<Uuid>,
+    ) -> crate::Result<Option<Self>> {
+        match (organization, site) {
+            (Some(organization), Some(site)) => Ok(Some(Self { organization, site })),
+            (None, None) => Ok(None),
+            _ => Err(crate::Error::Storage(
+                "an invite names half of its receiver".into(),
+            )),
+        }
+    }
+}
+
 // ── Invite entity ───────────────────────────────────────────────
 
 /// Invite code for gated registration.
@@ -163,6 +188,11 @@ pub struct Invite {
     /// code without a link.
     #[serde(default)]
     pub page: Option<BoundPage>,
+
+    /// The installation that took the invite's notice; `None` while none
+    /// did, and for an invite delivered here or by hand.
+    #[serde(default)]
+    pub receiver: Option<InviteReceiver>,
 
     pub created_at: Timestamp,
 }

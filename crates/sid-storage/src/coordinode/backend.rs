@@ -3048,6 +3048,15 @@ impl StorageBackend for CoordinodeBackend {
         CoordinodeBackend::revoke_invite(self, id, ctx).await
     }
 
+    async fn keep_invite_receiver(
+        &self,
+        id: InviteId,
+        receiver: sid_core::models::InviteReceiver,
+        ctx: MutationContext,
+    ) -> Result<Option<sid_core::models::InviteReceiver>> {
+        CoordinodeBackend::keep_invite_receiver(self, id, receiver, ctx).await
+    }
+
     async fn get_registration_source(
         &self,
         profile_id: ProfileId,

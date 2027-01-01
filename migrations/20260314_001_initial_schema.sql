@@ -1652,6 +1652,10 @@ CREATE TABLE invites (
     page_url text,
     application_id uuid,
     page_registration uuid,
+    -- The other installation that took the invite's notice, kept once.
+    receiver_organization uuid,
+    receiver_site uuid,
+    CONSTRAINT invites_whole_receiver CHECK (((receiver_organization IS NULL) = (receiver_site IS NULL))),
     CONSTRAINT invites_one_creator CHECK (((created_by IS NULL) <> (created_by_machine IS NULL))),
     CONSTRAINT invites_pkey PRIMARY KEY (id),
     CONSTRAINT invites_created_by_fkey FOREIGN KEY (created_by) REFERENCES profiles(id),

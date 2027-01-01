@@ -334,6 +334,7 @@ impl Installed {
             expires_at: None,
             active: true,
             page,
+            receiver: None,
             created_at: jiff::Timestamp::now(),
         };
         with(&mut invite);

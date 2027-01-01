@@ -3142,6 +3142,14 @@ impl sid_plugin::StorageBackend for MockStorage {
     async fn revoke_invite(&self, _: sid_core::models::InviteId, _: MutationContext) -> Result<()> {
         Ok(())
     }
+    async fn keep_invite_receiver(
+        &self,
+        _: sid_core::models::InviteId,
+        _: sid_core::models::InviteReceiver,
+        _: MutationContext,
+    ) -> Result<Option<sid_core::models::InviteReceiver>> {
+        Ok(None)
+    }
 
     // ── Registration source operations ──
     async fn get_registration_source(

@@ -14,8 +14,8 @@ use jiff::Timestamp;
 use sid_core::enrollment::EnrollmentDenialReason;
 use sid_core::models::{
     AuditEntry, BootstrapPolicy, CentralAdoption, CredentialId, EnrollmentGate, EnrollmentPolicy,
-    InstanceSecret, Invite, InviteConfig, InviteCreator, InviteFilter, InviteId, InviteRedemption,
-    MachineUserId, MutationContext, NewRegistration, PresentedInvite, ProfileId,
+    InstanceSecret, Invite, InviteConfig, InviteCreator, InviteFilter, InviteId, InviteReceiver,
+    InviteRedemption, MachineUserId, MutationContext, NewRegistration, PresentedInvite, ProfileId,
     ReceivedInvitation, RegistrationSource, RegistrationSourceType, RegistrationTarget,
     SourceRecording, UtmParams,
 };
@@ -36,7 +36,9 @@ const INVITE: &str = "i.id AS id, i.code AS code, i.created_by AS created_by,
     i.metadata_keys AS metadata_keys, i.metadata_values AS metadata_values,
     i.max_uses AS max_uses, i.use_count AS use_count, i.expires_at AS expires_at,
     i.active AS active, i.page_url AS page_url, i.application_id AS application_id,
-    i.page_registration AS page_registration, i.created_at AS created_at";
+    i.page_registration AS page_registration,
+    i.receiver_organization AS receiver_organization, i.receiver_site AS receiver_site,
+    i.created_at AS created_at";
 
 const SOURCE: &str = "s.profile_id AS profile_id, s.source_type AS source_type,
     s.source_id AS source_id, s.referrer_id AS referrer_id, s.utm_source AS utm_source,
@@ -337,6 +339,10 @@ fn invite(row: &Row) -> SidResult<Invite> {
             get_opt_text(row, "page_url")?.as_deref(),
             get_opt_id(row, "application_id")?,
             get_opt_uuid(row, "page_registration")?,
+        )?,
+        receiver: InviteReceiver::from_columns(
+            get_opt_uuid(row, "receiver_organization")?,
+            get_opt_uuid(row, "receiver_site")?,
         )?,
         created_at: get_time(row, "created_at")?,
     })
@@ -921,7 +927,9 @@ impl CoordinodeBackend {
                         metadata_values: $values, max_uses: $max_uses, use_count: $use_count,
                         expires_at: $expires_at, active: $active, page_url: $page_url,
                         application_id: $application_id,
-                        page_registration: $page_registration, created_at: $created_at})",
+                        page_registration: $page_registration,
+                        receiver_organization: $receiver_organization,
+                        receiver_site: $receiver_site, created_at: $created_at})",
                     Params::default()
                         .with("id", uuid(i.id.as_uuid()))
                         .with("code", Value::String(i.code.clone()))
@@ -951,6 +959,14 @@ impl CoordinodeBackend {
                         .with(
                             "page_registration",
                             opt_uuid(i.page.as_ref().and_then(|p| p.registration()).as_ref()),
+                        )
+                        .with(
+                            "receiver_organization",
+                            opt_uuid(i.receiver.as_ref().map(|r| &r.organization)),
+                        )
+                        .with(
+                            "receiver_site",
+                            opt_uuid(i.receiver.as_ref().map(|r| &r.site)),
                         )
                         .with("created_at", time(i.created_at)),
                 )?;
@@ -1086,6 +1102,37 @@ impl CoordinodeBackend {
                 Params::default().with("id", uuid(id.as_uuid())),
             )?;
             Ok(())
+        })
+        .await
+    }
+
+    pub(super) async fn keep_invite_receiver(
+        &self,
+        id: InviteId,
+        receiver: InviteReceiver,
+        ctx: MutationContext,
+    ) -> SidResult<Option<InviteReceiver>> {
+        self.transaction(move |tx| {
+            let rows = tx.run(
+                &format!("MATCH (i:SidInvite) WHERE i.id = $id RETURN {INVITE}"),
+                Params::default().with("id", uuid(id.as_uuid())),
+            )?;
+            let Some(held) = rows.first().map(invite).transpose()? else {
+                return Ok(Decision::Abandon(None));
+            };
+            if held.receiver.is_some() {
+                return Ok(Decision::Abandon(held.receiver));
+            }
+            tx.run(
+                "MATCH (i:SidInvite) WHERE i.id = $id
+                 SET i.receiver_organization = $organization, i.receiver_site = $site",
+                Params::default()
+                    .with("id", uuid(id.as_uuid()))
+                    .with("organization", uuid(&receiver.organization))
+                    .with("site", uuid(&receiver.site)),
+            )?;
+            finalize(tx, &format!("invite:{id}"), ctx.clone())?;
+            Ok(Decision::Commit(Some(receiver)))
         })
         .await
     }

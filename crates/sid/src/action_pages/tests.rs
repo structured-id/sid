@@ -491,6 +491,7 @@ async fn an_invite_links_to_its_target() {
         expires_at: None,
         active: true,
         page,
+        receiver: None,
         created_at: jiff::Timestamp::now(),
     };
 

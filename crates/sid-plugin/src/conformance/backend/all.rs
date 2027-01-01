@@ -512,7 +512,7 @@ macro_rules! __storage_shared_scenarios {
             test_profile_grant_write_contract test_ensure_system_project_concurrent
             test_cedar_policy_concurrent_update test_consent_roundtrip
             test_invite_list_pages_cover_each_invite_once test_invite_lifecycle test_invite_search
-            test_received_invitations
+            test_received_invitations test_invite_keeps_its_first_receiver
             test_registration_source_roundtrip test_access_request_decided_once
             test_access_request_approval_grants_the_role test_device_attestation_roundtrip
             test_revoked_key_clears_hardware_attestation test_security_signals_persist

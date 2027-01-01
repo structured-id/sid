@@ -5,9 +5,9 @@ use super::{SqliteBackend, col, dt_col, dt_col_opt, fmt_dt, fmt_dt_opt, insert_e
 use sid_core::{
     Error as SidError, Result as SidResult,
     models::{
-        CredentialId, Invite, InviteCreator, InviteFilter, InviteId, InviteRedemption,
-        MachineUserId, MutationContext, ProfileId, ReceivedInvitation, RegistrationSource,
-        RegistrationSourceType, UtmParams,
+        CredentialId, Invite, InviteCreator, InviteFilter, InviteId, InviteReceiver,
+        InviteRedemption, MachineUserId, MutationContext, ProfileId, ReceivedInvitation,
+        RegistrationSource, RegistrationSourceType, UtmParams,
     },
 };
 
@@ -15,7 +15,8 @@ use sid_core::{
 macro_rules! invite_columns {
     () => {
         "id, code, created_by, created_by_machine, created_by_name, metadata, max_uses, \
-         use_count, expires_at, active, page_url, application_id, page_registration, created_at"
+         use_count, expires_at, active, page_url, application_id, page_registration, \
+         receiver_organization, receiver_site, created_at"
     };
 }
 
@@ -63,6 +64,10 @@ fn row_to_invite(row: &sqlx::sqlite::SqliteRow) -> SidResult<Invite> {
             col::<Option<String>>(row, "page_url")?.as_deref(),
             col(row, "application_id")?,
             col(row, "page_registration")?,
+        )?,
+        receiver: InviteReceiver::from_columns(
+            col(row, "receiver_organization")?,
+            col(row, "receiver_site")?,
         )?,
         created_at: dt_col(row, "created_at")?,
     })
@@ -132,8 +137,8 @@ impl SqliteBackend {
                 InviteCreator::MachineUser(id) => (None, Some(id)),
             };
             sqlx::query(
-                "INSERT INTO invites (id, code, created_by, created_by_machine, created_by_name, metadata, max_uses, use_count, expires_at, active, page_url, application_id, created_at, page_registration) \
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO invites (id, code, created_by, created_by_machine, created_by_name, metadata, max_uses, use_count, expires_at, active, page_url, application_id, created_at, page_registration, receiver_organization, receiver_site) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             )
             .bind(invite.id)
             .bind(&invite.code)
@@ -149,6 +154,8 @@ impl SqliteBackend {
             .bind(invite.page.as_ref().and_then(|p| p.application()))
             .bind(fmt_dt(&invite.created_at))
             .bind(invite.page.as_ref().and_then(|p| p.registration()))
+            .bind(invite.receiver.map(|r| r.organization))
+            .bind(invite.receiver.map(|r| r.site))
             .execute(&mut *tx)
             .await
             .map_err(|e| insert_error("invite", e))?;
@@ -296,6 +303,32 @@ impl SqliteBackend {
             .await
             .map_err(|e| SidError::Storage(format!("Revoke invite failed: {e}")))?;
         Self::commit_mutation(tx, &format!("invite:{id}"), audit).await
+    }
+
+    pub(crate) async fn keep_invite_receiver_impl(
+        &self,
+        id: InviteId,
+        receiver: InviteReceiver,
+        ctx: MutationContext,
+    ) -> SidResult<Option<InviteReceiver>> {
+        let mut tx = self.begin_write().await?;
+        let kept = sqlx::query(
+            "UPDATE invites SET receiver_organization = ?, receiver_site = ? \
+             WHERE id = ? AND receiver_site IS NULL",
+        )
+        .bind(receiver.organization)
+        .bind(receiver.site)
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| SidError::Storage(format!("keep invite receiver: {e}")))?;
+        if kept.rows_affected() == 0 {
+            // Kept before, or no such invite.
+            drop(tx);
+            return Ok(self.get_invite_impl(id).await?.and_then(|i| i.receiver));
+        }
+        Self::commit_mutation(tx, &format!("invite:{id}"), ctx).await?;
+        Ok(Some(receiver))
     }
 
     pub(crate) async fn receive_invitation_impl(

@@ -1926,6 +1926,11 @@ CREATE TABLE IF NOT EXISTS invites (
     page_url           TEXT,
     application_id     BLOB CHECK (length(application_id) = 16),
     page_registration  BLOB CHECK (length(page_registration) = 16),
+    -- The other installation that took the invite's notice, kept once.
+    receiver_organization BLOB CHECK (length(receiver_organization) = 16),
+    receiver_site      BLOB CHECK (length(receiver_site) = 16),
+    CONSTRAINT invites_whole_receiver
+        CHECK ((receiver_organization IS NULL) = (receiver_site IS NULL)),
     CONSTRAINT invites_one_creator
         CHECK ((created_by IS NULL) <> (created_by_machine IS NULL))
 ) STRICT;

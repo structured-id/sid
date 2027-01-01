@@ -352,7 +352,8 @@ pub struct PostgresBackend {
 macro_rules! invite_columns {
     () => {
         "id, code, created_by, created_by_machine, created_by_name, metadata, max_uses, \
-         use_count, expires_at, active, page_url, application_id, page_registration, created_at"
+         use_count, expires_at, active, page_url, application_id, page_registration, \
+         receiver_organization, receiver_site, created_at"
     };
 }
 
@@ -10706,8 +10707,8 @@ impl StorageBackend for PostgresBackend {
                 sid_core::models::InviteCreator::MachineUser(id) => (None, Some(id)),
             };
             sqlx::query(
-                "INSERT INTO invites (id, code, created_by, created_by_machine, created_by_name, metadata, max_uses, use_count, expires_at, active, page_url, application_id, created_at, page_registration)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
+                "INSERT INTO invites (id, code, created_by, created_by_machine, created_by_name, metadata, max_uses, use_count, expires_at, active, page_url, application_id, created_at, page_registration, receiver_organization, receiver_site)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)",
             ).bind(invite.id)
             .bind(&invite.code)
             .bind(by_profile)
@@ -10722,6 +10723,8 @@ impl StorageBackend for PostgresBackend {
             .bind(invite.page.as_ref().and_then(|p| p.application()))
             .bind(invite.created_at.pg())
             .bind(invite.page.as_ref().and_then(|p| p.registration()))
+            .bind(invite.receiver.map(|r| r.organization))
+            .bind(invite.receiver.map(|r| r.site))
             .execute(&mut *tx)
             .await
             .map_err(|e| insert_error("invite", e))?;
@@ -11056,6 +11059,34 @@ impl StorageBackend for PostgresBackend {
             .await
             .map_err(|e| SidError::Storage(e.to_string()))?;
         Ok(())
+    }
+
+    async fn keep_invite_receiver(
+        &self,
+        id: InviteId,
+        receiver: sid_core::models::InviteReceiver,
+        ctx: MutationContext,
+    ) -> SidResult<Option<sid_core::models::InviteReceiver>> {
+        let storage = |e: sqlx::Error| SidError::Storage(format!("keep invite receiver: {e}"));
+        let mut tx = self.pool.begin().await.map_err(storage)?;
+        let kept = sqlx::query(
+            "UPDATE invites SET receiver_organization = $2, receiver_site = $3
+             WHERE id = $1 AND receiver_site IS NULL",
+        )
+        .bind(id)
+        .bind(receiver.organization)
+        .bind(receiver.site)
+        .execute(&mut *tx)
+        .await
+        .map_err(storage)?;
+        if kept.rows_affected() == 0 {
+            // Kept before, or no such invite.
+            drop(tx);
+            return Ok(self.get_invite(id).await?.and_then(|i| i.receiver));
+        }
+        Self::audit_in_tx(&mut tx, &format!("invite:{id}"), ctx).await?;
+        tx.commit().await.map_err(storage)?;
+        Ok(Some(receiver))
     }
 
     // === REGISTRATION SOURCE OPERATIONS ===

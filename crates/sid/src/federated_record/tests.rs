@@ -517,6 +517,7 @@ async fn an_invited_identity_spends_its_invitation_once() {
         expires_at: None,
         active: true,
         page: None,
+        receiver: None,
         created_at: jiff::Timestamp::now(),
     };
     storage

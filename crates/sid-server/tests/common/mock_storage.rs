@@ -7920,6 +7920,19 @@ impl StorageBackend for MockStorage {
     ) -> SidResult<()> {
         Ok(())
     }
+    async fn keep_invite_receiver(
+        &self,
+        id: sid_core::models::InviteId,
+        receiver: sid_core::models::InviteReceiver,
+        _: MutationContext,
+    ) -> SidResult<Option<sid_core::models::InviteReceiver>> {
+        let mut inner = self.inner.lock().unwrap();
+        Ok(inner
+            .invites
+            .iter_mut()
+            .find(|i| i.id == id)
+            .map(|invite| *invite.receiver.get_or_insert(receiver)))
+    }
     async fn get_registration_source(
         &self,
         _: ProfileId,

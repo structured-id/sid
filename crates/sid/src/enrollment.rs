@@ -508,6 +508,7 @@ impl Enrollment {
                     expires_at,
                     active: true,
                     page: self.invite_page(req.application_id.as_ref()).await?,
+                    receiver: None,
                     created_at: jiff::Timestamp::now(),
                 };
                 let response = invite_to_proto(&invite, None);
@@ -827,6 +828,7 @@ impl Enrollment {
                         expires_at,
                         active: true,
                         page: page.clone(),
+                        receiver: None,
                         created_at: now,
                     })
                     .collect();

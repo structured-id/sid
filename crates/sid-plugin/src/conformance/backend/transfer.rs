@@ -598,6 +598,7 @@ pub async fn test_enrollment_records_move_as_stored(backend: &dyn StorageBackend
         expires_at: None,
         active: true,
         page: None,
+        receiver: None,
         created_at: instant(),
     };
     backend

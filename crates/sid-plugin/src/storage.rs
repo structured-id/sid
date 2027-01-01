@@ -2770,6 +2770,16 @@ pub trait StorageBackend:
     /// Revoke an invite (set active = false).
     async fn revoke_invite(&self, id: InviteId, ctx: MutationContext) -> Result<()>;
 
+    /// Keep `receiver` as the installation that took the notice of invite
+    /// `id`, unless one is kept already: the first stays, with nothing
+    /// written. Returns the one kept; `None` when there is no such invite.
+    async fn keep_invite_receiver(
+        &self,
+        id: InviteId,
+        receiver: sid_core::models::InviteReceiver,
+        ctx: MutationContext,
+    ) -> Result<Option<sid_core::models::InviteReceiver>>;
+
     /// Record an invite as delivered to a Profile. One recorded before,
     /// dismissed or not, is `false` with nothing written.
     async fn receive_invitation(

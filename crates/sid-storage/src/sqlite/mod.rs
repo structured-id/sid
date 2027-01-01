@@ -3979,6 +3979,14 @@ impl StorageBackend for SqliteBackend {
     ) -> SidResult<()> {
         self.revoke_invite_impl(id, audit).await
     }
+    async fn keep_invite_receiver(
+        &self,
+        id: sid_core::models::InviteId,
+        receiver: sid_core::models::InviteReceiver,
+        ctx: MutationContext,
+    ) -> SidResult<Option<sid_core::models::InviteReceiver>> {
+        self.keep_invite_receiver_impl(id, receiver, ctx).await
+    }
     // === REGISTRATION SOURCE OPERATIONS ===
     async fn get_registration_source(
         &self,

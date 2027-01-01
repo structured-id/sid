@@ -1897,6 +1897,8 @@ pub struct InviteRow {
     pub page_url: Option<String>,
     pub application_id: Option<models::ApplicationId>,
     pub page_registration: Option<uuid::Uuid>,
+    pub receiver_organization: Option<uuid::Uuid>,
+    pub receiver_site: Option<uuid::Uuid>,
     pub created_at: PgTime,
 }
 
@@ -1930,6 +1932,10 @@ impl InviteRow {
                 self.page_url.as_deref(),
                 self.application_id,
                 self.page_registration,
+            )?,
+            receiver: models::InviteReceiver::from_columns(
+                self.receiver_organization,
+                self.receiver_site,
             )?,
             created_at: self.created_at.jiff(),
         })

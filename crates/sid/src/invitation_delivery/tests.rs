@@ -107,6 +107,7 @@ async fn delivering() -> Delivering {
         expires_at: Some(now + jiff::SignedDuration::from_hours(24)),
         active: true,
         page: pages.for_invite(Some(application.id)).await.unwrap(),
+        receiver: None,
         created_at: now,
     };
     storage

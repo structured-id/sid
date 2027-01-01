@@ -992,8 +992,61 @@ fn test_invite(created_by: ProfileId, max_uses: u32) -> sid_core::models::Invite
         expires_at: None,
         active: true,
         page: None,
+        receiver: None,
         created_at: Timestamp::now(),
     }
+}
+
+/// The installation that took an invite's notice is kept once: a second,
+/// also one racing the first, leaves the first and is told of it, and the
+/// invite is read back with it. An unknown invite keeps none. Bug
+/// prevented: a repeated notice moving the invite to another installation,
+/// whose confirmation would then spend it.
+pub async fn test_invite_keeps_its_first_receiver(backend: &dyn StorageBackend) {
+    use sid_core::models::{InviteId, InviteReceiver};
+    let receiver = || InviteReceiver {
+        organization: uuid::Uuid::now_v7(),
+        site: uuid::Uuid::now_v7(),
+    };
+    let admin = create_test_profile("receiver");
+    backend.create_profile(&admin, test_audit()).await.unwrap();
+    let noticed = test_invite(admin.id, 1);
+    let given = sid_core::models::Invite {
+        receiver: Some(receiver()),
+        ..test_invite(admin.id, 1)
+    };
+    backend
+        .create_invites(&[noticed.clone(), given.clone()], test_audit())
+        .await
+        .unwrap();
+    let stored = async |id: InviteId| backend.get_invite(id).await.unwrap().unwrap().receiver;
+    assert_eq!(stored(noticed.id).await, None);
+    assert_eq!(stored(given.id).await, given.receiver);
+
+    let (one, other) = (receiver(), receiver());
+    let (a, b) = tokio::join!(
+        backend.keep_invite_receiver(noticed.id, one, test_audit()),
+        backend.keep_invite_receiver(noticed.id, other, test_audit()),
+    );
+    let kept = stored(noticed.id).await;
+    assert!(kept == Some(one) || kept == Some(other), "{kept:?}");
+    assert_eq!(a.unwrap(), kept);
+    assert_eq!(b.unwrap(), kept);
+    assert_eq!(
+        backend
+            .keep_invite_receiver(noticed.id, receiver(), test_audit())
+            .await
+            .unwrap(),
+        kept
+    );
+    assert_eq!(stored(noticed.id).await, kept);
+    assert_eq!(
+        backend
+            .keep_invite_receiver(InviteId::generate(), one, test_audit())
+            .await
+            .unwrap(),
+        None
+    );
 }
 
 /// Paging through invites by offset sees every invite exactly once, also

@@ -180,6 +180,7 @@ fn test_invite_to_proto_names_its_creator() {
         expires_at: None,
         active: true,
         page: None,
+        receiver: None,
         created_at: jiff::Timestamp::now(),
     };
     assert!(matches!(

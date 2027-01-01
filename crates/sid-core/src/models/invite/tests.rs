@@ -41,6 +41,7 @@ fn make_test_invite() -> Invite {
         expires_at: None,
         active: true,
         page: None,
+        receiver: None,
         created_at: Timestamp::now(),
     }
 }
