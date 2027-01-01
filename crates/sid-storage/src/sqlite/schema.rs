@@ -1931,6 +1931,11 @@ CREATE TABLE IF NOT EXISTS invites (
     receiver_site      BLOB CHECK (length(receiver_site) = 16),
     -- When the mailed link confirmed a new account's address: it does once.
     mailbox_confirmed_at TEXT,
+    -- Who invites and to what, as the inviting application words it.
+    display_inviter    TEXT,
+    display_destination TEXT,
+    CONSTRAINT invites_whole_display
+        CHECK ((display_inviter IS NULL) = (display_destination IS NULL)),
     CONSTRAINT invites_whole_receiver
         CHECK ((receiver_organization IS NULL) = (receiver_site IS NULL)),
     CONSTRAINT invites_one_creator

@@ -763,6 +763,7 @@ async fn invited(
         active: true,
         page: None,
         receiver: None,
+        display: None,
         mailbox_confirmed_at: None,
         created_at: jiff::Timestamp::now(),
     };

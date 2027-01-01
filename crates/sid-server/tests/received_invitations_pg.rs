@@ -97,6 +97,14 @@ impl Account {
     }
 }
 
+/// Who invites and to what, as the inviter words it.
+fn labels() -> sid_proto::sid::v1::common::InviteDisplay {
+    sid_proto::sid::v1::common::InviteDisplay {
+        inviter_name: "Alex".into(),
+        destination_name: "Sunday lunch".into(),
+    }
+}
+
 impl Installation {
     async fn account(&self, roles: &[&str]) -> Account {
         let id = uuid::Uuid::now_v7().simple().to_string();
@@ -122,6 +130,7 @@ impl Installation {
             destination: Some(InviteDestination {
                 to: Some(To::LocalUsername(username.to_owned())),
             }),
+            display: Some(labels()),
             ..Default::default()
         };
         self.enrollment
@@ -198,7 +207,9 @@ async fn an_invitation_for_a_username_appears_in_its_holders_account() {
     );
     let [received] = <[ReceivedInvitation; 1]>::try_from(i.received(&holder).await).unwrap();
     assert_eq!(received.invite_id, invite.id);
-    assert_eq!(received.inviter_name, admin.username);
+    // The administrator's own name is never shown, only the inviter's words.
+    assert_eq!(received.display, Some(labels()));
+    assert_ne!(received.site_name, admin.username);
     assert_eq!(received.application_name, "");
     assert_eq!(Some(&received.open_url), invite.link.as_ref());
     assert!(received.received_at.is_some());

@@ -521,6 +521,7 @@ async fn an_invited_identity_spends_its_invitation_once() {
         active: true,
         page: None,
         receiver: None,
+        display: None,
         mailbox_confirmed_at: None,
         created_at: jiff::Timestamp::now(),
     };

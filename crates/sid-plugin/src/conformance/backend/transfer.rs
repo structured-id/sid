@@ -10,7 +10,7 @@ use sid_core::models::machine_user::CredentialStatus;
 use sid_core::models::{
     AccessRequest, AccessRequestStatus, ActionConfig, ActionOnError, ActionPoint, ActionType,
     AnomalyEventId, AnomalyEventRecord, ConnectorCredentialKind, ConnectorState, FlowAction,
-    FlowType, Invite, InviteCreator, InviteId, InviteRedemption, IpReputation,
+    FlowType, Invite, InviteCreator, InviteDisplay, InviteId, InviteRedemption, IpReputation,
     PasswordResetSession, PrincipalBindingId, PrincipalId, PrincipalType, ProfileId,
     ProvisioningConnector, ProvisioningCredential, ProvisioningDirection, QuarantinedPrincipal,
     RegistrationSource, ResetSessionStatus, StoredPrincipal, StoredUserHandle, WebAuthnUserHandle,
@@ -599,6 +599,10 @@ pub async fn test_enrollment_records_move_as_stored(backend: &dyn StorageBackend
         active: true,
         page: None,
         receiver: None,
+        display: Some(InviteDisplay {
+            inviter_name: "Олекса".into(),
+            destination_name: "Sunday 'lunch'".into(),
+        }),
         mailbox_confirmed_at: Some(instant()),
         created_at: instant(),
     };
@@ -647,12 +651,12 @@ pub async fn test_enrollment_records_move_as_stored(backend: &dyn StorageBackend
         vec![redemption]
     );
     assert_eq!(
-        backend
-            .get_invite(invite.id)
-            .await
-            .unwrap()
-            .map(|i| (i.use_count, i.mailbox_confirmed_at)),
-        Some((1, invite.mailbox_confirmed_at))
+        backend.get_invite(invite.id).await.unwrap().map(|i| (
+            i.use_count,
+            i.mailbox_confirmed_at,
+            i.display
+        )),
+        Some((1, invite.mailbox_confirmed_at, invite.display))
     );
 
     let mut source = RegistrationSource::from_invite(invite.id, Some("app".into()));

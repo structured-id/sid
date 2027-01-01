@@ -79,6 +79,13 @@ fn signed(kind: Kind, payload: &[u8], seed: u8) -> Vec<u8> {
     .unwrap()
 }
 
+fn labels(inviter: &str, destination: &str) -> InviteDisplay {
+    InviteDisplay {
+        inviter_name: inviter.into(),
+        destination_name: destination.into(),
+    }
+}
+
 fn notice() -> Notice {
     Notice {
         by: inviter(),
@@ -86,6 +93,7 @@ fn notice() -> Notice {
         username: "alice#acme.example.com".into(),
         inviter: "Recipes".into(),
         application: Some("Cookbook".into()),
+        display: Some(labels("Alex", "Sunday lunch")),
         ends_at: Some(now() + 3600),
     }
 }
@@ -206,6 +214,7 @@ async fn a_notice_is_its_sites_own() {
 fn a_notice_has_one_spelling_and_plain_names() {
     let bare = Notice {
         application: None,
+        display: None,
         ends_at: None,
         ..notice()
     };
@@ -218,12 +227,27 @@ fn a_notice_has_one_spelling_and_plain_names() {
         "Recipes\nOpen https://elsewhere.example.com".into(),
         "r".repeat(MAX_SHOWN_NAME + 1),
     ] {
-        let stated = Notice {
-            inviter: name,
-            ..notice()
-        };
-        assert!(Notice::read(&stated.payload()).is_err());
+        for stated in [
+            Notice {
+                inviter: name.clone(),
+                ..notice()
+            },
+            Notice {
+                display: Some(labels(&name, "Sunday lunch")),
+                ..notice()
+            },
+            Notice {
+                display: Some(labels("Alex", &name)),
+                ..notice()
+            },
+        ] {
+            assert!(Notice::read(&stated.payload()).is_err());
+        }
     }
+    // A label beside the two known ones is no part of a notice.
+    let mut worded: Value = serde_json::from_slice(&notice().payload()).unwrap();
+    worded["display"]["note"] = json!("more");
+    assert!(Notice::read(&serde_json::to_vec(&worded).unwrap()).is_err());
     let mut extra: Value = serde_json::from_slice(&bare.payload()).unwrap();
     extra["code"] = json!("secret");
     assert_eq!(

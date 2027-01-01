@@ -42,6 +42,7 @@ fn make_test_invite() -> Invite {
         active: true,
         page: None,
         receiver: None,
+        display: None,
         mailbox_confirmed_at: None,
         created_at: Timestamp::now(),
     }

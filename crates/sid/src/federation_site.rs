@@ -648,6 +648,7 @@ impl FederationSite {
             username: username.to_owned(),
             inviter: name.as_deref().and_then(shown_name).unwrap_or(host),
             application: application.and_then(shown_name),
+            display: invite.display.clone(),
             ends_at: invite.expires_at.map(jiff::Timestamp::as_second),
         };
         let key = self.key().await?;

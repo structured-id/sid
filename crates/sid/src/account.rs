@@ -467,6 +467,15 @@ impl Account {
             .list_received_invitations(caller.profile_id, offset, limit)
             .await?;
         let next_page_token = next_page(offset, limit, page.len());
+        if page.is_empty() {
+            return Ok(v1a::ListReceivedInvitationsResponse::default());
+        }
+        let site_name = self
+            .storage
+            .web_settings()
+            .await?
+            .and_then(|settings| settings.site_name)
+            .unwrap_or_default();
         let mut names: HashMap<_, String> = HashMap::new();
         let mut invitations = Vec::with_capacity(page.len());
         for (received, invite) in page {
@@ -489,11 +498,17 @@ impl Account {
             };
             invitations.push(v1a::ReceivedInvitation {
                 invite_id: Some(invite.id.into()),
-                inviter_name: invite.created_by_name,
+                site_name: site_name.clone(),
                 application_name,
                 open_url: link.into(),
                 received_at: Some(to_timestamp(received.received_at)),
                 expires_at: invite.expires_at.map(to_timestamp),
+                display: invite
+                    .display
+                    .map(|labels| sid_proto::sid::v1::common::InviteDisplay {
+                        inviter_name: labels.inviter_name,
+                        destination_name: labels.destination_name,
+                    }),
             });
         }
         Ok(v1a::ListReceivedInvitationsResponse {

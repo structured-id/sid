@@ -379,7 +379,8 @@ macro_rules! invite_columns {
     () => {
         "id, code, created_by, created_by_machine, created_by_name, metadata, max_uses, \
          use_count, expires_at, active, page_url, application_id, page_registration, \
-         receiver_organization, receiver_site, mailbox_confirmed_at, created_at"
+         receiver_organization, receiver_site, mailbox_confirmed_at, display_inviter, \
+         display_destination, created_at"
     };
 }
 
@@ -10733,8 +10734,8 @@ impl StorageBackend for PostgresBackend {
                 sid_core::models::InviteCreator::MachineUser(id) => (None, Some(id)),
             };
             sqlx::query(
-                "INSERT INTO invites (id, code, created_by, created_by_machine, created_by_name, metadata, max_uses, use_count, expires_at, active, page_url, application_id, created_at, page_registration, receiver_organization, receiver_site, mailbox_confirmed_at)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)",
+                "INSERT INTO invites (id, code, created_by, created_by_machine, created_by_name, metadata, max_uses, use_count, expires_at, active, page_url, application_id, created_at, page_registration, receiver_organization, receiver_site, mailbox_confirmed_at, display_inviter, display_destination)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)",
             ).bind(invite.id)
             .bind(&invite.code)
             .bind(by_profile)
@@ -10752,6 +10753,8 @@ impl StorageBackend for PostgresBackend {
             .bind(invite.receiver.map(|r| r.organization))
             .bind(invite.receiver.map(|r| r.site))
             .bind(invite.mailbox_confirmed_at.pg())
+            .bind(invite.display.as_ref().map(|d| &d.inviter_name))
+            .bind(invite.display.as_ref().map(|d| &d.destination_name))
             .execute(&mut *tx)
             .await
             .map_err(|e| insert_error("invite", e))?;

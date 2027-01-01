@@ -5,7 +5,7 @@ use super::{SqliteBackend, col, dt_col, dt_col_opt, fmt_dt, fmt_dt_opt, insert_e
 use sid_core::{
     Error as SidError, Result as SidResult,
     models::{
-        CredentialId, Invite, InviteCreator, InviteFilter, InviteId, InviteReceiver,
+        CredentialId, Invite, InviteCreator, InviteDisplay, InviteFilter, InviteId, InviteReceiver,
         InviteRedemption, MachineUserId, MutationContext, ProfileId, ReceivedInvitation,
         RegistrationSource, RegistrationSourceType, UtmParams,
     },
@@ -16,7 +16,8 @@ macro_rules! invite_columns {
     () => {
         "id, code, created_by, created_by_machine, created_by_name, metadata, max_uses, \
          use_count, expires_at, active, page_url, application_id, page_registration, \
-         receiver_organization, receiver_site, mailbox_confirmed_at, created_at"
+         receiver_organization, receiver_site, mailbox_confirmed_at, display_inviter, \
+         display_destination, created_at"
     };
 }
 
@@ -64,6 +65,10 @@ fn row_to_invite(row: &sqlx::sqlite::SqliteRow) -> SidResult<Invite> {
             col::<Option<String>>(row, "page_url")?.as_deref(),
             col(row, "application_id")?,
             col(row, "page_registration")?,
+        )?,
+        display: InviteDisplay::from_columns(
+            col(row, "display_inviter")?,
+            col(row, "display_destination")?,
         )?,
         receiver: InviteReceiver::from_columns(
             col(row, "receiver_organization")?,
@@ -138,8 +143,8 @@ impl SqliteBackend {
                 InviteCreator::MachineUser(id) => (None, Some(id)),
             };
             sqlx::query(
-                "INSERT INTO invites (id, code, created_by, created_by_machine, created_by_name, metadata, max_uses, use_count, expires_at, active, page_url, application_id, created_at, page_registration, receiver_organization, receiver_site, mailbox_confirmed_at) \
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO invites (id, code, created_by, created_by_machine, created_by_name, metadata, max_uses, use_count, expires_at, active, page_url, application_id, created_at, page_registration, receiver_organization, receiver_site, mailbox_confirmed_at, display_inviter, display_destination) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             )
             .bind(invite.id)
             .bind(&invite.code)
@@ -158,6 +163,8 @@ impl SqliteBackend {
             .bind(invite.receiver.map(|r| r.organization))
             .bind(invite.receiver.map(|r| r.site))
             .bind(fmt_dt_opt(invite.mailbox_confirmed_at))
+            .bind(invite.display.as_ref().map(|d| &d.inviter_name))
+            .bind(invite.display.as_ref().map(|d| &d.destination_name))
             .execute(&mut *tx)
             .await
             .map_err(|e| insert_error("invite", e))?;

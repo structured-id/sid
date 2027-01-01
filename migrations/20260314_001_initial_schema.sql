@@ -1657,6 +1657,10 @@ CREATE TABLE invites (
     receiver_site uuid,
     -- When the mailed link confirmed a new account's address: it does once.
     mailbox_confirmed_at timestamp with time zone,
+    -- Who invites and to what, as the inviting application words it.
+    display_inviter text,
+    display_destination text,
+    CONSTRAINT invites_whole_display CHECK (((display_inviter IS NULL) = (display_destination IS NULL))),
     CONSTRAINT invites_whole_receiver CHECK (((receiver_organization IS NULL) = (receiver_site IS NULL))),
     CONSTRAINT invites_one_creator CHECK (((created_by IS NULL) <> (created_by_machine IS NULL))),
     CONSTRAINT invites_pkey PRIMARY KEY (id),

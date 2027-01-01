@@ -14,10 +14,10 @@ use jiff::Timestamp;
 use sid_core::enrollment::EnrollmentDenialReason;
 use sid_core::models::{
     AuditEntry, BootstrapPolicy, CentralAdoption, CredentialId, EnrollmentGate, EnrollmentPolicy,
-    InstanceSecret, Invite, InviteConfig, InviteCreator, InviteFilter, InviteId, InviteReceiver,
-    InviteRedemption, MachineUserId, MutationContext, NewRegistration, PresentedInvite, ProfileId,
-    ReceivedInvitation, RegistrationSource, RegistrationSourceType, RegistrationTarget,
-    SourceRecording, UtmParams,
+    InstanceSecret, Invite, InviteConfig, InviteCreator, InviteDisplay, InviteFilter, InviteId,
+    InviteReceiver, InviteRedemption, MachineUserId, MutationContext, NewRegistration,
+    PresentedInvite, ProfileId, ReceivedInvitation, RegistrationSource, RegistrationSourceType,
+    RegistrationTarget, SourceRecording, UtmParams,
 };
 use sid_core::{Error as SidError, Result as SidResult};
 
@@ -38,7 +38,8 @@ const INVITE: &str = "i.id AS id, i.code AS code, i.created_by AS created_by,
     i.active AS active, i.page_url AS page_url, i.application_id AS application_id,
     i.page_registration AS page_registration,
     i.receiver_organization AS receiver_organization, i.receiver_site AS receiver_site,
-    i.mailbox_confirmed_at AS mailbox_confirmed_at, i.created_at AS created_at";
+    i.mailbox_confirmed_at AS mailbox_confirmed_at, i.display_inviter AS display_inviter,
+    i.display_destination AS display_destination, i.created_at AS created_at";
 
 const SOURCE: &str = "s.profile_id AS profile_id, s.source_type AS source_type,
     s.source_id AS source_id, s.referrer_id AS referrer_id, s.utm_source AS utm_source,
@@ -339,6 +340,10 @@ fn invite(row: &Row) -> SidResult<Invite> {
             get_opt_text(row, "page_url")?.as_deref(),
             get_opt_id(row, "application_id")?,
             get_opt_uuid(row, "page_registration")?,
+        )?,
+        display: InviteDisplay::from_columns(
+            get_opt_text(row, "display_inviter")?,
+            get_opt_text(row, "display_destination")?,
         )?,
         receiver: InviteReceiver::from_columns(
             get_opt_uuid(row, "receiver_organization")?,
@@ -970,6 +975,8 @@ impl CoordinodeBackend {
                         receiver_organization: $receiver_organization,
                         receiver_site: $receiver_site,
                         mailbox_confirmed_at: $mailbox_confirmed_at,
+                        display_inviter: $display_inviter,
+                        display_destination: $display_destination,
                         created_at: $created_at})",
                     Params::default()
                         .with("id", uuid(i.id.as_uuid()))
@@ -1010,6 +1017,14 @@ impl CoordinodeBackend {
                             opt_uuid(i.receiver.as_ref().map(|r| &r.site)),
                         )
                         .with("mailbox_confirmed_at", opt_time(i.mailbox_confirmed_at))
+                        .with(
+                            "display_inviter",
+                            opt_text(i.display.as_ref().map(|d| d.inviter_name.as_str())),
+                        )
+                        .with(
+                            "display_destination",
+                            opt_text(i.display.as_ref().map(|d| d.destination_name.as_str())),
+                        )
                         .with("created_at", time(i.created_at)),
                 )?;
             }

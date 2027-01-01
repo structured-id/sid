@@ -118,6 +118,7 @@ async fn delivering_over(
         active: true,
         page: pages.for_invite(Some(application.id)).await.unwrap(),
         receiver: None,
+        display: None,
         mailbox_confirmed_at: None,
         created_at: now,
     };
@@ -678,6 +679,33 @@ async fn an_undeliverable_invitation_is_not_created() {
             ..
         }
     ));
+    // A label that cannot be shown creates nothing and names its field.
+    let labelled = |inviter: &str, destination: &str| v1::CreateInviteRequest {
+        display: Some(sid_proto::sid::v1::common::InviteDisplay {
+            inviter_name: inviter.into(),
+            destination_name: destination.into(),
+        }),
+        ..to("kim@example.com")
+    };
+    let overlong = "я".repeat(129);
+    for (request, key, expected) in [
+        (
+            labelled(" ", "Sunday lunch"),
+            "0192f3a4-7c1e-4b2a-9d4e-3f5a6b7c8d15",
+            "display.inviter_name",
+        ),
+        (
+            labelled("Alex", &overlong),
+            "0192f3a4-7c1e-4b2a-9d4e-3f5a6b7c8d16",
+            "display.destination_name",
+        ),
+    ] {
+        let refusal = refused(enrollment(true, true), request, key).await;
+        assert!(
+            matches!(refusal, EnrollmentError::InvalidField { field, .. } if field == expected),
+            "{refusal:?}"
+        );
+    }
     let to_installation = v1::CreateInviteRequest {
         application_id: None,
         ..to("kim@example.com")
@@ -700,11 +728,39 @@ async fn an_undeliverable_invitation_is_not_created() {
 fn the_name_and_the_link_are_escaped() {
     let (subject, body, text) = standard_text(&InvitationMail {
         mailbox: "kim@example.com".into(),
+        site: None,
         application: Some("<b>Shop</b>".into()),
+        display: None,
         link: SecretString::from("https://shop.example.com/join?a=1&invite=ABCD2345".to_owned()),
     });
     assert_eq!(subject, "You are invited to <b>Shop</b>");
     assert!(body.contains("an account for &lt;b&gt;Shop&lt;/b&gt;."));
     assert!(body.contains("href=\"https://shop.example.com/join?a=1&amp;invite=ABCD2345\""));
     assert!(text.contains("https://shop.example.com/join?a=1&invite=ABCD2345"));
+}
+
+// With labels the mail says who invites and to what, as text, and still names
+// the application and the installation by SID's own records. Bug prevented: an
+// application's words passing for the installation's, or as markup.
+#[test]
+fn the_labels_say_who_invites_and_to_what() {
+    let (subject, body, text) = standard_text(&InvitationMail {
+        mailbox: "kim@example.com".into(),
+        site: Some("Example ID".into()),
+        application: Some("Recipes".into()),
+        display: Some(sid_core::models::InviteDisplay {
+            inviter_name: "<i>Alex</i>".into(),
+            destination_name: "Sunday lunch".into(),
+        }),
+        link: SecretString::from("https://recipes.example.com/join".to_owned()),
+    });
+    assert_eq!(subject, "<i>Alex</i> invited you to Sunday lunch");
+    assert!(body.contains(
+        "<p>&lt;i&gt;Alex&lt;/i&gt; invited you to Sunday lunch in Recipes. \
+         This invitation was sent by Example ID.</p>"
+    ));
+    assert!(text.contains(
+        "<i>Alex</i> invited you to Sunday lunch in Recipes. \
+         This invitation was sent by Example ID.\n"
+    ));
 }

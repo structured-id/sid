@@ -11,9 +11,10 @@ use sid_authn::caller::{Caller, CallerError};
 use sid_authn::operation::{CommandError, Effect, KeyedCommand, OperationError};
 use sid_core::Error as SidError;
 use sid_core::models::{
-    AuditEntry, BoundPage, EnrollmentMode, EnrollmentPolicy, Invite, InviteCreator, InviteFilter,
-    InviteId, InviteStatus, MachineUserId, MutationContext, NewWork, OperationContext, PagePurpose,
-    PrincipalType, ProfileId, SecurityPolicy, generate_invite_code,
+    AuditEntry, BoundPage, EnrollmentMode, EnrollmentPolicy, Invite, InviteCreator, InviteDisplay,
+    InviteFilter, InviteId, InviteStatus, MAX_INVITE_LABEL, MachineUserId, MutationContext,
+    NewWork, OperationContext, PagePurpose, PrincipalType, ProfileId, SecurityPolicy,
+    generate_invite_code,
 };
 use sid_plugin::storage::StorageBackend;
 use sid_proto::keyed::admin::enrollment_service as keyed;
@@ -522,6 +523,7 @@ impl Enrollment {
                     expires_at,
                     active: true,
                     page: self.invite_page(req.application_id.as_ref()).await?,
+                    display: shown_labels(req.display.as_ref())?,
                     receiver: None,
                     mailbox_confirmed_at: None,
                     created_at: jiff::Timestamp::now(),
@@ -864,6 +866,7 @@ impl Enrollment {
                         expires_at,
                         active: true,
                         page: page.clone(),
+                        display: None,
                         receiver: None,
                         mailbox_confirmed_at: None,
                         created_at: now,
@@ -1012,6 +1015,27 @@ fn source_type_to_proto(
 /// `invite` as the API returns it: `created_by` names only a Profile creator,
 /// a machine user creator has its own field. `link` is its link while it has
 /// one.
+/// The labels a request has the invited user shown.
+fn shown_labels(
+    display: Option<&sid_proto::sid::v1::common::InviteDisplay>,
+) -> Result<Option<InviteDisplay>, EnrollmentError> {
+    display
+        .map(|labels| {
+            InviteDisplay::new(labels.inviter_name.clone(), labels.destination_name.clone())
+                .map_err(|label| {
+                    let field = match label {
+                        "inviter_name" => "display.inviter_name",
+                        _ => "display.destination_name",
+                    };
+                    invalid_field(
+                        field,
+                        format!("not plain text of 1 to {MAX_INVITE_LABEL} bytes"),
+                    )
+                })
+        })
+        .transpose()
+}
+
 fn invite_to_proto(invite: &Invite, link: Option<url::Url>) -> v1::Invite {
     use v1::invite::CreatedBy;
     let created_by = match invite.created_by {

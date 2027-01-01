@@ -17,7 +17,7 @@ use sid_authn::auth_mail::{MailError, outcome_of};
 use sid_authn::sealed_secret::{self, SealedSecretError};
 use sid_authn::work_runner::{RetrySchedule, WorkHandler, WorkOutcome};
 use sid_core::models::{
-    AuditEntry, ClaimedWork, Invite, InviteId, NewWork, PrincipalType, ProfileEmail,
+    AuditEntry, ClaimedWork, Invite, InviteDisplay, InviteId, NewWork, PrincipalType, ProfileEmail,
     ProfileEmailId, ProfileId, ReceivedInvitation, WorkKind,
 };
 use sid_keys::KeyManager;
@@ -132,8 +132,12 @@ async fn owed(
 /// One invitation mail, as an attempt sends it.
 pub struct InvitationMail {
     pub mailbox: String,
+    /// The inviting installation, when it has a name.
+    pub site: Option<String>,
     /// The application the user is invited to; `None` for the installation.
     pub application: Option<String>,
+    /// Who invites and to what, in the application's own words.
+    pub display: Option<InviteDisplay>,
     /// The link with the code; it exists only for this attempt.
     pub link: SecretString,
 }
@@ -375,10 +379,17 @@ impl InvitationDelivery {
         };
         let mail = InvitationMail {
             mailbox,
+            site: self
+                .storage
+                .web_settings()
+                .await
+                .map_err(|e| retry("read the installation's name", e))?
+                .and_then(|settings| settings.site_name),
             application: self
                 .application(&invite)
                 .await
                 .map_err(|e| retry("read the application", e))?,
+            display: invite.display,
             link: SecretString::from(link.to_string()),
         };
         Ok(match self.mailer.invite(&mail).await {
@@ -413,31 +424,46 @@ impl WorkHandler for InvitationDelivery {
 pub(crate) fn standard_text(mail: &InvitationMail) -> (String, String, String) {
     use sid_plugin::notification::html;
     let link = mail.link.expose_secret();
-    let (subject, to) = match &mail.application {
-        Some(name) => (
+    let (subject, mut said) = match (&mail.display, &mail.application) {
+        (Some(labels), application) => {
+            let subject = format!(
+                "{} invited you to {}",
+                labels.inviter_name, labels.destination_name
+            );
+            let said = match application {
+                Some(name) => format!("{subject} in {name}."),
+                None => format!("{subject}."),
+            };
+            (subject, said)
+        }
+        (None, Some(name)) => (
             format!("You are invited to {name}"),
-            format!("create an account for {name}"),
+            format!("You are invited to create an account for {name}."),
         ),
-        None => (
+        (None, None) => (
             "You are invited to create an account".to_owned(),
-            "create an account".to_owned(),
+            "You are invited to create an account.".to_owned(),
         ),
     };
+    // Apart from the application's own words: whose message this is.
+    if let Some(site) = &mail.site {
+        said.push_str(&format!(" This invitation was sent by {site}."));
+    }
     let closing = "The link is for you alone. If you did not expect this invitation, \
                    ignore this message: nothing is created until you accept.";
     (
         subject,
         format!(
             "<h2>You are invited</h2>\
-             <p>You are invited to {to}.</p>\
+             <p>{said}</p>\
              <p><a href=\"{link}\">Accept the invitation</a></p>\
              <p>{closing}</p>",
-            to = html(&to),
+            said = html(&said),
             link = html(link),
         ),
         format!(
             "You are invited\n\n\
-             You are invited to {to}.\n\
+             {said}\n\
              Accept the invitation: {link}\n\n\
              {closing}"
         ),

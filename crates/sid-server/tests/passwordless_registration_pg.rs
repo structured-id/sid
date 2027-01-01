@@ -645,6 +645,7 @@ async fn a_mailed_invitation_replaces_the_code(
         active: true,
         page: None,
         receiver: None,
+        display: None,
         mailbox_confirmed_at: None,
         created_at: jiff::Timestamp::now(),
     };

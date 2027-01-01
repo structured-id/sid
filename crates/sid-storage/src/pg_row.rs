@@ -1900,6 +1900,8 @@ pub struct InviteRow {
     pub receiver_organization: Option<uuid::Uuid>,
     pub receiver_site: Option<uuid::Uuid>,
     pub mailbox_confirmed_at: Option<PgTime>,
+    pub display_inviter: Option<String>,
+    pub display_destination: Option<String>,
     pub created_at: PgTime,
 }
 
@@ -1933,6 +1935,10 @@ impl InviteRow {
                 self.page_url.as_deref(),
                 self.application_id,
                 self.page_registration,
+            )?,
+            display: models::InviteDisplay::from_columns(
+                self.display_inviter,
+                self.display_destination,
             )?,
             receiver: models::InviteReceiver::from_columns(
                 self.receiver_organization,

@@ -31,6 +31,7 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use sid_core::models::InviteDisplay;
 use uuid::Uuid;
 
 use crate::participant::Participant;
@@ -68,7 +69,7 @@ pub const OPEN_ROUTE: &str = "/auth/invitations/";
 pub const MAX_USERNAME: usize = 320;
 
 /// The longest name shown to the holder, in bytes.
-pub const MAX_SHOWN_NAME: usize = 256;
+pub const MAX_SHOWN_NAME: usize = sid_core::models::MAX_INVITE_LABEL;
 
 /// The digest of a signed statement, over the exact bytes received: what an
 /// answer to it binds to.
@@ -88,10 +89,13 @@ pub struct Notice {
     /// The username as the inviter gave it. Its form and scope are the
     /// receiver's to check.
     pub username: String,
-    /// Who invites, as the site names itself to the holder.
+    /// The inviting site, as it names itself to the holder.
     pub inviter: String,
     /// The application the holder is invited to; none for the site itself.
     pub application: Option<String>,
+    /// Who invites and to what, in the application's own words, which the
+    /// site passes on and does not vouch for; none when it gave none.
+    pub display: Option<InviteDisplay>,
     /// When the invitation ends, in Unix seconds; none for one without an
     /// end.
     pub ends_at: Option<i64>,
@@ -109,6 +113,16 @@ fn shown(value: &Value, longest: usize) -> Result<String, SiteStatementError> {
         .ok_or(SiteStatementError::Statement(
             "without a name that can be shown",
         ))
+}
+
+/// The application's labels `value` holds. A member besides them is refused
+/// by [`spelled`]: it is not written back.
+fn display(value: &Value) -> Result<InviteDisplay, SiteStatementError> {
+    let label = |name: &str| shown(&value[name], MAX_SHOWN_NAME);
+    Ok(InviteDisplay {
+        inviter_name: label("inviter_name")?,
+        destination_name: label("destination_name")?,
+    })
 }
 
 /// `read` is the statement only in the one spelling its `written` bytes are.
@@ -131,6 +145,15 @@ impl Notice {
         if let Some(application) = &self.application {
             own.push(("application", json!(application)));
         }
+        if let Some(display) = &self.display {
+            own.push((
+                "display",
+                json!({
+                    "destination_name": display.destination_name,
+                    "inviter_name": display.inviter_name,
+                }),
+            ));
+        }
         if let Some(ends_at) = self.ends_at {
             own.push(("ends_at", json!(ends_at)));
         }
@@ -144,7 +167,7 @@ impl Notice {
             NOTICE,
             bytes,
             &["invitation", "inviter", "username"],
-            &["application", "ends_at"],
+            &["application", "display", "ends_at"],
         )?;
         let notice = Self {
             by,
@@ -155,6 +178,7 @@ impl Notice {
                 .get("application")
                 .map(|name| shown(name, MAX_SHOWN_NAME))
                 .transpose()?,
+            display: own.get("display").map(display).transpose()?,
             ends_at: own.get("ends_at").map(second).transpose()?,
         };
         let written = notice.payload();

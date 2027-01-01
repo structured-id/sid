@@ -1052,6 +1052,7 @@ async fn activity(source: &SqliteBackend, installation: &Installation, profile: 
             organization: uuid::Uuid::now_v7(),
             site: uuid::Uuid::now_v7(),
         }),
+        display: None,
         mailbox_confirmed_at: Some(now),
         created_at: now,
     };

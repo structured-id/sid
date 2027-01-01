@@ -993,6 +993,7 @@ fn test_invite(created_by: ProfileId, max_uses: u32) -> sid_core::models::Invite
         active: true,
         page: None,
         receiver: None,
+        display: None,
         mailbox_confirmed_at: None,
         created_at: Timestamp::now(),
     }

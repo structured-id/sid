@@ -181,6 +181,7 @@ fn test_invite_to_proto_names_its_creator() {
         active: true,
         page: None,
         receiver: None,
+        display: None,
         mailbox_confirmed_at: None,
         created_at: jiff::Timestamp::now(),
     };

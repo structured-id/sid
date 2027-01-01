@@ -151,6 +151,59 @@ impl InviteReceiver {
     }
 }
 
+/// The longest label an invited user is shown, in bytes of UTF-8.
+pub const MAX_INVITE_LABEL: usize = 256;
+
+/// Whether `text` can be shown as a label of an invitation: not blank,
+/// bounded, and without control characters, which could rearrange the message
+/// around it.
+pub fn is_invite_label(text: &str) -> bool {
+    !text.trim().is_empty() && text.len() <= MAX_INVITE_LABEL && !text.chars().any(char::is_control)
+}
+
+/// What the invited user is shown, in the inviting application's own words.
+/// It verifies nobody and grants nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InviteDisplay {
+    /// Who invites.
+    pub inviter_name: String,
+    /// What the user is invited to.
+    pub destination_name: String,
+}
+
+impl InviteDisplay {
+    /// The labels, or the name of the first that cannot be shown.
+    pub fn new(inviter_name: String, destination_name: String) -> Result<Self, &'static str> {
+        if !is_invite_label(&inviter_name) {
+            return Err("inviter_name");
+        }
+        if !is_invite_label(&destination_name) {
+            return Err("destination_name");
+        }
+        Ok(Self {
+            inviter_name,
+            destination_name,
+        })
+    }
+
+    /// The labels two stored columns hold; one alone is no display.
+    pub fn from_columns(
+        inviter_name: Option<String>,
+        destination_name: Option<String>,
+    ) -> crate::Result<Option<Self>> {
+        match (inviter_name, destination_name) {
+            (Some(inviter_name), Some(destination_name)) => Ok(Some(Self {
+                inviter_name,
+                destination_name,
+            })),
+            (None, None) => Ok(None),
+            _ => Err(crate::Error::Storage(
+                "an invite holds half of its display".into(),
+            )),
+        }
+    }
+}
+
 // ── Invite entity ───────────────────────────────────────────────
 
 /// Invite code for gated registration.
@@ -188,6 +241,11 @@ pub struct Invite {
     /// code without a link.
     #[serde(default)]
     pub page: Option<BoundPage>,
+
+    /// What the invited user is shown, fixed at creation; `None` when the
+    /// inviter gave no labels.
+    #[serde(default)]
+    pub display: Option<InviteDisplay>,
 
     /// The installation that took the invite's notice; `None` while none
     /// did, and for an invite delivered here or by hand.

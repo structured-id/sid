@@ -335,6 +335,7 @@ impl Installed {
             active: true,
             page,
             receiver: None,
+            display: None,
             mailbox_confirmed_at: None,
             created_at: jiff::Timestamp::now(),
         };
