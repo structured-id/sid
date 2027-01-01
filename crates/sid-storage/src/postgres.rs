@@ -4772,11 +4772,8 @@ impl StorageBackend for PostgresBackend {
         self.system_application_impl(kind).await
     }
 
-    async fn applications_of_frontend(
-        &self,
-        origin: &str,
-    ) -> SidResult<Vec<sid_core::models::Application>> {
-        self.applications_of_frontend_impl(origin).await
+    async fn active_application_pages(&self) -> SidResult<Vec<sid_core::models::ApplicationPages>> {
+        self.active_application_pages_impl().await
     }
 
     async fn list_applications_by_project(

@@ -231,9 +231,14 @@ impl ApplicationPages {
         &self.frontend
     }
 
-    /// The frontend's origin, as a browser sends it (RFC 6454 §6.2).
-    pub fn origin(&self) -> String {
-        self.frontend.origin().ascii_serialization()
+    /// The origins these pages are open at, as a browser sends them (RFC 6454
+    /// §6.2): the frontend's, and those of the earlier addresses what was
+    /// requested for them still goes to. One may be named more than once.
+    pub fn open_origins(&self) -> impl Iterator<Item = String> {
+        let earlier = self.pages.iter().flat_map(|page| &page.earlier);
+        std::iter::once(&self.frontend)
+            .chain(earlier.map(|open| &open.url))
+            .map(|url| url.origin().ascii_serialization())
     }
 
     fn page(&self, purpose: PagePurpose) -> Option<&ApplicationPage> {

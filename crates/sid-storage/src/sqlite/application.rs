@@ -93,8 +93,8 @@ pub(super) async fn insert_application<'e, E: sqlx::SqliteExecutor<'e>>(
     sqlx::query(
         "INSERT INTO applications
              (id, project_id, name, revision, created_at, updated_at, system_integration,
-              operated_by_organization, pages, frontend_origin)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+              operated_by_organization, pages)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(app.id)
     .bind(app.project_id)
@@ -105,7 +105,6 @@ pub(super) async fn insert_application<'e, E: sqlx::SqliteExecutor<'e>>(
     .bind(app.system.map(SystemIntegration::as_str))
     .bind(app.operated_by_organization)
     .bind(crate::stored_page::json_of(app.pages.as_ref())?)
-    .bind(app.pages.as_ref().map(ApplicationPages::origin))
     .execute(exec)
     .await
     .map_err(|e| insert_error("application", e))?;
@@ -207,17 +206,18 @@ impl SqliteBackend {
             .transpose()
     }
 
-    pub(crate) async fn applications_of_frontend_impl(
-        &self,
-        origin: &str,
-    ) -> SidResult<Vec<Application>> {
-        sqlx::query("SELECT * FROM applications WHERE frontend_origin = ? ORDER BY id")
-            .bind(origin)
-            .fetch_all(&self.pool)
-            .await
-            .map_err(storage)?
-            .iter()
-            .map(row_to_application)
+    pub(crate) async fn active_application_pages_impl(&self) -> SidResult<Vec<ApplicationPages>> {
+        let stored: Vec<Option<String>> = sqlx::query_scalar(
+            "SELECT a.pages FROM applications a
+             WHERE a.pages IS NOT NULL AND NOT EXISTS
+                 (SELECT 1 FROM oauth2_clients c WHERE c.application_id = a.id AND c.active = 0)",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(storage)?;
+        stored
+            .into_iter()
+            .filter_map(|json| crate::stored_page::pages_of(json).transpose())
             .collect()
     }
 
@@ -250,14 +250,13 @@ impl SqliteBackend {
         let mut tx = self.begin_write().await?;
         let written = sqlx::query(
             "UPDATE applications SET name = ?, updated_at = ?, operated_by_organization = ?,
-                 pages = ?, frontend_origin = ?, revision = revision + 1
+                 pages = ?, revision = revision + 1
              WHERE id = ? AND revision = ? AND project_id = ? AND created_at = ?",
         )
         .bind(&app.name)
         .bind(fmt_dt(&app.updated_at))
         .bind(app.operated_by_organization)
         .bind(crate::stored_page::json_of(app.pages.as_ref())?)
-        .bind(app.pages.as_ref().map(ApplicationPages::origin))
         .bind(app.id)
         .bind(revision(app.revision, "application")?)
         .bind(app.project_id)

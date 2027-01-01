@@ -30,6 +30,8 @@ pub struct MockStorageInner {
     native_credentials: HashMap<Vec<u8>, Uuid>,
     oauth2_clients: HashMap<String, OAuth2Client>,
     applications: HashMap<ApplicationId, Application>,
+    /// How many times every active application's pages were read.
+    pub application_pages_reads: usize,
     roles: HashMap<RoleId, Role>,
     role_assignments: Vec<RoleAssignment>,
     resources: HashMap<ResourceId, ProtectedResource>,
@@ -4710,15 +4712,20 @@ impl StorageBackend for MockStorage {
             .cloned())
     }
 
-    async fn applications_of_frontend(&self, origin: &str) -> SidResult<Vec<Application>> {
-        Ok(self
-            .inner
-            .lock()
-            .unwrap()
+    async fn active_application_pages(&self) -> SidResult<Vec<ApplicationPages>> {
+        self.inner.lock().unwrap().application_pages_reads += 1;
+        // Other requests come while a store answers.
+        tokio::task::yield_now().await;
+        let inner = self.inner.lock().unwrap();
+        let disabled = |id| {
+            let mut clients = inner.oauth2_clients.values();
+            clients.any(|c| c.application_id == id && !c.active)
+        };
+        Ok(inner
             .applications
             .values()
-            .filter(|a| a.pages.as_ref().is_some_and(|p| p.origin() == origin))
-            .cloned()
+            .filter(|a| !disabled(a.id))
+            .filter_map(|a| a.pages.clone())
             .collect())
     }
 

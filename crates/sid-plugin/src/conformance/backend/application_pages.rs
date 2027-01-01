@@ -3,10 +3,9 @@
 //! bound to when it was requested.
 
 use super::application::application;
-use super::{create_test_profile, test_audit, test_invite};
+use super::{create_test_oauth2_client, create_test_profile, test_audit, test_invite};
 use sid_core::models::{
-    ApplicationId, ApplicationPages, BoundPage, MagicLinkSession, PagePurpose,
-    PasswordResetSession, ProjectId,
+    ApplicationPages, BoundPage, MagicLinkSession, PagePurpose, PasswordResetSession, ProjectId,
 };
 use sid_plugin::storage::StorageBackend;
 use uuid::Uuid;
@@ -25,9 +24,9 @@ fn pages_at(frontend: &str, current: Option<&ApplicationPages>) -> ApplicationPa
 }
 
 /// An application's pages are stored whole, with the earlier addresses still
-/// open, and found by their frontend's exact origin; a change moves it to
-/// the new origin and a removal leaves it at none. Bug prevented: a frontend
-/// admitted by the origin it no longer has.
+/// open, and read among those of the active applications as last changed,
+/// until they are removed or the application's client is disabled. Bug
+/// prevented: a frontend refused while its page is open, or admitted after.
 pub async fn test_application_pages_follow_the_application(backend: &dyn StorageBackend) {
     backend.ensure_system_project(test_audit()).await.unwrap();
     let (first, second) = (own_frontend(), own_frontend());
@@ -37,26 +36,24 @@ pub async fn test_application_pages_follow_the_application(backend: &dyn Storage
         .create_application(&app, None, None, test_audit())
         .await
         .unwrap();
+    // The pages open at `origin`: the store holds other runs' too.
     let at = async |origin: &str| {
-        backend
-            .applications_of_frontend(origin)
-            .await
-            .unwrap()
-            .into_iter()
-            .map(|app| app.id)
-            .collect::<Vec<ApplicationId>>()
+        let mut all = backend.active_application_pages().await.unwrap();
+        all.retain(|pages| pages.open_origins().any(|open| open == origin));
+        all
     };
     let stored = backend.get_application(app.id).await.unwrap().unwrap();
     assert_eq!(stored.pages, app.pages);
-    assert_eq!(at(&first).await, [app.id]);
-    assert!(at(&format!("{first}:8443")).await.is_empty());
+    assert_eq!(at(&first).await, [app.pages.clone().unwrap()]);
     assert!(at(&second).await.is_empty());
 
-    // Two applications may share one frontend.
+    // Two applications may share one frontend; one has a client.
     let mut beside = application(ProjectId::SYSTEM, "Shop support");
     beside.pages = Some(pages_at(&first, None));
+    let mut client = create_test_oauth2_client(&format!("pages-{}", Uuid::now_v7().simple()));
+    client.application_id = beside.id;
     backend
-        .create_application(&beside, None, None, test_audit())
+        .create_application(&beside, Some(&client), None, test_audit())
         .await
         .unwrap();
     assert_eq!(at(&first).await.len(), 2);
@@ -71,10 +68,34 @@ pub async fn test_application_pages_follow_the_application(backend: &dyn Storage
     );
     let stored = backend.get_application(app.id).await.unwrap().unwrap();
     assert_eq!(stored.pages, moved.pages);
-    assert_eq!(at(&first).await, [beside.id]);
-    assert_eq!(at(&second).await, [app.id]);
+    assert_eq!(at(&first).await.len(), 2, "the former address is open");
+    assert_eq!(at(&second).await, [moved.pages.clone().unwrap()]);
 
-    let mut without = stored;
+    let mut ended = stored;
+    ended.pages = ended.pages.map(ApplicationPages::end_previous);
+    assert!(
+        backend
+            .update_application(&ended, test_audit())
+            .await
+            .unwrap()
+    );
+    assert_eq!(at(&first).await, [beside.pages.clone().unwrap()]);
+
+    let mut client = backend
+        .get_oauth2_client(&client.client_id)
+        .await
+        .unwrap()
+        .unwrap();
+    client.active = false;
+    assert!(
+        backend
+            .update_oauth2_client(&client, test_audit())
+            .await
+            .unwrap()
+    );
+    assert!(at(&first).await.is_empty(), "a disabled client's pages");
+
+    let mut without = backend.get_application(app.id).await.unwrap().unwrap();
     without.pages = None;
     assert!(
         backend

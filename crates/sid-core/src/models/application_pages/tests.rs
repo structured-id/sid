@@ -207,5 +207,25 @@ fn a_registration_survives_its_stored_form() {
         serde_json::from_str::<ApplicationPages>(&stored).unwrap(),
         pages
     );
-    assert_eq!(pages.origin(), "https://a.example.com");
+}
+
+/// A frontend's origin is open from its registration until its address is
+/// ended, beside the one that replaced it, each as a browser sends it: no
+/// path, no default port.
+#[test]
+fn a_former_frontend_is_open_until_its_address_is_ended() {
+    let open = |pages: &ApplicationPages| {
+        let mut origins: Vec<String> = pages.open_origins().collect();
+        origins.sort();
+        origins.dedup();
+        origins
+    };
+    let first = reset_page("https://a.example.com:443/app", None);
+    assert_eq!(open(&first), ["https://a.example.com"]);
+    let moved = reset_page("https://b.example.com:8443", Some(&first));
+    assert_eq!(
+        open(&moved),
+        ["https://a.example.com", "https://b.example.com:8443"]
+    );
+    assert_eq!(open(&moved.end_previous()), ["https://b.example.com:8443"]);
 }

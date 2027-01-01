@@ -1397,11 +1397,8 @@ CREATE TABLE applications (
     updated_at timestamp with time zone NOT NULL,
     system_integration text,
     operated_by_organization boolean NOT NULL,
-    -- The pages the application's frontend serves, read and written whole,
-    -- and that frontend's origin, by which a browser's request finds them.
+    -- The pages the application's frontend serves, read and written whole.
     pages jsonb,
-    frontend_origin text,
-    CONSTRAINT applications_frontend_check CHECK (((pages IS NULL) = (frontend_origin IS NULL))),
     CONSTRAINT applications_revision_check CHECK ((revision >= 0)),
     CONSTRAINT applications_id_project_id_key UNIQUE (id, project_id),
     CONSTRAINT applications_pkey PRIMARY KEY (id),
@@ -2152,7 +2149,7 @@ CREATE INDEX idx_anomaly_events_timestamp ON anomaly_events USING btree ("timest
 
 CREATE INDEX idx_applications_project ON applications USING btree (project_id);
 
-CREATE INDEX idx_applications_frontend ON applications USING btree (frontend_origin) WHERE (frontend_origin IS NOT NULL);
+CREATE INDEX idx_applications_pages ON applications USING btree (id) WHERE (pages IS NOT NULL);
 
 CREATE INDEX idx_auth_codes_expires ON authorization_codes USING btree (expires_at);
 

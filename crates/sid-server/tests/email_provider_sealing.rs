@@ -76,25 +76,40 @@ async fn smtp_password_is_stored_sealed() {
     )
     .await;
 
-    // Updating the host without a password keeps the stored one.
-    svc.update_email_settings(admin(EmailSettings {
+    // Changing the sender without a password keeps the stored one.
+    let renamed = EmailSettings {
         provider: EmailProvider::Custom as i32,
-        smtp_host: "smtp2.sid.example.com".into(),
+        smtp_host: "smtp.sid.example.com".into(),
         smtp_port: 587,
-        from_address: "noreply@sid.example.com".into(),
+        from_address: "accounts@sid.example.com".into(),
         auth_type: SmtpAuthType::UsernamePassword as i32,
         username: "mailer".into(),
         ..Default::default()
-    }))
-    .await
-    .unwrap();
+    };
+    svc.update_email_settings(admin(renamed.clone()))
+        .await
+        .unwrap();
     let stored = storage.get_email_provider_config().await.unwrap().unwrap();
+    assert_eq!(stored.from_address, "accounts@sid.example.com");
     assert_sealed(
         stored.password.expose_secret(),
         SMTP_PASSWORD_CONTEXT,
         "correct horse battery",
     )
     .await;
+
+    // Another server never receives the password kept for this one: it is
+    // named anew, or the change is refused and nothing is stored.
+    let refused = svc
+        .update_email_settings(admin(EmailSettings {
+            smtp_host: "smtp2.sid.example.com".into(),
+            ..renamed
+        }))
+        .await
+        .expect_err("the stored password was carried to another server");
+    assert_eq!(refused.code(), tonic::Code::InvalidArgument);
+    let kept = storage.get_email_provider_config().await.unwrap().unwrap();
+    assert_eq!(kept.server, stored.server);
 }
 
 /// An XOAUTH2 client secret is stored sealed for its own field.

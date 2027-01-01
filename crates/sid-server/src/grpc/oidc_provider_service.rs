@@ -247,7 +247,9 @@ impl OidcProviderServiceImpl {
 impl OidcProviderServiceImpl {
     /// Where the user of `client_id`'s request signs in at `issuer`: the page
     /// its application registered, for the issuer's ordinary sign-in, and
-    /// the installation's own otherwise. A user who chose the authority the
+    /// the installation's own otherwise. A registered page on another origin
+    /// reaches this server's API because the registration itself admits that
+    /// origin to CORS (`serve::AdmittedOrigins`). A user who chose the authority the
     /// issuer trusts is sent on by the installation's own entry.
     async fn login_page(
         &self,

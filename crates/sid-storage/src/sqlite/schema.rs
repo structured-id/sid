@@ -546,10 +546,8 @@ CREATE TABLE IF NOT EXISTS applications (
     system_integration TEXT UNIQUE,
     -- Whether the installation's organization operates it, as declared.
     operated_by_organization INTEGER NOT NULL CHECK (operated_by_organization IN (0, 1)),
-    -- The pages its frontend serves (JSON, read and written whole), and that
-    -- frontend's origin, by which a browser's request finds them.
+    -- The pages its frontend serves (JSON, read and written whole).
     pages       TEXT,
-    frontend_origin TEXT CHECK ((frontend_origin IS NULL) = (pages IS NULL)),
     revision   INTEGER NOT NULL DEFAULT 0 CHECK (revision >= 0),
     created_at  TEXT NOT NULL,
     updated_at  TEXT NOT NULL,
@@ -558,8 +556,7 @@ CREATE TABLE IF NOT EXISTS applications (
 ) STRICT;
 
 CREATE INDEX IF NOT EXISTS idx_applications_project ON applications(project_id);
-CREATE INDEX IF NOT EXISTS idx_applications_frontend ON applications(frontend_origin)
-    WHERE frontend_origin IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_applications_pages ON applications(id) WHERE pages IS NOT NULL;
 
 --------------------------------------------------------------------------------
 -- oauth2_clients

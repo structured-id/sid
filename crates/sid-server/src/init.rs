@@ -176,11 +176,13 @@ pub struct CeComponents {
     /// entry of the interactive branch it serves for the issuer once that
     /// branch is open.
     pub sign_in_page: Arc<dyn crate::grpc::oidc_provider_service::SignInPage>,
-    /// The account UI's sign-in page, the one page whose origin runs the
-    /// browser ceremonies: the auth service admits them from it and the HTTP
-    /// form allows it credentialed CORS. A host's interactive branch replaces
+    /// The account UI's sign-in page, whose origin runs the browser
+    /// ceremonies: the auth service admits them from it and the HTTP form
+    /// allows it credentialed CORS. A host's interactive branch replaces
     /// only [`sign_in_page`](Self::sign_in_page), never this.
     pub ceremony_page: Option<url::Url>,
+    /// The pages applications registered, whose frontends run ceremonies too.
+    pub action_pages: Arc<ActionPages>,
     /// The signing key of the account pages' web client this process
     /// serves itself (see [`CeHost::served_account`]); none without them.
     pub account_client_key: Option<sid_authn::client_key::ClientKey>,
@@ -2053,6 +2055,7 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
         issuers,
         sign_in_page: Arc::new(ceremony_page.clone()),
         ceremony_page,
+        action_pages,
         account_client_key,
         authz_engine,
         organization,

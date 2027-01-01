@@ -134,21 +134,26 @@ impl sid_infra::authn::access::AdmittedOrigins for InstallationPages {
     }
 }
 
-/// The console's origin as credentialed CORS admits it, when the settings
-/// place the console on a sibling host: its calls of the installation's API
-/// are cross-origin. Read from the settings held in this process, refreshed
-/// every second by the server; the guard still checks every call's origin
-/// against the stored settings and admits nothing on CORS alone.
+/// The origins credentialed CORS admits beside the listed ones, as their
+/// pages call the installation's API from another origin: the console's,
+/// when the settings place it on a sibling host, and the frontends of the
+/// active applications. Read from what this process holds, refreshed every
+/// second by the server; each call is still checked where it is served, and
+/// nothing is admitted on CORS alone.
 #[cfg(feature = "http")]
-pub struct ConsoleOrigin(pub std::sync::Arc<sid::web_settings::WebSettingsAdmin>);
+pub struct AdmittedOrigins {
+    pub web: std::sync::Arc<sid::web_settings::WebSettingsAdmin>,
+    pub pages: std::sync::Arc<sid::action_pages::ActionPages>,
+}
 
 #[cfg(feature = "http")]
-impl structured_proxy::hooks::CorsOrigins for ConsoleOrigin {
+impl structured_proxy::hooks::CorsOrigins for AdmittedOrigins {
     fn admits(&self, origin: &str) -> bool {
-        self.0.last().is_some_and(|placed| {
+        let console = self.web.last().is_some_and(|placed| {
             let console = placed.console_url.origin();
             console != placed.public_url.origin() && console.ascii_serialization() == origin
-        })
+        });
+        console || self.pages.held_frontend(origin)
     }
 }
 
@@ -907,21 +912,26 @@ fn assemble(
         .transpose()?
         .map(|proxy| {
             let proxy = proxy.with_extra_routes(extra_routes);
-            // The console's origin joins credentialed CORS only where that
-            // policy is in force (origins are listed): with none listed the
+            // The console's origin and the applications' join credentialed
+            // CORS only where that policy is in force (origins are listed, the
+            // ceremonies' page among them): with none listed the
             // transcoder answers every origin without credentials, which
             // browser relying parties fetching discovery and keys depend on,
             // and the hook would replace that with the credentialed policy.
             if proxy.config().cors.origins.is_empty() {
                 proxy
             } else {
-                proxy.with_cors_origins(std::sync::Arc::new(ConsoleOrigin(c.web_settings.clone())))
+                proxy.with_cors_origins(std::sync::Arc::new(AdmittedOrigins {
+                    web: c.web_settings.clone(),
+                    pages: c.action_pages.clone(),
+                }))
             }
         });
-    // The settings CORS reads synchronously follow the store within a
-    // second, whatever the traffic; the task ends with the work.
+    // What CORS reads synchronously follows the store within a second,
+    // whatever the traffic; the task ends with the work.
     {
         let web = c.web_settings.clone();
+        let pages = c.action_pages.clone();
         let stop = stopped.clone().wait();
         tokio::spawn(async move {
             let mut every = tokio::time::interval(sid::web_settings::RECENT_FOR);
@@ -933,6 +943,9 @@ fn assemble(
                     _ = every.tick() => {
                         if let Err(e) = web.recent().await {
                             tracing::warn!(error = %e, "web settings unavailable");
+                        }
+                        if let Err(e) = pages.refresh_frontends().await {
+                            tracing::warn!(error = %e, "application pages unavailable");
                         }
                     }
                 }

@@ -54,8 +54,8 @@ impl PostgresBackend {
         sqlx::query(
             "INSERT INTO applications
                  (id, project_id, name, revision, created_at, updated_at, system_integration,
-                  operated_by_organization, pages, frontend_origin)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+                  operated_by_organization, pages)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
         )
         .bind(app.id)
         .bind(app.project_id)
@@ -66,7 +66,6 @@ impl PostgresBackend {
         .bind(app.system.map(SystemIntegration::as_str))
         .bind(app.operated_by_organization)
         .bind(app.pages.as_ref().map(sqlx::types::Json))
-        .bind(app.pages.as_ref().map(ApplicationPages::origin))
         .execute(&mut **tx)
         .await
         .map_err(|e| insert_error("application", e))?;
@@ -158,20 +157,16 @@ impl PostgresBackend {
         .transpose()
     }
 
-    pub(super) async fn applications_of_frontend_impl(
-        &self,
-        origin: &str,
-    ) -> SidResult<Vec<Application>> {
-        sqlx::query_as::<_, ApplicationRow>(
-            "SELECT * FROM applications WHERE frontend_origin = $1 ORDER BY id",
+    pub(super) async fn active_application_pages_impl(&self) -> SidResult<Vec<ApplicationPages>> {
+        let pages: Vec<sqlx::types::Json<ApplicationPages>> = sqlx::query_scalar(
+            "SELECT a.pages FROM applications a
+             WHERE a.pages IS NOT NULL AND NOT EXISTS
+                 (SELECT 1 FROM oauth2_clients c WHERE c.application_id = a.id AND NOT c.active)",
         )
-        .bind(origin)
         .fetch_all(&self.pool)
         .await
-        .map_err(failed("applications of a frontend"))?
-        .into_iter()
-        .map(ApplicationRow::into_domain)
-        .collect()
+        .map_err(failed("pages of the active applications"))?;
+        Ok(pages.into_iter().map(|stored| stored.0).collect())
     }
 
     pub(super) async fn list_applications_by_project_impl(
@@ -203,8 +198,7 @@ impl PostgresBackend {
         let mut tx = self.begin().await?;
         let written = sqlx::query(
             "UPDATE applications SET name = $2, updated_at = $3,
-                 operated_by_organization = $7, pages = $8, frontend_origin = $9,
-                 revision = revision + 1
+                 operated_by_organization = $7, pages = $8, revision = revision + 1
              WHERE id = $1 AND revision = $4 AND project_id = $5 AND created_at = $6",
         )
         .bind(app.id)
@@ -215,7 +209,6 @@ impl PostgresBackend {
         .bind(app.created_at.pg())
         .bind(app.operated_by_organization)
         .bind(app.pages.as_ref().map(sqlx::types::Json))
-        .bind(app.pages.as_ref().map(ApplicationPages::origin))
         .execute(&mut *tx)
         .await
         .map_err(failed("update application"))?

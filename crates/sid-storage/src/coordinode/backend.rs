@@ -1202,11 +1202,8 @@ impl StorageBackend for CoordinodeBackend {
         CoordinodeBackend::system_application(self, kind).await
     }
 
-    async fn applications_of_frontend(
-        &self,
-        origin: &str,
-    ) -> Result<Vec<sid_core::models::Application>> {
-        CoordinodeBackend::applications_of_frontend(self, origin).await
+    async fn active_application_pages(&self) -> Result<Vec<sid_core::models::ApplicationPages>> {
+        CoordinodeBackend::active_application_pages(self).await
     }
 
     async fn list_applications_by_project(

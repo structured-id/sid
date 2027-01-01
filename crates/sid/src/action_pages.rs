@@ -6,8 +6,11 @@
 //! but the application it names selects one: no Host, no URL, no redirect
 //! URI.
 
+use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::Instant;
 
+use arc_swap::ArcSwapOption;
 use sid_authn::browser_session::same_site;
 use sid_authn::system_integration::AccountPages;
 use sid_core::Error as SidError;
@@ -17,7 +20,7 @@ use sid_core::models::{
 use sid_plugin::storage::StorageBackend;
 use url::Url;
 
-use crate::web_settings::WebSettingsAdmin;
+use crate::web_settings::{RECENT_FOR, WebSettingsAdmin};
 
 /// Why no page is chosen. Decided by the request and the registration alone,
 /// before any account is looked up.
@@ -68,6 +71,17 @@ pub struct ActionPages {
     storage: Arc<dyn StorageBackend>,
     web: Arc<WebSettingsAdmin>,
     own: Option<OwnPages>,
+    /// The applications' frontends read last in this process, a copy for the
+    /// requests of the next [`RECENT_FOR`], never shared state.
+    frontends: ArcSwapOption<Frontends>,
+    /// Held by the one read in flight: requests that meet it share its answer.
+    reading: tokio::sync::Mutex<()>,
+}
+
+/// The origins the active applications' pages are open at, read at a moment.
+struct Frontends {
+    read: Instant,
+    origins: HashSet<String>,
 }
 
 impl ActionPages {
@@ -78,7 +92,13 @@ impl ActionPages {
         web: Arc<WebSettingsAdmin>,
         own: Option<OwnPages>,
     ) -> Self {
-        Self { storage, web, own }
+        Self {
+            storage,
+            web,
+            own,
+            frontends: ArcSwapOption::empty(),
+            reading: tokio::sync::Mutex::new(()),
+        }
     }
 
     /// The installation's own page for `purpose` now.
@@ -288,9 +308,62 @@ impl ActionPages {
         })
     }
 
+    /// Read the origins the active applications' pages are open at now, for
+    /// the requests of the next [`RECENT_FOR`].
+    pub async fn refresh_frontends(&self) -> Result<(), SidError> {
+        let _reading = self.reading.lock().await;
+        self.read_frontends().await.map(drop)
+    }
+
+    /// The frontends as read at most [`RECENT_FOR`] before this request came:
+    /// judged from its arrival, so those a slow read made wait take its
+    /// answer instead of reading one after another.
+    async fn recent_frontends(&self) -> Result<Arc<Frontends>, SidError> {
+        let came = Instant::now();
+        let recent = || {
+            let held = self.frontends.load_full();
+            held.filter(|held| came.saturating_duration_since(held.read) < RECENT_FOR)
+        };
+        if let Some(held) = recent() {
+            return Ok(held);
+        }
+        let _reading = self.reading.lock().await;
+        match recent() {
+            Some(held) => Ok(held),
+            None => self.read_frontends().await,
+        }
+    }
+
+    async fn read_frontends(&self) -> Result<Arc<Frontends>, SidError> {
+        let read = Instant::now();
+        let pages = self.storage.active_application_pages().await?;
+        let frontends = Arc::new(Frontends {
+            read,
+            origins: pages
+                .iter()
+                .flat_map(ApplicationPages::open_origins)
+                .collect(),
+        });
+        self.frontends.store(Some(frontends.clone()));
+        Ok(frontends)
+    }
+
+    /// Whether `origin` was an application's frontend when they were read
+    /// last, without reading: for a check that cannot wait on the store (a
+    /// browser's CORS admission, which grants nothing by itself). Nothing is
+    /// admitted before the first read.
+    pub fn held_frontend(&self, origin: &str) -> bool {
+        self.frontends
+            .load()
+            .as_ref()
+            .is_some_and(|held| held.origins.contains(origin))
+    }
+
     /// Whether `origin`, as a browser sends it, is one a page of this
     /// installation is served at: its public URL, or the frontend of an
-    /// application.
+    /// active application, a former one included until its addresses are
+    /// ended. A change applies within [`RECENT_FOR`]; a failed read is
+    /// returned, not answered from an older one.
     pub async fn serves(&self, origin: &str) -> Result<bool, SidError> {
         if matches!(self.own, Some(OwnPages::Installation { .. })) {
             let public = &self.web.recent().await?.public_url;
@@ -298,13 +371,7 @@ impl ActionPages {
                 return Ok(true);
             }
         }
-        for app in self.storage.applications_of_frontend(origin).await? {
-            let client = self.storage.oauth2_client_of_application(app.id).await?;
-            if client.is_none_or(|c| c.active) {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        Ok(self.recent_frontends().await?.origins.contains(origin))
     }
 }
 

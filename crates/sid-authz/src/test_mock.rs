@@ -1565,10 +1565,7 @@ impl sid_plugin::StorageBackend for MockStorage {
     ) -> Result<Option<sid_core::models::Application>> {
         unimplemented!()
     }
-    async fn applications_of_frontend(
-        &self,
-        _: &str,
-    ) -> Result<Vec<sid_core::models::Application>> {
+    async fn active_application_pages(&self) -> Result<Vec<sid_core::models::ApplicationPages>> {
         unimplemented!()
     }
     async fn list_applications_by_project(

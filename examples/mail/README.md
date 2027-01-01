@@ -141,6 +141,12 @@ page. Which page a link opens depends on how it was requested:
 After a reset on the installation's page that began at your application, the
 user can return to the application if it registered a return page.
 
+Your pages may call the installation's API from the address of the registered
+frontend; browsers are let through without another setting. When you change that
+address, new links open at the new one. Links already sent, and the calls of the
+pages they open, work at the earlier address until you end it. Disabling the
+application's client closes both.
+
 Passkeys work at one address, `SID_RP_ORIGIN`. Sign-in and registration pages
 your application serves at another address offer the password, and link to the
 installation's own page for a passkey when that page is at `SID_RP_ORIGIN`.

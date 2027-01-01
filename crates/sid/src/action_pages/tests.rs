@@ -381,12 +381,42 @@ async fn ceremonies_are_served_to_registered_frontends() {
         assert_eq!(i.pages.serves(origin).await.unwrap(), served, "{origin}");
     }
     i.disable("shop").await;
+    // Another replica reads the change, with nothing held from before.
+    let replica = action_pages(i.storage.clone());
     assert!(
-        !i.pages
+        !replica
             .serves("https://shop.example.com:8443")
             .await
             .unwrap()
     );
+}
+
+/// The page a link was sent to before the frontend moved still runs its
+/// ceremony, until that address is ended. Bug prevented: a reset link that
+/// opens its page at the former frontend, where the reset is then refused.
+#[tokio::test]
+async fn ceremonies_are_served_to_a_former_frontend_until_it_is_ended() {
+    let i = installation().await;
+    let at = |frontend: &str, current: Option<&ApplicationPages>| {
+        let paths = [(PagePurpose::PasswordReset, "/reset".to_owned())];
+        ApplicationPages::register(frontend, paths, current).unwrap()
+    };
+    let (old, new) = ("https://old.example.com", "https://new.example.com");
+    let first = at(old, None);
+    let (app, _) = i.application("shop", Some(first.clone())).await;
+    let moved = at(new, Some(&first));
+    i.set_pages(app.id, Some(moved.clone())).await;
+    // Each time as another replica reads it, with nothing held from before.
+    let serves = async |origin: &str| {
+        let replica = action_pages(i.storage.clone());
+        replica.serves(origin).await.unwrap()
+    };
+    assert!(serves(new).await);
+    assert!(serves(old).await, "an open page's ceremony is refused");
+
+    i.set_pages(app.id, Some(moved.end_previous())).await;
+    assert!(serves(new).await);
+    assert!(!serves(old).await, "an ended address still runs ceremonies");
 }
 
 /// An invite opens the page of the application it is for, or the

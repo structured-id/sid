@@ -409,7 +409,10 @@ async fn cors_admits_the_console_on_a_sibling_host() {
         common::test_mail_settings(storage.clone()),
         web.clone(),
     );
-    let cors = sid_server::serve::ConsoleOrigin(web.clone());
+    let cors = sid_server::serve::AdmittedOrigins {
+        web: web.clone(),
+        pages: common::action_pages(storage.clone()),
+    };
     // Nothing read yet: nothing admitted.
     assert!(!cors.admits("https://admin.example.com"));
     web.recent().await.unwrap();
@@ -425,6 +428,78 @@ async fn cors_admits_the_console_on_a_sibling_host() {
     assert!(cors.admits("https://admin.example.com"));
     assert!(!cors.admits("https://other.example.com"));
     assert!(!cors.admits("null"));
+}
+
+// Sign-ins that come together read the applications' pages once, and the
+// next ones within the second not at all. Bug prevented: a burst of sign-ins
+// that each reads every application's pages.
+#[tokio::test]
+async fn concurrent_requests_share_one_read_of_the_frontends() {
+    let storage = Arc::new(MockStorage::new());
+    let pages = common::action_pages(storage.clone());
+    let asked = (0..32).map(|_| pages.serves("https://old.example.com"));
+    for served in futures::future::join_all(asked).await {
+        assert!(!served.unwrap());
+    }
+    assert!(!pages.serves("https://old.example.com").await.unwrap());
+    assert_eq!(storage.inner.lock().unwrap().application_pages_reads, 1);
+}
+
+// CORS admits an application's frontend by its exact origin as last read,
+// the former one too while links sent there still open, and neither once its
+// address is ended. Bug prevented: a registered sign-in or reset page on
+// another origin whose every call the browser blocks.
+#[tokio::test]
+async fn cors_admits_the_frontends_of_applications() {
+    use sid_core::models::{Application, ApplicationId, ApplicationPages, AuditEntry, PagePurpose};
+    use sid_plugin::ClientResourceRegistry as _;
+    use structured_proxy::hooks::CorsOrigins as _;
+    let storage = Arc::new(MockStorage::new());
+    let pages = common::action_pages(storage.clone());
+    let cors = sid_server::serve::AdmittedOrigins {
+        web: common::test_web_settings(storage.clone()),
+        pages: pages.clone(),
+    };
+    let at = |frontend: &str, current: Option<&ApplicationPages>| {
+        let paths = [(PagePurpose::PasswordReset, "/reset".to_owned())];
+        ApplicationPages::register(frontend, paths, current).unwrap()
+    };
+    let (old, new) = ("https://old.example.com", "https://new.example.com:8443");
+    let first = at(old, None);
+    let now = jiff::Timestamp::now();
+    let app = Application {
+        id: ApplicationId::generate(),
+        project_id: sid_core::models::ProjectId::SYSTEM,
+        name: "Shop".into(),
+        system: None,
+        operated_by_organization: false,
+        pages: Some(first.clone()),
+        revision: 0,
+        created_at: now,
+        updated_at: now,
+    };
+    let audit = || AuditEntry::system("test", "pages").into();
+    storage
+        .create_application(&app, None, None, audit())
+        .await
+        .unwrap();
+    // Nothing read yet: nothing admitted.
+    assert!(!cors.admits(old));
+    pages.refresh_frontends().await.unwrap();
+    assert!(cors.admits(old));
+    for other in [new, "https://new.example.com", "http://old.example.com"] {
+        assert!(!cors.admits(other), "{other}");
+    }
+
+    let moved = at(new, Some(&first));
+    for (registered, former) in [(moved.clone(), true), (moved.end_previous(), false)] {
+        let mut app = storage.get_application(app.id).await.unwrap().unwrap();
+        app.pages = Some(registered);
+        assert!(storage.update_application(&app, audit()).await.unwrap());
+        pages.refresh_frontends().await.unwrap();
+        assert!(cors.admits(new));
+        assert_eq!(cors.admits(old), former);
+    }
 }
 
 // The browser session is admitted only from the installation's own pages,
