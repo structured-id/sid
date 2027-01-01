@@ -21,9 +21,11 @@ use sid_core::models::{
     ProfileEmailId, ProfileId, ReceivedInvitation, WorkKind,
 };
 use sid_keys::KeyManager;
+use sid_plugin::invitation_notice::NoticeError;
 use sid_plugin::storage::StorageBackend;
 
 use crate::action_pages::ActionPages;
+use crate::invitation_notice::{InvitationNotices, NotifyError};
 
 /// The work delivering one invitation.
 pub const INVITE_DELIVERY_KIND: &str = "invite.delivery";
@@ -63,6 +65,9 @@ enum Destination {
         /// Also mail the holder's primary address, when it is confirmed.
         mail: bool,
     },
+    /// The platform, for the holder of this global username: it finds the
+    /// holder and tells them, and keeps to that holder on a repeat.
+    Platform { username: String },
 }
 
 fn sealing_context(invite: InviteId) -> String {
@@ -94,6 +99,16 @@ pub async fn to_holder(
         mail,
     };
     owed(keys, invite, &destination).await
+}
+
+/// The work having the platform tell the holder of the global `username` of
+/// `invite`.
+pub async fn to_platform(
+    keys: &dyn KeyManager,
+    invite: &Invite,
+    username: String,
+) -> Result<NewWork, SealedSecretError> {
+    owed(keys, invite, &Destination::Platform { username }).await
 }
 
 async fn owed(
@@ -138,6 +153,9 @@ pub struct InvitationDelivery {
     /// Whether the page an invitation was bound to may still receive it.
     pages: Arc<ActionPages>,
     mailer: Arc<dyn InvitationMailer>,
+    /// What tells the authority of a username kept elsewhere, set once the
+    /// host is assembled; unset where the build names no platform.
+    notices: std::sync::OnceLock<Arc<InvitationNotices>>,
 }
 
 impl InvitationDelivery {
@@ -153,7 +171,39 @@ impl InvitationDelivery {
             keys,
             pages,
             mailer,
+            notices: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Tell holders of usernames kept elsewhere through `notices`; set once,
+    /// a later call keeps the first.
+    pub fn notice_through(&self, notices: Arc<InvitationNotices>) {
+        if self.notices.set(notices).is_err() {
+            tracing::debug!("the invitation notices were already set");
+        }
+    }
+
+    /// Have the platform tell the holder of `username` of `invite`. Only its
+    /// refusal is final: a site whose certificate lapsed is renewed, and a
+    /// platform that is away answers later.
+    async fn notice(&self, invite: &Invite, username: &str) -> Result<WorkOutcome, WorkOutcome> {
+        let notices = self.notices.get().ok_or_else(|| {
+            WorkOutcome::Retry("this installation notices no invitations now".into())
+        })?;
+        let application = self
+            .application(invite)
+            .await
+            .map_err(|e| WorkOutcome::Retry(format!("read the application: {e}")))?;
+        notices
+            .notify_platform(invite, username, application.as_deref())
+            .await
+            .map(|()| WorkOutcome::Done(None))
+            .map_err(|e| match e {
+                NotifyError::Authority(NoticeError::Refused(why)) => {
+                    WorkOutcome::Permanent(format!("the platform refused the notice: {why}"))
+                }
+                other => WorkOutcome::Retry(other.to_string()),
+            })
     }
 
     /// The destination `sealed` holds for `invite`, or how the work ends
@@ -300,6 +350,7 @@ impl InvitationDelivery {
                 username,
                 mail,
             } => return self.list_to_holder(&invite, profile, username, mail).await,
+            Destination::Platform { username } => return self.notice(&invite, &username).await,
             Destination::HolderContact {
                 profile,
                 username,

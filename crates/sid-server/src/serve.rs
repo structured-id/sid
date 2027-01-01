@@ -280,6 +280,9 @@ impl CeServices {
                 site: site.clone(),
                 platform: crate::init::build_platform_invitations(&c.peers)?,
             });
+        if let Some(notices) = crate::init::invitation_notices(&c.peers, site.clone())? {
+            c.enrollment_svc.notice_through(notices);
+        }
 
         // Services whose calls outlive a request (event streams) end them
         // when the server they run in stops.

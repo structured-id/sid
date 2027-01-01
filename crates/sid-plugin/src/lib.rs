@@ -31,6 +31,7 @@ pub mod grant_store;
 pub mod history_keys;
 pub mod http;
 pub mod instance_secret_store;
+pub mod invitation_notice;
 pub mod issuer_store;
 pub mod legacy_hash;
 pub mod mfa;

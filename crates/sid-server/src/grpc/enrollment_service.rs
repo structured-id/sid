@@ -102,6 +102,12 @@ impl EnrollmentServiceImpl {
         }
     }
 
+    /// Take invites for usernames other installations hold, noticed through
+    /// `notices`; set once, a later call keeps the first.
+    pub fn notice_through(&self, notices: Arc<sid::invitation_notice::InvitationNotices>) {
+        self.enrollment.notice_through(notices);
+    }
+
     /// Serve `public` each enrollment policy this service commits at once.
     #[must_use]
     pub fn projected_to(mut self, public: Arc<sid::public_settings::PublicSettings>) -> Self {

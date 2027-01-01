@@ -44,6 +44,20 @@ use sid_plugin::storage::StorageBackend;
 /// handed to the platform at once, not kept.
 const INVITATION_VALIDITY: Duration = Duration::from_secs(5 * 60);
 
+/// How long a site's invitation notice stands: it is handed over at once, and
+/// each attempt signs a new one.
+const NOTICE_VALIDITY: Duration = Duration::from_secs(5 * 60);
+
+/// `name` as a notice may carry it: one line, no longer than a notice takes;
+/// none when nothing is left of it.
+fn shown_name(name: &str) -> Option<String> {
+    let line: String = name.chars().filter(|c| !c.is_control()).collect();
+    let line = line.trim();
+    let end = line.floor_char_boundary(sid_fed::invitation_notice::MAX_SHOWN_NAME);
+    let shown = line[..end].trim_end();
+    (!shown.is_empty()).then(|| shown.to_owned())
+}
+
 /// How long a site's freshness question stands: it is answered at once. Well
 /// within what a source accepts, so clocks that differ a little agree on it.
 const FRESHNESS_VALIDITY: Duration = Duration::from_secs(2 * 60);
@@ -581,6 +595,67 @@ impl FederationSite {
         Ok(platform.issue(&signed).await?)
     }
 
+    /// The site's signed notice of `invite` for the holder of `username`,
+    /// which the installation it is handed to keeps; `application` is the one
+    /// the invite leads to. The holder is shown the site's name, or its host
+    /// while it has none. The holder returns through the site's first
+    /// certified entry, whichever issuer the application belongs to.
+    pub async fn invitation_notice(
+        &self,
+        invite: &sid_core::models::Invite,
+        username: &str,
+        application: Option<&str>,
+    ) -> Result<Vec<u8>, FederationSiteError> {
+        use sid_fed::invitation_notice::{NOTICE, Notice};
+        use sid_fed::site_statement::{StatedBy, sealed};
+        let now = SystemTime::now();
+        let held = self
+            .storage
+            .site_enrollment()
+            .await?
+            .ok_or(FederationSiteError::NotEnrolled)?;
+        let accepted = self.accept(&held.certificate, &held.chain, now).await?;
+        let mount = accepted
+            .participant
+            .mounts
+            .first()
+            .ok_or(FederationSiteError::NotEnrolled)?;
+        let name = self
+            .storage
+            .web_settings()
+            .await?
+            .and_then(|settings| settings.site_name);
+        let host = url::Url::parse(mount.as_str())
+            .ok()
+            .and_then(|url| url.host_str().map(str::to_owned))
+            .unwrap_or_else(|| mount.to_string());
+        let not_after = (now + NOTICE_VALIDITY)
+            .min(accepted.until)
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .ok()
+            .and_then(|elapsed| i64::try_from(elapsed.as_secs()).ok())
+            .ok_or_else(|| FederationSiteError::Key("a time outside the epoch".into()))?;
+        let notice = Notice {
+            by: StatedBy {
+                organization: accepted.participant.organization.into_uuid(),
+                site: accepted.participant.site.into_uuid(),
+                mount: mount.clone(),
+                not_after,
+                certificate: held.certificate,
+                chain: held.chain,
+            },
+            invitation: invite.id.into_uuid(),
+            username: username.to_owned(),
+            inviter: name.as_deref().and_then(shown_name).unwrap_or(host),
+            application: application.and_then(shown_name),
+            ends_at: invite.expires_at.map(jiff::Timestamp::as_second),
+        };
+        let key = self.key().await?;
+        sealed(NOTICE, &notice.payload(), |input| {
+            Ok::<_, FederationSiteError>(key.sign(input))
+        })
+    }
+
     /// Whether a site certificate is held: only an enrolled site signs what
     /// an entry requires of the identity it brings back.
     pub async fn is_enrolled(&self) -> Result<bool, FederationSiteError> {
@@ -963,4 +1038,4 @@ impl WorkHandler for AdmissionPublications {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

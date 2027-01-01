@@ -18,19 +18,19 @@ const ISSUER: &str = "https://b.sid.example.com";
 
 /// An installation serving its organization under [`ISSUER`], holding the
 /// platform set.
-struct Installed {
-    storage: Arc<dyn StorageBackend>,
+pub(crate) struct Installed {
+    pub(crate) storage: Arc<dyn StorageBackend>,
     /// What the store's changes recorded.
     audit: sid_storage::sqlite::SqliteAuditLog,
-    recipient: Arc<Recipient>,
-    site: FederationSite,
-    organization: OrgId,
+    pub(crate) recipient: Arc<Recipient>,
+    pub(crate) site: FederationSite,
+    pub(crate) organization: OrgId,
     admin: Caller,
     /// The address the installation is entered at: its issuer's exact URL.
-    mount: String,
+    pub(crate) mount: String,
 }
 
-async fn installed() -> Installed {
+pub(crate) async fn installed() -> Installed {
     let backend = storage().await;
     let audit = sid_storage::sqlite::SqliteAuditLog::new(backend.pool().clone());
     let storage: Arc<dyn StorageBackend> = backend;
@@ -91,9 +91,20 @@ impl Installed {
         let request = self.site.enrollment_request(&self.admin).await.unwrap();
         enroll(organization, site_id(), &request.public_key, mounts)
     }
+
+    /// Enroll the installation at its mount.
+    pub(crate) async fn enrolled(&self) {
+        let certificate = self
+            .certificate(self.organization.into_uuid(), &[self.mount.as_str()])
+            .await;
+        self.site
+            .hold(&self.admin, certificate, vec![])
+            .await
+            .unwrap();
+    }
 }
 
-fn site_id() -> Uuid {
+pub(crate) fn site_id() -> Uuid {
     Uuid::from_u128(0x0192_f3a4_0000_7000_8000_0000_0000_0c0c)
 }
 

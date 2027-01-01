@@ -2272,6 +2272,12 @@ pub fn engine(
     c: &CeComponents,
     also_required: &[sid_core::models::RequiredReceiver],
 ) -> anyhow::Result<sid::Engine> {
+    // Built here, after a host has set the recipient side its site verifies
+    // with.
+    let site = Arc::new(federation_site(c));
+    if let Some(notices) = invitation_notices(&c.peers, site.clone())? {
+        c.invitation_delivery.notice_through(notices);
+    }
     let sid::work::CeWork {
         mut handlers,
         maintenance,
@@ -2296,7 +2302,7 @@ pub fn engine(
             invitations: Some(c.invitation_delivery.clone()),
         }),
         site_admissions: Some(Arc::new(sid::federation_site::AdmissionPublications::new(
-            Arc::new(federation_site(c)),
+            site,
             build_platform_admissions(&c.peers)?,
         ))),
         audit_storage: c.audit_storage,
@@ -2339,6 +2345,24 @@ pub(crate) fn build_platform_invitations(
             .map(|platform| {
                 Arc::new(platform)
                     as Arc<dyn sid_plugin::registration_invitation::InvitationTransport>
+            }),
+    )
+}
+
+/// What notices the invitations of the installation `site` stands for to the
+/// platform this build was made for; none for a build made for no platform.
+pub(crate) fn invitation_notices(
+    peers: &Peers,
+    site: Arc<sid::federation_site::FederationSite>,
+) -> anyhow::Result<Option<Arc<sid::invitation_notice::InvitationNotices>>> {
+    Ok(
+        sid_infra::platform_ca::invitation_notice::PlatformNotices::of_build(peers)
+            .context("the build's platform")?
+            .map(|platform| {
+                Arc::new(sid::invitation_notice::InvitationNotices::new(
+                    site,
+                    Arc::new(platform),
+                ))
             }),
     )
 }

@@ -22,6 +22,7 @@ use tracing::info;
 
 use crate::action_pages::{ActionPages, PageError};
 use crate::email_provider::MailSettings;
+use crate::invitation_notice::InvitationNotices;
 use crate::paging::{next_page, page_limit, page_offset};
 use crate::wire::{FieldError, stored_id, to_timestamp, wire_id};
 
@@ -261,6 +262,9 @@ pub struct Enrollment {
     /// What delivers invites to the mailboxes inviters name; `None` where the
     /// host sends no mail.
     mail: Option<InviteMail>,
+    /// What notices invites to holders of usernames kept elsewhere, set once
+    /// its host is assembled; unset where the build names no platform.
+    notices: std::sync::OnceLock<Arc<InvitationNotices>>,
 }
 
 /// What an invite mailed to its receiver needs when it is created.
@@ -277,6 +281,16 @@ impl Enrollment {
             public: None,
             pages: None,
             mail: None,
+            notices: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Take invites for usernames other installations hold, noticed through
+    /// `notices`; set once, a later call keeps the first. The host's
+    /// [`crate::invitation_delivery::InvitationDelivery`] is given them too.
+    pub fn notice_through(&self, notices: Arc<InvitationNotices>) {
+        if self.notices.set(notices).is_err() {
+            tracing::debug!("the invitation notices were already set");
         }
     }
 
@@ -603,7 +617,28 @@ impl Enrollment {
                 .map(Some)
                 .map_err(|e| internal("seal an invitation's receiver", e))
             }
-            To::FederatedUsername(_) => Err(EnrollmentError::NotConfigured("federation")),
+            To::FederatedUsername(name) => {
+                let refused =
+                    |reason: String| invalid_field("destination.federated_username", reason);
+                let name = sid_authn::normalize::normalize_principal(name)
+                    .map_err(|e| refused(e.to_string()))?;
+                if name.principal_type != sid_authn::normalize::LoginPrincipalType::Username {
+                    return Err(refused("not a username".to_owned()));
+                }
+                let (Some(mail), Some(notices)) = (&self.mail, self.notices.get()) else {
+                    return Err(EnrollmentError::NotConfigured("federation"));
+                };
+                // A name with a domain is its domain's own, never the
+                // platform's name spelled alike, and no such authority is
+                // reached from here.
+                if name.normalized.contains('#') || !notices.is_member().await? {
+                    return Err(EnrollmentError::NotConfigured("federation"));
+                }
+                crate::invitation_delivery::to_platform(mail.keys.as_ref(), invite, name.normalized)
+                    .await
+                    .map(Some)
+                    .map_err(|e| internal("seal an invitation's receiver", e))
+            }
         }
     }
 

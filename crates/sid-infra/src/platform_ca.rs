@@ -21,6 +21,7 @@ use crate::peer::{CallFailure, MAX_ANSWER, Peer, PeerError, Peers, failure};
 
 pub mod claim_freshness;
 pub mod discovery;
+pub mod invitation_notice;
 pub mod registration_invitation;
 pub mod site_admission;
 

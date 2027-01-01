@@ -17,6 +17,8 @@ use sid_proto::sid::v1::admin as v1;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+mod platform;
+
 /// The mails sent (mailbox, application and link), and whether the provider
 /// is down.
 #[derive(Default)]
@@ -65,10 +67,18 @@ struct Delivering {
 async fn delivering() -> Delivering {
     let storage: Arc<dyn StorageBackend> = storage().await;
     let issuer = base_issuer(storage.as_ref()).await;
+    delivering_over(storage, issuer.recipient_org).await
+}
+
+/// [`Delivering`] over the store of the installation of `organization`.
+async fn delivering_over(
+    storage: Arc<dyn StorageBackend>,
+    organization: sid_core::models::OrgId,
+) -> Delivering {
     storage.ensure_system_project(audit()).await.unwrap();
     let client = OAuth2Client {
         client_id: "shop".into(),
-        org_id: Some(issuer.recipient_org),
+        org_id: Some(organization),
         ..web_client()
     };
     let now = Timestamp::now();
@@ -95,7 +105,7 @@ async fn delivering() -> Delivering {
         .await
         .unwrap();
     let pages = action_pages(storage.clone());
-    let admin = stored_profile(storage.as_ref(), "admin").await;
+    let admin = stored_profile(storage.as_ref(), "creator").await;
     let invite = Invite {
         id: InviteId::generate(),
         code: generate_invite_code(),
