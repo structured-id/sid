@@ -193,6 +193,7 @@ impl Installation {
                 VerifyEmailRegistrationRequest {
                     otp_session_id: started.otp_session_id.clone(),
                     code: code.to_string(),
+                    invitation: None,
                 },
             ))
             .await
@@ -364,7 +365,8 @@ async fn passwordless_registration() {
         the_context_opens_no_account_call(installation(storage.clone())).await;
         a_lost_finish_reply_answers_the_same_passkey(installation(storage.clone())).await;
         an_address_taken_meanwhile_commits_nothing(installation(storage.clone())).await;
-        concurrent_finishes_commit_once(installation(storage)).await;
+        concurrent_finishes_commit_once(installation(storage.clone())).await;
+        a_mailed_invitation_replaces_the_code(installation(storage), administrator.id).await;
     })
     .await;
 }
@@ -558,6 +560,7 @@ async fn sign_in_and_registration_codes_do_not_cross(i: Installation) {
         .verify_email_registration(Request::new(VerifyEmailRegistrationRequest {
             otp_session_id: sign_in.otp_session_id.clone(),
             code: "00000000".into(),
+            invitation: None,
         }))
         .await
         .unwrap_err();
@@ -618,6 +621,118 @@ async fn the_context_needs_its_csrf_token_and_the_page(i: Installation) {
         .await
         .unwrap();
     assert!(i.holder(&principal).await.is_some());
+}
+
+/// The link of a mailed invitation opens the registration of its address
+/// without a code: none is sent, and the account commits with the address
+/// confirmed. Of two contexts one link opened a single one commits, and the
+/// other is refused before it asks for a passkey; a lost answer is repeated.
+/// For another address, or beside a code session, the link opens nothing.
+async fn a_mailed_invitation_replaces_the_code(
+    i: Installation,
+    creator: sid_core::models::ProfileId,
+) {
+    let principal = address("invited");
+    let invite = sid_core::models::Invite {
+        id: sid_core::models::InviteId::generate(),
+        code: sid_core::models::generate_invite_code(),
+        created_by: sid_core::models::InviteCreator::Profile(creator),
+        created_by_name: "Admin".into(),
+        metadata: Default::default(),
+        max_uses: 1,
+        use_count: 0,
+        expires_at: None,
+        active: true,
+        page: None,
+        receiver: None,
+        mailbox_confirmed_at: None,
+        created_at: jiff::Timestamp::now(),
+    };
+    i.storage
+        .create_invites(
+            std::slice::from_ref(&invite),
+            AuditEntry::system("test", "invite").into(),
+        )
+        .await
+        .unwrap();
+    let link = sid::mailbox_proof::mailed_link(
+        common::test_key_manager().as_ref(),
+        invite.id,
+        "https://app.example.net/join".parse().unwrap(),
+        &principal,
+    )
+    .await
+    .unwrap();
+    let proof = link.fragment().unwrap().strip_prefix("mailbox=").unwrap();
+    let invited = |principal: &str| VerifyEmailRegistrationRequest {
+        invitation: Some(MailedInvitation {
+            principal: principal.to_owned(),
+            mailbox_proof: proof.to_owned(),
+            invite_code: Some(invite.code.clone()),
+        }),
+        ..Default::default()
+    };
+    let open = |message| {
+        i.auth
+            .verify_email_registration(from(Client::Native, message))
+    };
+
+    let refused = open(invited(&address("uninvited"))).await.unwrap_err();
+    assert_eq!(refused.code(), Code::Unauthenticated, "{refused:?}");
+    assert_eq!(reason(&refused), "TOKEN_EXPIRED");
+    let both = VerifyEmailRegistrationRequest {
+        code: "00000000".into(),
+        ..invited(&principal)
+    };
+    assert_eq!(open(both).await.unwrap_err().code(), Code::InvalidArgument);
+
+    let mut contexts = Vec::new();
+    for _ in 0..2 {
+        let opened = open(invited(&principal)).await.expect("the link opens it");
+        let bearer = opened.metadata().get("authorization").unwrap();
+        contexts.push(Context {
+            client: Client::Native,
+            credential: bearer
+                .to_str()
+                .unwrap()
+                .strip_prefix("Bearer ")
+                .unwrap()
+                .to_owned(),
+            csrf: None,
+        });
+    }
+    let owed = i
+        .storage
+        .claim_work(
+            &[WorkKind::new(sid_authn::otp::OTP_EMAIL_KIND).unwrap()],
+            "test",
+            1000,
+            Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+    assert!(owed.is_empty(), "a code was sent beside the invitation");
+
+    let mut key = SoftAuthenticator::new(WEBAUTHN_ORIGIN, RP);
+    let start = i.passkey_start(&contexts[0]).await.unwrap();
+    let credential = key.register(&start.options);
+    let first = i
+        .passkey_finish(&contexts[0], credential.clone())
+        .await
+        .expect("the account commits");
+    let again = i.passkey_finish(&contexts[0], credential).await.unwrap();
+    assert_eq!(again.credential_id, first.credential_id);
+    let profile = i.holder(&principal).await.expect("registered");
+    let contact = i
+        .storage
+        .get_primary_profile_email(profile)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(contact.verified);
+
+    let late = i.passkey_start(&contexts[1]).await.unwrap_err();
+    assert_eq!(reason(&late), "REGISTRATION_RESTRICTED", "{late:?}");
 }
 
 /// The context is no session: as a bearer it authenticates no account call,

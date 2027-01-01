@@ -106,6 +106,7 @@ async fn register(h: &Harness, principal: &str, password: &[u8]) -> Profile {
             registration_request: started.request.clone(),
             claim_token: None,
             invite_code: None,
+            mailbox_proof: None,
         }))
         .await
         .expect("registration start")

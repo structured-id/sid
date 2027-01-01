@@ -16,6 +16,7 @@ use sid_proto::sid::v1::{
     OpaqueZkppRegistrationStartResponse,
 };
 
+use crate::mailbox_proof::{ConfirmedMailbox, ProofError};
 use crate::password_operation::{Finish, OperationPurpose, PasswordOperations};
 use sid_core::Error as SidError;
 use sid_core::enrollment::{EnrollmentDecision, EnrollmentDenialReason, evaluate_enrollment};
@@ -57,6 +58,10 @@ pub enum PendingRegistration {
         /// enrollment mode is invite-only.
         #[serde(default)]
         invite_code: Option<String>,
+        /// The confirmation of the address by a mailed invitation, used up
+        /// when the account commits.
+        #[serde(default)]
+        mailbox: Option<ConfirmedMailbox>,
     },
     /// The first sign-in factor of the account `profile_id`, assigned before
     /// and named by the host's verified enrollment context, never by the
@@ -428,7 +433,42 @@ impl Registration {
             instance_claim,
             presenter,
             invite_code: invite_code.map(str::to_string),
+            mailbox: None,
         })
+    }
+
+    /// Confirm the address of `pending` with `proof`, which the link of a
+    /// mailed invitation carried; whether it did. Only a new account an
+    /// ordinary registration creates for that very address is confirmed: the
+    /// claim of an installation admits its account by itself.
+    pub async fn confirm_mailbox(
+        &self,
+        pending: &mut PendingRegistration,
+        proof: &str,
+    ) -> Result<bool, RegistrationError> {
+        let PendingRegistration::NewAccount {
+            email: Some(email),
+            instance_claim: None,
+            invite_code,
+            mailbox,
+            ..
+        } = pending
+        else {
+            return Ok(false);
+        };
+        *mailbox = crate::mailbox_proof::confirmed(
+            self.storage.as_ref(),
+            self.keys.as_ref(),
+            proof,
+            email,
+            invite_code.as_deref(),
+        )
+        .await
+        .map_err(|e| match e {
+            ProofError::Keys(e) => internal("open a mailbox proof", e),
+            ProofError::Store(e) => RegistrationError::Store(e),
+        })?;
+        Ok(mailbox.is_some())
     }
 
     /// Decide again whether `pending`, admitted when it started, may still
@@ -451,6 +491,7 @@ impl Registration {
             value,
             instance_claim,
             invite_code,
+            mailbox,
             ..
         } = pending
         else {
@@ -465,6 +506,20 @@ impl Registration {
             } else {
                 Err(RegistrationError::Restricted("instance_claim"))
             };
+        }
+        // Another account may have used the confirmation, or the invitation
+        // ended: told before a passkey is created for nothing.
+        if let Some(mailbox) = mailbox {
+            let stands = self
+                .storage
+                .get_invite(mailbox.invite)
+                .await?
+                .is_some_and(|invite| crate::mailbox_proof::may_confirm(&invite));
+            if !stands {
+                return Err(RegistrationError::Restricted(requirement(
+                    &EnrollmentDenialReason::InviteInvalid,
+                )));
+            }
         }
         self.admitted_by_enrollment(*principal_type, value, invite_code.as_deref(), enabled)
             .await
@@ -595,6 +650,7 @@ impl Registration {
             instance_claim,
             presenter,
             invite_code,
+            mailbox,
         } = pending
         else {
             return Err(self.refuse_held(&pending, enabled).await);
@@ -637,6 +693,10 @@ impl Registration {
                 .with_confirmed_email(confirmed_at)
                 .map_err(|e| RegistrationError::InvalidIdentifier(e.to_string()))?
                 .with_webauthn_user_handle(user_handle.rp_id, user_handle.handle);
+        } else if let Some(mailbox) = &mailbox {
+            registration = registration
+                .with_confirmed_email(mailbox.at)
+                .map_err(|e| RegistrationError::InvalidIdentifier(e.to_string()))?;
         }
         // The claim registration is admitted by its token whatever the mode;
         // any other one by the policy the storage reads in the account's own
@@ -648,6 +708,7 @@ impl Registration {
             registration = registration.admitted_by(sid_core::models::EnrollmentGate {
                 email: matches!(principal_type, PrincipalType::Email).then(|| value.clone()),
                 invite: invite_code.map(sid_core::models::PresentedInvite::Code),
+                mailbox_confirmed_by: mailbox.map(|mailbox| mailbox.invite),
             });
         }
         if let Some(history) = history {
@@ -768,7 +829,9 @@ impl Registration {
     /// Start a registration of `principal` through `operations`: the
     /// operation is prepared for the new account (or as a decoy for a held
     /// identifier) and the client's OPAQUE request answered under the new
-    /// password's own OPRF key. The proof arrives at the finish.
+    /// password's own OPRF key. The proof arrives at the finish. A
+    /// `mailbox_proof` that confirms nothing leaves the address unconfirmed
+    /// and the registration an ordinary one.
     #[allow(clippy::too_many_arguments)]
     pub async fn start(
         &self,
@@ -777,12 +840,16 @@ impl Registration {
         principal: &str,
         claim_token: Option<&str>,
         invite_code: Option<&str>,
+        mailbox_proof: Option<&str>,
         registration_request: Vec<u8>,
         enabled: bool,
     ) -> Result<OpaqueZkppRegistrationStartResponse, RegistrationError> {
-        let pending = self
+        let mut pending = self
             .begin(principal, claim_token, invite_code, enabled)
             .await?;
+        if let Some(proof) = mailbox_proof {
+            self.confirm_mailbox(&mut pending, proof).await?;
+        }
         self.start_pending(operations, zkpp, principal, pending, registration_request)
             .await
     }

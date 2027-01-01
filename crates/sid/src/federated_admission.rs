@@ -780,6 +780,7 @@ pub async fn admit(
             Creation::SelfRegistration(EnrollmentGate {
                 email: verified_email(&disclosed, &attested).map(str::to_owned),
                 invite: None,
+                mailbox_confirmed_by: None,
             })
         } else {
             Creation::Closed

@@ -492,6 +492,7 @@ async fn an_invite_links_to_its_target() {
         active: true,
         page,
         receiver: None,
+        mailbox_confirmed_at: None,
         created_at: jiff::Timestamp::now(),
     };
 

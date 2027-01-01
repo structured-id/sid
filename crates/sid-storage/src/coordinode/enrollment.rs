@@ -38,7 +38,7 @@ const INVITE: &str = "i.id AS id, i.code AS code, i.created_by AS created_by,
     i.active AS active, i.page_url AS page_url, i.application_id AS application_id,
     i.page_registration AS page_registration,
     i.receiver_organization AS receiver_organization, i.receiver_site AS receiver_site,
-    i.created_at AS created_at";
+    i.mailbox_confirmed_at AS mailbox_confirmed_at, i.created_at AS created_at";
 
 const SOURCE: &str = "s.profile_id AS profile_id, s.source_type AS source_type,
     s.source_id AS source_id, s.referrer_id AS referrer_id, s.utm_source AS utm_source,
@@ -344,6 +344,7 @@ fn invite(row: &Row) -> SidResult<Invite> {
             get_opt_uuid(row, "receiver_organization")?,
             get_opt_uuid(row, "receiver_site")?,
         )?,
+        mailbox_confirmed_at: get_opt_time(row, "mailbox_confirmed_at")?,
         created_at: get_time(row, "created_at")?,
     })
 }
@@ -383,6 +384,30 @@ fn spend(tx: &Statements<'_>, filter: &str, value: Value) -> SidResult<Option<In
     used.first().map(invite).transpose()
 }
 
+/// Use up the mailbox confirmation of the invite `id` while the invite is
+/// usable; `false` when it was used before or the invite ended.
+fn use_mailbox_confirmation(tx: &Statements<'_>, id: InviteId) -> SidResult<bool> {
+    let rows = tx.run(
+        &format!("MATCH (i:SidInvite) WHERE i.id = $id RETURN {INVITE}"),
+        Params::default().with("id", uuid(id.as_uuid())),
+    )?;
+    let Some(stored) = rows.first().map(invite).transpose()? else {
+        return Ok(false);
+    };
+    if !stored.is_usable() || stored.mailbox_confirmed_at.is_some() {
+        return Ok(false);
+    }
+    // Both of two concurrent registrations write this property: one commits,
+    // the other conflicts, runs again and reads it used.
+    tx.run(
+        "MATCH (i:SidInvite) WHERE i.id = $id SET i.mailbox_confirmed_at = $now",
+        Params::default()
+            .with("id", uuid(id.as_uuid()))
+            .with("now", time(Timestamp::now())),
+    )?;
+    Ok(true)
+}
+
 /// Admit a self-registration in `tx`: decide it by the policy stored now
 /// and spend its invite when the mode asks for one, recording that use in
 /// the invite's audit chain as `registration`'s actor; returns the source
@@ -397,6 +422,20 @@ fn admit(
     let admission = gate
         .admit(held_enrollment_policy(tx)?)
         .map_err(SidError::RegistrationRestricted)?;
+    // Before the use below, which may be the invite's last.
+    if let Some(id) = gate.mailbox_confirmed_by {
+        if !use_mailbox_confirmation(tx, id)? {
+            return Err(SidError::RegistrationRestricted(
+                EnrollmentDenialReason::InviteInvalid,
+            ));
+        }
+        super::audit::append(
+            tx,
+            &format!("invite:{id}"),
+            crate::invite_mailbox_entry(registration, id),
+            Timestamp::now(),
+        )?;
+    }
     let Some(presented) = admission.invite else {
         return Ok((admission.source(given, None), None));
     };
@@ -929,7 +968,9 @@ impl CoordinodeBackend {
                         application_id: $application_id,
                         page_registration: $page_registration,
                         receiver_organization: $receiver_organization,
-                        receiver_site: $receiver_site, created_at: $created_at})",
+                        receiver_site: $receiver_site,
+                        mailbox_confirmed_at: $mailbox_confirmed_at,
+                        created_at: $created_at})",
                     Params::default()
                         .with("id", uuid(i.id.as_uuid()))
                         .with("code", Value::String(i.code.clone()))
@@ -968,6 +1009,7 @@ impl CoordinodeBackend {
                             "receiver_site",
                             opt_uuid(i.receiver.as_ref().map(|r| &r.site)),
                         )
+                        .with("mailbox_confirmed_at", opt_time(i.mailbox_confirmed_at))
                         .with("created_at", time(i.created_at)),
                 )?;
             }

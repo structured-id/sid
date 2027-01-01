@@ -71,6 +71,7 @@ fn gate(email: Option<&str>, invite: Option<&str>) -> EnrollmentGate {
     EnrollmentGate {
         email: email.map(str::to_string),
         invite: invite.map(|code| PresentedInvite::Code(code.into())),
+        mailbox_confirmed_by: None,
     }
 }
 
@@ -111,6 +112,7 @@ fn gate_names_the_invite_to_spend_only_when_invite_only() {
         let gate = EnrollmentGate {
             email: None,
             invite: Some(presented.clone()),
+            mailbox_confirmed_by: None,
         };
         assert_eq!(invite_of(&gate, invite_only()), Ok(Some(presented)));
     }

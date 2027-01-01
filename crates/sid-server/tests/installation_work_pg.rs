@@ -151,6 +151,7 @@ impl Installation {
                     registration_request: started.request.clone(),
                     claim_token: None,
                     invite_code: None,
+                    mailbox_proof: None,
                 },
             ))
             .await?
@@ -313,6 +314,7 @@ async fn the_console_sets_the_first_password(at: &Installation) {
         registration_request: common::zkpp_client::start(PASSWORD).request,
         claim_token: None,
         invite_code: None,
+        mailbox_proof: None,
     });
     ordinary
         .metadata_mut()

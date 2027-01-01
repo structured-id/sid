@@ -55,6 +55,10 @@ pub struct EnrollmentGate {
     pub email: Option<String>,
     /// The invitation presented, for an invite-only policy.
     pub invite: Option<PresentedInvite>,
+    /// The invitation whose mailed link confirmed the account's address,
+    /// under any policy: that confirmation is used up in the account's
+    /// transaction, and a used or ended one refuses the registration.
+    pub mailbox_confirmed_by: Option<InviteId>,
 }
 
 /// How a registrant showed the invitation it registers by.
@@ -345,8 +349,9 @@ impl NewRegistration {
         self
     }
 
-    /// The signup email was confirmed before the account is committed: its
-    /// code was delivered to it and returned at `accepted_at`. The principal
+    /// The signup email was confirmed before the account is committed: a code,
+    /// or an invitation's proof, was delivered to it and returned at
+    /// `accepted_at`. The principal
     /// and its contact are written verified at that time, which a later step
     /// of the registration (its passkey) does not move. Only an email signup
     /// has an address to confirm.

@@ -248,6 +248,11 @@ fn email_registration_refusal(e: sid::email_registration::EmailRegistrationError
         .with_quota_violation("email_code_attempts", "attempts per code")
         .into(),
         E::WrongCode => authentication_failed(),
+        E::MailboxNotConfirmed => ApiError::new(
+            ErrorReason::TokenExpired,
+            "the invitation does not confirm this address; request a code",
+        )
+        .into(),
         E::ContextEnded => ceremony_expired("registration"),
         E::CsrfInvalid => ApiError::new(
             ErrorReason::CsrfTokenInvalid,
@@ -1941,6 +1946,7 @@ impl AuthService for AuthServiceImpl {
                 &req.principal,
                 req.claim_token.as_deref(),
                 req.invite_code.as_deref(),
+                req.mailbox_proof.as_deref(),
                 req.registration_request,
                 enabled,
             )
@@ -3064,19 +3070,42 @@ impl AuthService for AuthServiceImpl {
             .await?;
         let sign_ins = self.sign_ins_of(&request);
         let enabled = self.feature_flags.is_registration_enabled().await;
-        let req = request.into_inner();
-        let opened = self
-            .email_registrations
-            .verify(
-                &self.registration,
-                &self.otp,
-                req.otp_session_id.as_ref(),
-                &req.code,
-                client,
-                enabled,
-            )
-            .await
-            .map_err(email_registration_refusal)?;
+        let (metadata, _, req) = request.into_parts();
+        let opened = match &req.invitation {
+            Some(_) if req.otp_session_id.is_some() || !req.code.is_empty() => {
+                return Err(invalid_field(
+                    "invitation",
+                    "an address is confirmed by a code or by an invitation, not both",
+                ));
+            }
+            Some(invitation) => {
+                self.email_registrations
+                    .open_invited(
+                        &self.registration,
+                        &self.passkeys,
+                        sid_infra::authn::ceremony::page_origin(&metadata),
+                        &invitation.principal,
+                        &invitation.mailbox_proof,
+                        invitation.invite_code.as_deref(),
+                        client,
+                        enabled,
+                    )
+                    .await
+            }
+            None => {
+                self.email_registrations
+                    .verify(
+                        &self.registration,
+                        &self.otp,
+                        req.otp_session_id.as_ref(),
+                        &req.code,
+                        client,
+                        enabled,
+                    )
+                    .await
+            }
+        }
+        .map_err(email_registration_refusal)?;
         let mut response = Response::new(VerifyEmailRegistrationResponse {
             expires_in: opened.expires_in,
             browser_csrf: opened.csrf,

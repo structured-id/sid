@@ -1655,6 +1655,8 @@ CREATE TABLE invites (
     -- The other installation that took the invite's notice, kept once.
     receiver_organization uuid,
     receiver_site uuid,
+    -- When the mailed link confirmed a new account's address: it does once.
+    mailbox_confirmed_at timestamp with time zone,
     CONSTRAINT invites_whole_receiver CHECK (((receiver_organization IS NULL) = (receiver_site IS NULL))),
     CONSTRAINT invites_one_creator CHECK (((created_by IS NULL) <> (created_by_machine IS NULL))),
     CONSTRAINT invites_pkey PRIMARY KEY (id),

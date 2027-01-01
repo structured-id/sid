@@ -1899,6 +1899,7 @@ pub struct InviteRow {
     pub page_registration: Option<uuid::Uuid>,
     pub receiver_organization: Option<uuid::Uuid>,
     pub receiver_site: Option<uuid::Uuid>,
+    pub mailbox_confirmed_at: Option<PgTime>,
     pub created_at: PgTime,
 }
 
@@ -1937,6 +1938,7 @@ impl InviteRow {
                 self.receiver_organization,
                 self.receiver_site,
             )?,
+            mailbox_confirmed_at: self.mailbox_confirmed_at.jiff(),
             created_at: self.created_at.jiff(),
         })
     }

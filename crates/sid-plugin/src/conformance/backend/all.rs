@@ -271,6 +271,7 @@ macro_rules! __storage_conformance {
                 test_admission_records_its_source
                 test_invite_creator_and_redemptions
                 test_outside_identity_spends_its_invitation
+                test_mailed_link_confirms_one_account
                 test_enrollment_policy_stored_and_replaced
                 test_enrollment_policy_revision_counts_committed_changes
                 test_enrollment_policy_keeps_invite_range

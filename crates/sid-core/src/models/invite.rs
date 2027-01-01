@@ -194,6 +194,13 @@ pub struct Invite {
     #[serde(default)]
     pub receiver: Option<InviteReceiver>,
 
+    /// When an account was registered with the address this invite was mailed
+    /// to, confirmed by the mailed link: that link confirms it once, also
+    /// after the address is free again. Apart from `use_count`, which counts
+    /// registrations the code admitted.
+    #[serde(default)]
+    pub mailbox_confirmed_at: Option<Timestamp>,
+
     pub created_at: Timestamp,
 }
 

@@ -118,6 +118,7 @@ async fn delivering_over(
         active: true,
         page: pages.for_invite(Some(application.id)).await.unwrap(),
         receiver: None,
+        mailbox_confirmed_at: None,
         created_at: now,
     };
     storage
@@ -178,14 +179,18 @@ async fn an_invitation_is_mailed_and_its_address_kept_sealed() {
         d.handler.handle(&work).await,
         WorkOutcome::Done(Some("message-1".into()))
     );
+    let [(mailbox, application, link)] = d.sent().try_into().unwrap();
+    assert_eq!(mailbox, "kim@example.com");
+    assert_eq!(application.as_deref(), Some("Shop & Co"));
+    // The mail alone carries the proof of its mailbox, where no request to
+    // the page's server sends it, and it does not show the address.
+    let (shared, proof) = link.split_once("#mailbox=").expect("the mailbox proof");
     assert_eq!(
-        d.sent(),
-        [(
-            "kim@example.com".to_owned(),
-            Some("Shop & Co".to_owned()),
-            format!("https://shop.example.com/join?invite={}", d.invite.code),
-        )]
+        shared,
+        format!("https://shop.example.com/join?invite={}", d.invite.code)
     );
+    assert_eq!(Some(shared), d.invite.link().as_ref().map(|l| l.as_str()));
+    assert!(!proof.is_empty() && !proof.contains("kim"), "{proof}");
 }
 
 // An invitation revoked after it was created is not delivered, nor one whose
@@ -321,7 +326,9 @@ async fn an_invitation_created_for_a_mailbox_is_owed_once() {
         "{}",
         sent[0].0
     );
-    assert_eq!(Some(&sent[0].2), created.link.as_ref());
+    // The inviter is answered the same link without the mailbox's proof.
+    let (shared, _) = sent[0].2.split_once("#mailbox=").unwrap();
+    assert_eq!(Some(shared), created.link.as_deref());
 }
 
 fn to_username(application: &Application, username: &str) -> v1::CreateInviteRequest {
@@ -477,6 +484,8 @@ async fn an_invitation_for_a_username_reaches_its_holder() {
     let outcome = d.handler.handle(&claimed(mail)).await;
     assert!(matches!(outcome, WorkOutcome::Done(_)), "{outcome:?}");
     assert_eq!(d.sent()[0].0, "kim@example.com");
+    // The holder's address is confirmed already: nothing to prove.
+    assert!(!d.sent()[0].2.contains('#'), "{}", d.sent()[0].2);
 }
 
 // The inviter learns nothing about who holds a name: an unknown one is

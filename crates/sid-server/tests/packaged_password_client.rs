@@ -259,6 +259,7 @@ async fn password_lifecycle(adapter: &str) {
             registration_request: request,
             claim_token: None,
             invite_code: None,
+            mailbox_proof: None,
         })
         .await
         .unwrap()
@@ -300,6 +301,7 @@ async fn password_lifecycle(adapter: &str) {
             registration_request: request,
             claim_token: None,
             invite_code: None,
+            mailbox_proof: None,
         })
         .await
         .unwrap()
@@ -372,6 +374,7 @@ async fn password_lifecycle(adapter: &str) {
             registration_request: request,
             claim_token: None,
             invite_code: None,
+            mailbox_proof: None,
         })
         .await
         .unwrap()

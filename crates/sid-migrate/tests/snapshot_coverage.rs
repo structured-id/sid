@@ -1052,6 +1052,7 @@ async fn activity(source: &SqliteBackend, installation: &Installation, profile: 
             organization: uuid::Uuid::now_v7(),
             site: uuid::Uuid::now_v7(),
         }),
+        mailbox_confirmed_at: Some(now),
         created_at: now,
     };
     source
@@ -1072,6 +1073,7 @@ async fn activity(source: &SqliteBackend, installation: &Installation, profile: 
     .admitted_by(EnrollmentGate {
         email: Some("invited@sid.example.com".into()),
         invite: Some(sid_core::models::PresentedInvite::Code(invite.code.clone())),
+        mailbox_confirmed_by: None,
     });
     source.register_profile(&registration, ctx()).await.unwrap();
     source

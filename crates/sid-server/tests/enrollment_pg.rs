@@ -199,6 +199,7 @@ async fn test_pg_enrollment_lists_an_invites_redemptions() {
             invite: Some(sid_core::models::PresentedInvite::Code(
                 invite.code.to_lowercase(),
             )),
+            mailbox_confirmed_by: None,
         });
         storage
             .register_profile(

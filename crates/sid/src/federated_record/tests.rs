@@ -26,6 +26,7 @@ fn entering() -> Creation {
     Creation::SelfRegistration(EnrollmentGate {
         email: None,
         invite: None,
+        mailbox_confirmed_by: None,
     })
 }
 
@@ -35,6 +36,7 @@ fn invited(invite: InviteId) -> Creation {
     Creation::SelfRegistration(EnrollmentGate {
         email: None,
         invite: Some(PresentedInvite::ConfirmedHolder(invite)),
+        mailbox_confirmed_by: None,
     })
 }
 
@@ -455,6 +457,7 @@ async fn a_first_entry_registers_only_as_the_enrollment_policy_allows() {
         Creation::SelfRegistration(EnrollmentGate {
             email: Some(email.into()),
             invite: None,
+            mailbox_confirmed_by: None,
         })
     };
     let other = record_of(
@@ -518,6 +521,7 @@ async fn an_invited_identity_spends_its_invitation_once() {
         active: true,
         page: None,
         receiver: None,
+        mailbox_confirmed_at: None,
         created_at: jiff::Timestamp::now(),
     };
     storage

@@ -343,8 +343,16 @@ impl InvitationDelivery {
             .await
             .map_err(|e| retry("read the invitation's page", e))?
             .ok_or_else(|| ended("the page the invitation opens is no longer registered"))?;
-        let mailbox = match self.destination(id, sealed).await? {
-            Destination::Mailbox(mailbox) => mailbox,
+        let (mailbox, link) = match self.destination(id, sealed).await? {
+            // The address is the inviter's word; this link alone shows that
+            // whoever opens it reads that mailbox.
+            Destination::Mailbox(mailbox) => {
+                let link =
+                    crate::mailbox_proof::mailed_link(self.keys.as_ref(), id, link, &mailbox)
+                        .await
+                        .map_err(|e| WorkOutcome::Retry(format!("seal the mailbox proof: {e}")))?;
+                (mailbox, link)
+            }
             Destination::Holder {
                 profile,
                 username,
@@ -357,11 +365,12 @@ impl InvitationDelivery {
                 contact,
             } => {
                 self.require_holder(profile, &username).await?;
-                self.primary_address(profile)
+                let address = self
+                    .primary_address(profile)
                     .await?
                     .filter(|address| address.id == contact)
-                    .ok_or_else(|| ended("the address is no longer the holder's primary one"))?
-                    .email
+                    .ok_or_else(|| ended("the address is no longer the holder's primary one"))?;
+                (address.email, link)
             }
         };
         let mail = InvitationMail {

@@ -1207,6 +1207,7 @@ async fn test_opaque_register_start_invalid_message() {
         registration_request: vec![0xFF, 0xFF], // invalid OPAQUE message
         claim_token: None,
         invite_code: None,
+        mailbox_proof: None,
     });
 
     let err = svc
@@ -2457,6 +2458,7 @@ async fn zkpp_register_without_proof(
             registration_request: client_registration.message.serialize().to_vec(),
             claim_token: None,
             invite_code: None,
+            mailbox_proof: None,
         }))
         .await
         .unwrap()

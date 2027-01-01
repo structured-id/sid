@@ -103,6 +103,7 @@ fn password_claim(principal: &str, token: &str) -> (ClaimInstanceRequest, zkpp_c
             registration_request: started.request.clone(),
             claim_token: Some(token.to_string()),
             invite_code: None,
+            mailbox_proof: None,
         })),
     };
     (request, started)
@@ -521,6 +522,7 @@ async fn signed_in_profile_claims_with_an_email_code_and_a_passkey() {
         .verify_email_registration(Request::new(VerifyEmailRegistrationRequest {
             otp_session_id: started.otp_session_id.clone(),
             code,
+            invitation: None,
         }))
         .await
         .unwrap();

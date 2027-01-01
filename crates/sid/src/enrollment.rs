@@ -523,6 +523,7 @@ impl Enrollment {
                     active: true,
                     page: self.invite_page(req.application_id.as_ref()).await?,
                     receiver: None,
+                    mailbox_confirmed_at: None,
                     created_at: jiff::Timestamp::now(),
                 };
                 let response = invite_to_proto(&invite, None);
@@ -864,6 +865,7 @@ impl Enrollment {
                         active: true,
                         page: page.clone(),
                         receiver: None,
+                        mailbox_confirmed_at: None,
                         created_at: now,
                     })
                     .collect();

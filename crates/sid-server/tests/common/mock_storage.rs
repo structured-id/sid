@@ -3314,11 +3314,23 @@ impl StorageBackend for MockStorage {
         }
         if let Some(ref gate) = registration.enrollment {
             let stored = inner.enrollment_policy.clone();
-            if let Some(shown) = gate
+            let shown = gate
                 .admit(stored)
                 .map_err(sid_core::Error::RegistrationRestricted)?
-                .invite
-            {
+                .invite;
+            if let Some(id) = gate.mailbox_confirmed_by {
+                let Some(invite) = inner
+                    .invites
+                    .iter_mut()
+                    .find(|i| i.id == id && i.is_usable() && i.mailbox_confirmed_at.is_none())
+                else {
+                    return Err(sid_core::Error::RegistrationRestricted(
+                        sid_core::enrollment::EnrollmentDenialReason::InviteInvalid,
+                    ));
+                };
+                invite.mailbox_confirmed_at = Some(jiff::Timestamp::now());
+            }
+            if let Some(shown) = shown {
                 let now = jiff::Timestamp::now();
                 let invite = inner.invites.iter_mut().find(|i| {
                     (match shown {

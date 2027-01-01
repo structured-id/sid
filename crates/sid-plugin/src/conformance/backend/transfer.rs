@@ -599,6 +599,7 @@ pub async fn test_enrollment_records_move_as_stored(backend: &dyn StorageBackend
         active: true,
         page: None,
         receiver: None,
+        mailbox_confirmed_at: Some(instant()),
         created_at: instant(),
     };
     backend
@@ -650,8 +651,8 @@ pub async fn test_enrollment_records_move_as_stored(backend: &dyn StorageBackend
             .get_invite(invite.id)
             .await
             .unwrap()
-            .map(|i| i.use_count),
-        Some(1)
+            .map(|i| (i.use_count, i.mailbox_confirmed_at)),
+        Some((1, invite.mailbox_confirmed_at))
     );
 
     let mut source = RegistrationSource::from_invite(invite.id, Some("app".into()));

@@ -32,6 +32,7 @@ pub mod invitation_notice;
 pub mod lifecycle;
 pub mod login_settings;
 pub mod machines;
+pub mod mailbox_proof;
 pub mod maintenance;
 pub mod oauth;
 mod paging;

@@ -16,7 +16,7 @@ macro_rules! invite_columns {
     () => {
         "id, code, created_by, created_by_machine, created_by_name, metadata, max_uses, \
          use_count, expires_at, active, page_url, application_id, page_registration, \
-         receiver_organization, receiver_site, created_at"
+         receiver_organization, receiver_site, mailbox_confirmed_at, created_at"
     };
 }
 
@@ -69,6 +69,7 @@ fn row_to_invite(row: &sqlx::sqlite::SqliteRow) -> SidResult<Invite> {
             col(row, "receiver_organization")?,
             col(row, "receiver_site")?,
         )?,
+        mailbox_confirmed_at: dt_col_opt(row, "mailbox_confirmed_at")?,
         created_at: dt_col(row, "created_at")?,
     })
 }
@@ -137,8 +138,8 @@ impl SqliteBackend {
                 InviteCreator::MachineUser(id) => (None, Some(id)),
             };
             sqlx::query(
-                "INSERT INTO invites (id, code, created_by, created_by_machine, created_by_name, metadata, max_uses, use_count, expires_at, active, page_url, application_id, created_at, page_registration, receiver_organization, receiver_site) \
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO invites (id, code, created_by, created_by_machine, created_by_name, metadata, max_uses, use_count, expires_at, active, page_url, application_id, created_at, page_registration, receiver_organization, receiver_site, mailbox_confirmed_at) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             )
             .bind(invite.id)
             .bind(&invite.code)
@@ -156,6 +157,7 @@ impl SqliteBackend {
             .bind(invite.page.as_ref().and_then(|p| p.registration()))
             .bind(invite.receiver.map(|r| r.organization))
             .bind(invite.receiver.map(|r| r.site))
+            .bind(fmt_dt_opt(invite.mailbox_confirmed_at))
             .execute(&mut *tx)
             .await
             .map_err(|e| insert_error("invite", e))?;

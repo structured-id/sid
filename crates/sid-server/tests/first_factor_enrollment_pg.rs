@@ -88,6 +88,7 @@ impl Installation {
                     registration_request: started.request.clone(),
                     claim_token: None,
                     invite_code: None,
+                    mailbox_proof: None,
                 },
             ))
             .await?

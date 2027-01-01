@@ -113,6 +113,33 @@ async fn admit_registration(
     let admission = gate
         .admit(stored)
         .map_err(SidError::RegistrationRestricted)?;
+    // Before the use below, which may be the invite's last.
+    if let Some(invite) = gate.mailbox_confirmed_by {
+        let now = fmt_dt(&jiff::Timestamp::now());
+        let marked = sqlx::query(
+            "UPDATE invites SET mailbox_confirmed_at = ?1 \
+             WHERE id = ?2 AND mailbox_confirmed_at IS NULL AND active = 1 \
+               AND (max_uses = 0 OR use_count < max_uses) \
+               AND (expires_at IS NULL OR expires_at > ?1)",
+        )
+        .bind(now)
+        .bind(invite)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| SidError::Storage(format!("use a mailbox confirmation: {e}")))?;
+        if marked.rows_affected() == 0 {
+            return Err(SidError::RegistrationRestricted(
+                EnrollmentDenialReason::InviteInvalid,
+            ));
+        }
+        super::audit::SqliteAuditLog::log_in_conn(
+            tx,
+            &format!("invite:{invite}"),
+            crate::invite_mailbox_entry(registration, invite),
+        )
+        .await
+        .map_err(|e| SidError::Storage(format!("Audit log failed: {e}")))?;
+    }
     let Some(presented) = admission.invite else {
         return Ok((admission.source(given, None), None));
     };

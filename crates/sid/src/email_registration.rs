@@ -10,6 +10,9 @@
 //! Every later step decides admission again, and the commit decides it once
 //! more in the account's transaction.
 //!
+//! The link of a mailed invitation confirms the address it was mailed to
+//! without a code ([`EmailRegistrations::open_invited`]).
+//!
 //! The context is a random secret held by the registrant (an HttpOnly cookie
 //! with a CSRF token for a browser, a bearer for a native client); the store
 //! keeps it under its hash only. It opens no account call and no session: the
@@ -80,6 +83,10 @@ pub enum EmailRegistrationError {
     /// The code is wrong.
     #[error("the code is wrong")]
     WrongCode,
+    /// The mailed invitation confirms no address, or another one; a code
+    /// does.
+    #[error("the invitation does not confirm the address")]
+    MailboxNotConfirmed,
     /// The registration's context is unknown, expired or spent: it starts
     /// again.
     #[error("the registration's context ended")]
@@ -375,6 +382,49 @@ impl EmailRegistrations {
             .take(&session.into())
             .await
             .map_err(|e| internal("take a started registration", e))?;
+        self.open_context(pending, confirmed_at, client).await
+    }
+
+    /// Open the context of a registration of `principal` that the link of a
+    /// mailed invitation confirms with `proof`, in place of a code: no code
+    /// is sent. Admitted as [`Self::start`] is. Opening it writes nothing of
+    /// the invitation; the commit of the account uses the confirmation up, so
+    /// of several contexts one proof opened a single one commits.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn open_invited(
+        &self,
+        registration: &Registration,
+        passkeys: &Passkeys,
+        page: Option<&str>,
+        principal: &str,
+        proof: &str,
+        invite_code: Option<&str>,
+        client: CeremonyClient,
+        enabled: bool,
+    ) -> Result<Opened, EmailRegistrationError> {
+        passkeys.admit_page(page).map_err(PasskeyError::from)?;
+        Self::email_address(principal)?;
+        let mut pending = registration
+            .begin(principal, None, invite_code, enabled)
+            .await?;
+        if !matches!(pending, PendingRegistration::NewAccount { .. }) {
+            return Err(registration.refuse_held(&pending, enabled).await.into());
+        }
+        if !registration.confirm_mailbox(&mut pending, proof).await? {
+            return Err(EmailRegistrationError::MailboxNotConfirmed);
+        }
+        self.open_context(pending, jiff::Timestamp::now(), client)
+            .await
+    }
+
+    /// Open the context of `pending`, whose address was confirmed at
+    /// `confirmed_at`, for `client`.
+    async fn open_context(
+        &self,
+        pending: PendingRegistration,
+        confirmed_at: jiff::Timestamp,
+        client: CeremonyClient,
+    ) -> Result<Opened, EmailRegistrationError> {
         let PendingRegistration::NewAccount {
             email: Some(email), ..
         } = &pending

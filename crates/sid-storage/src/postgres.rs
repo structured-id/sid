@@ -208,6 +208,32 @@ async fn admit_registration(
     let admission = gate
         .admit(stored)
         .map_err(SidError::RegistrationRestricted)?;
+    // Before the use below, which may be the invite's last. The condition
+    // and the mark are one statement: one mailed link confirms one account.
+    if let Some(invite) = gate.mailbox_confirmed_by {
+        let marked = sqlx::query(
+            "UPDATE invites SET mailbox_confirmed_at = NOW()
+             WHERE id = $1 AND mailbox_confirmed_at IS NULL AND active = true
+               AND (max_uses = 0 OR use_count < max_uses)
+               AND (expires_at IS NULL OR expires_at > NOW())",
+        )
+        .bind(invite)
+        .execute(&mut **tx)
+        .await
+        .map_err(|e| SidError::Storage(format!("use a mailbox confirmation: {e}")))?;
+        if marked.rows_affected() == 0 {
+            return Err(SidError::RegistrationRestricted(
+                EnrollmentDenialReason::InviteInvalid,
+            ));
+        }
+        crate::audit_log::PostgresAuditLog::log_in_conn(
+            tx,
+            &format!("invite:{invite}"),
+            crate::invite_mailbox_entry(registration, invite),
+        )
+        .await
+        .map_err(|e| SidError::Storage(format!("Audit log failed: {e}")))?;
+    }
     let Some(presented) = admission.invite else {
         return Ok((admission.source(given, None), None));
     };
@@ -353,7 +379,7 @@ macro_rules! invite_columns {
     () => {
         "id, code, created_by, created_by_machine, created_by_name, metadata, max_uses, \
          use_count, expires_at, active, page_url, application_id, page_registration, \
-         receiver_organization, receiver_site, created_at"
+         receiver_organization, receiver_site, mailbox_confirmed_at, created_at"
     };
 }
 
@@ -10707,8 +10733,8 @@ impl StorageBackend for PostgresBackend {
                 sid_core::models::InviteCreator::MachineUser(id) => (None, Some(id)),
             };
             sqlx::query(
-                "INSERT INTO invites (id, code, created_by, created_by_machine, created_by_name, metadata, max_uses, use_count, expires_at, active, page_url, application_id, created_at, page_registration, receiver_organization, receiver_site)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)",
+                "INSERT INTO invites (id, code, created_by, created_by_machine, created_by_name, metadata, max_uses, use_count, expires_at, active, page_url, application_id, created_at, page_registration, receiver_organization, receiver_site, mailbox_confirmed_at)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)",
             ).bind(invite.id)
             .bind(&invite.code)
             .bind(by_profile)
@@ -10725,6 +10751,7 @@ impl StorageBackend for PostgresBackend {
             .bind(invite.page.as_ref().and_then(|p| p.registration()))
             .bind(invite.receiver.map(|r| r.organization))
             .bind(invite.receiver.map(|r| r.site))
+            .bind(invite.mailbox_confirmed_at.pg())
             .execute(&mut *tx)
             .await
             .map_err(|e| insert_error("invite", e))?;
