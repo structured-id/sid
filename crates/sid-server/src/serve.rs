@@ -90,16 +90,38 @@ impl sid_infra::authn::access::AdmittedOrigins for ConsolePage {
     }
 }
 
-/// The origins of the installation's own pages, as its settings place them
-/// now: the public URL's and the console's. An origin matches only whole
-/// (scheme, host and port, RFC 6454 §4): a sibling host of the same site is
-/// another origin.
-pub struct InstallationPages(pub std::sync::Arc<sid::web_settings::WebSettingsAdmin>);
+/// The origins of the installation's own pages: the public URL's and the
+/// console's, as its settings place them now, and the account pages' where
+/// the deployment serves those at an address of their own
+/// (`SID_ACCOUNT_URL`). An origin matches only whole (scheme, host and port,
+/// RFC 6454 §4): a sibling host of the same site is another origin.
+pub struct InstallationPages {
+    settings: std::sync::Arc<sid::web_settings::WebSettingsAdmin>,
+    /// The origin of the account pages the deployment placed.
+    account: Option<String>,
+}
+
+impl InstallationPages {
+    /// The pages `settings` place, and the `account` pages of the
+    /// deployment's configuration.
+    pub fn new(
+        settings: std::sync::Arc<sid::web_settings::WebSettingsAdmin>,
+        account: Option<&sid_authn::system_integration::AccountPages>,
+    ) -> Self {
+        Self {
+            settings,
+            account: account.map(|pages| pages.url().origin().ascii_serialization()),
+        }
+    }
+}
 
 #[async_trait::async_trait]
 impl sid_infra::authn::access::AdmittedOrigins for InstallationPages {
     async fn admits(&self, origin: &str) -> bool {
-        match self.0.recent().await {
+        if self.account.as_deref() == Some(origin) {
+            return true;
+        }
+        match self.settings.recent().await {
             Ok(placed) => [&placed.public_url, &placed.console_url]
                 .iter()
                 .any(|url| url.origin().ascii_serialization() == origin),
@@ -231,7 +253,10 @@ impl CeServices {
         // its browser session.
         access = access.with_browser_sessions(sid_infra::authn::access::BrowserSessions {
             cookie: c.auth_svc.browser_cookie().clone(),
-            origins: std::sync::Arc::new(InstallationPages(c.web_settings.clone())),
+            origins: std::sync::Arc::new(InstallationPages::new(
+                c.web_settings.clone(),
+                c.account_pages.as_ref(),
+            )),
         });
         // Every call is admitted by its method's maintenance purpose at the
         // stored level, read at start and kept current while it is served.
@@ -344,6 +369,7 @@ impl CeServices {
                 sid_proto::sid::v1::ui::public_ui_settings_service_server::PublicUiSettingsServiceServer::new(
                     crate::grpc::public_ui_settings_service::PublicUiSettingsServiceImpl::new(
                         c.public_settings.clone(),
+                        c.passkey_addresses.clone(),
                     ),
                 ),
             )

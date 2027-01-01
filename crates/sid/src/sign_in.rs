@@ -53,6 +53,9 @@ use sid_plugin::storage::StorageBackend;
 use sid_proto::sid::v1::authn::NativeCredentialSet;
 use tracing::{info, warn};
 
+/// The passkey among the local sign-in methods.
+pub(crate) const PASSKEY_METHOD: &str = "webauthn";
+
 /// The local sign-in methods an installation serves, by the names the
 /// sign-in API uses: the password always, and a passkey through the
 /// discoverable flow where the installation has a relying party (`passkeys`).
@@ -61,7 +64,7 @@ use tracing::{info, warn};
 pub(crate) fn local_sign_in_methods(passkeys: bool) -> Vec<String> {
     let mut methods = vec!["opaque".to_owned()];
     if passkeys {
-        methods.push("webauthn".to_owned());
+        methods.push(PASSKEY_METHOD.to_owned());
     }
     methods
 }

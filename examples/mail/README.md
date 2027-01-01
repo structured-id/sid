@@ -116,6 +116,15 @@ Set it when users reach the installation at another address, for example behind
 a reverse proxy; the issuer stays as it is. The next message uses the new
 address. Headers of a request never choose it.
 
+The page that replaces a password needs only the public URL. Signing in to the
+account pages afterwards goes through the sign-in endpoint of the issuer, so
+your users' browsers must be able to open the address of `SID_ISSUER` as well.
+
+A server built without its own web UI sends links to the account pages you
+serve at `SID_ACCOUNT_URL`. When those pages are on a subdomain of the public
+URL, let the session cookie cover all subdomains (Settings, General), so that
+signing in there carries over to the issuer.
+
 An application can have its own pages for these links. Register them in the
 console with the application: the address of its frontend and the path of each
 page. Which page a link opens depends on how it was requested:
@@ -128,6 +137,10 @@ page. Which page a link opens depends on how it was requested:
 
 After a reset on the installation's page that began at your application, the
 user can return to the application if it registered a return page.
+
+Passkeys work at one address, `SID_RP_ORIGIN`. Sign-in and registration pages
+your application serves at another address offer the password, and link to the
+installation's own page for a passkey when that page is at `SID_RP_ORIGIN`.
 
 ## Variables
 

@@ -157,6 +157,7 @@ fn projection(revision: u64, registration: &[PrincipalType], minimum: u32) -> Pu
         registration_open: true,
         sign_in_methods: vec!["opaque".into(), "webauthn".into()],
         password_reset_open: true,
+        passkey_pages: None,
     }
 }
 
@@ -179,6 +180,12 @@ async fn test_live_config_carries_the_settings() {
         99,
         PrincipalType::Email as i32,
     ]);
+    // An answer to one asking page: this file is the same for every page and
+    // never names it.
+    settings.passkey_pages = Some(sid_proto::sid::v1::ui::PasskeyPages {
+        sign_in_url: "https://sid.example.com/account/login".into(),
+        registration_url: "https://sid.example.com/account/register".into(),
+    });
     sink.stream().apply(&settings).unwrap();
     let config = config_json(&app).await;
     assert_eq!(config["environment"], "dev");

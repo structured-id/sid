@@ -149,6 +149,65 @@ fn test_projection_names_what_the_engine_serves() {
     assert_eq!(without_passkeys.sign_in_methods, ["opaque"]);
 }
 
+/// One installation, its relying party at the sign-in host, answers each
+/// page for that page's exact origin: the sign-in host keeps the passkey;
+/// an application's page, a sibling under the same RP ID, another port and a
+/// page of no origin do not get it, and are told the pages that run it.
+/// Bug prevented: a user who confirmed the emailed code on an application's
+/// page and then could create no passkey there.
+#[test]
+fn test_a_page_is_told_of_passkeys_only_where_one_can_be_used() {
+    let relying_party = || {
+        let origin = url::Url::parse("https://login.example.com").unwrap();
+        Arc::new(
+            WebAuthnServer::new(
+                "example.com",
+                &origin,
+                Arc::new(sid_plugin::InProcessCeremonyState::new()),
+                crate::test_support::keys(),
+            )
+            .unwrap(),
+        )
+    };
+    let all = projection(&policy(EnrollmentMode::Open), 7, SERVED);
+    let pages = AccountPages::new("https://login.example.com/account").unwrap();
+    let addresses = PasskeyAddresses::new(relying_party(), Some(&pages));
+
+    assert_eq!(
+        addresses.for_page(all.clone(), "https://login.example.com"),
+        all
+    );
+    for elsewhere in [
+        "https://app.example.net",
+        "https://app.example.com",
+        "https://login.example.com:8443",
+        "null",
+        "",
+    ] {
+        let told = addresses.for_page(all.clone(), elsewhere);
+        assert_eq!(told.sign_in_methods, ["opaque"], "{elsewhere}");
+        assert_eq!(
+            told.passkey_pages,
+            Some(PasskeyPages {
+                sign_in_url: "https://login.example.com/account/login".into(),
+                registration_url: "https://login.example.com/account/register".into(),
+            }),
+            "{elsewhere}"
+        );
+        // Everything else holds at every page.
+        assert!(told.registration_open && told.password_reset_open);
+    }
+
+    // Own pages no ceremony may run at are no way on either.
+    let apart = AccountPages::new("https://sid.example.com/account").unwrap();
+    for pages in [Some(&apart), None] {
+        let told = PasskeyAddresses::new(relying_party(), pages)
+            .for_page(all.clone(), "https://app.example.net");
+        assert_eq!(told.sign_in_methods, ["opaque"]);
+        assert_eq!(told.passkey_pages, None);
+    }
+}
+
 /// The host's own registration switch closes the page under a mode that is
 /// open, at once and at a newer revision; turned on again it opens it. The
 /// same statement twice changes nothing.

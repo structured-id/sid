@@ -445,7 +445,7 @@ async fn the_browser_session_admits_only_the_installations_own_origins() {
         common::test_mail_settings(storage.clone()),
         web.clone(),
     );
-    let pages = sid_server::serve::InstallationPages(web.clone());
+    let pages = sid_server::serve::InstallationPages::new(web.clone(), None);
     assert!(pages.admits("https://sid.example.com").await);
 
     svc.update_installation_addresses(from(
@@ -466,6 +466,31 @@ async fn the_browser_session_admits_only_the_installations_own_origins() {
         "https://sid.example.com.evil.example.net",
         "null",
         "",
+    ] {
+        assert!(!pages.admits(other).await, "{other}");
+    }
+}
+
+// Account pages the deployment serves at an address of their own are the
+// installation's pages too; only that exact origin is. Bug prevented: a
+// sign-in at such a cabinet stopping at its consent page, whose every call
+// with the session was refused as another site's.
+#[tokio::test]
+async fn the_browser_session_admits_the_account_pages_at_their_own_address() {
+    use sid_infra::authn::access::AdmittedOrigins as _;
+    let web = common::test_web_settings(Arc::new(MockStorage::new()));
+    let account =
+        sid_authn::system_integration::AccountPages::new("https://id.example.com/account/")
+            .unwrap();
+    let pages = sid_server::serve::InstallationPages::new(web, Some(&account));
+    assert!(pages.admits("https://sid.example.com").await);
+    assert!(pages.admits("https://id.example.com").await);
+    for other in [
+        "http://id.example.com",
+        "https://id.example.com:8443",
+        "https://other.id.example.com",
+        "https://example.com",
+        "null",
     ] {
         assert!(!pages.admits(other).await, "{other}");
     }

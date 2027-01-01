@@ -24,7 +24,7 @@ use tonic::{Code, Request, Response, Status};
 use tonic_types::StatusExt;
 
 /// The relying party the test installation's passkeys are scoped to.
-const WEBAUTHN_ORIGIN: &str = "https://sid.example.com";
+const WEBAUTHN_ORIGIN: &str = common::SIGN_IN_ORIGIN;
 const RP: &str = "sid.example.com";
 
 /// An address no other scenario uses: the scenarios share one installation.
@@ -40,10 +40,9 @@ struct Installation {
 }
 
 fn installation(storage: Arc<dyn StorageBackend>) -> Installation {
-    let auth = common::auth_service_over(
+    let auth = common::auth_service_with_passkeys_at_its_page(
         storage.clone(),
         Arc::new(sid_plugin::cache::InMemoryCacheBackend::new()),
-        None,
     );
     let codes = sid_authn::otp::OtpService::new(
         storage.clone(),
@@ -351,6 +350,8 @@ async fn passwordless_registration() {
             .await
             .unwrap();
         common::assign_administrator(storage.as_ref(), administrator.id).await;
+        // First: it asserts that no mail is owed yet.
+        a_page_no_passkey_can_be_made_at_sends_no_code(installation(storage.clone())).await;
         the_page_registers_a_passkey_account_that_then_signs_in(installation(storage.clone()))
             .await;
         a_native_client_registers_with_its_bearer(installation(storage.clone())).await;
@@ -366,6 +367,41 @@ async fn passwordless_registration() {
         concurrent_finishes_commit_once(installation(storage)).await;
     })
     .await;
+}
+
+/// A page whose origin admits no passkey ceremony is refused before a code
+/// is sent: an application's own page, and one sending two origins.
+/// Bug prevented: a user who confirms the mailed code and then cannot create
+/// the passkey the registration ends with.
+async fn a_page_no_passkey_can_be_made_at_sends_no_code(i: Installation) {
+    for origins in [
+        vec!["https://app.example.net"],
+        vec![common::SIGN_IN_ORIGIN, "https://app.example.net"],
+    ] {
+        let mut request = Request::new(StartEmailRegistrationRequest {
+            principal: address("elsewhere"),
+            ..Default::default()
+        });
+        for origin in &origins {
+            request
+                .metadata_mut()
+                .append("origin", origin.parse().unwrap());
+        }
+        let refused = i.auth.start_email_registration(request).await.unwrap_err();
+        assert_eq!(refused.code(), Code::FailedPrecondition, "{origins:?}");
+        assert_eq!(reason(&refused), "FEATURE_NOT_CONFIGURED", "{origins:?}");
+    }
+    let owed = i
+        .storage
+        .claim_work(
+            &[WorkKind::new(sid_authn::otp::OTP_EMAIL_KIND).unwrap()],
+            "test",
+            1000,
+            Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+    assert!(owed.is_empty(), "no code is mailed");
 }
 
 /// The page's whole registration: the code confirms the address, the

@@ -569,7 +569,11 @@ async fn public_settings_follow_the_stored_mode() {
     .await
     .unwrap();
     let service = enrollment(&svc).projected_to(public.clone());
-    let pages = PublicUiSettingsServiceImpl::new(public);
+    let addresses = sid::public_settings::PasskeyAddresses::new(
+        common::test_webauthn(svc.storage.clone()),
+        None,
+    );
+    let pages = PublicUiSettingsServiceImpl::new(public, Some(std::sync::Arc::new(addresses)));
     let read = || async {
         pages
             .get_public_ui_settings(Request::new(()))
@@ -586,6 +590,19 @@ async fn public_settings_follow_the_stored_mode() {
     assert_eq!(open.sign_in_methods, ["opaque", "webauthn"]);
     // This composition serves no reset mail.
     assert!(!open.password_reset_open);
+
+    // A browser page reads what holds at its own origin.
+    for (origin, methods) in [
+        ("https://sid.example.com", vec!["opaque", "webauthn"]),
+        ("https://app.example.net", vec!["opaque"]),
+    ] {
+        let mut request = Request::new(());
+        request
+            .metadata_mut()
+            .insert("origin", origin.parse().unwrap());
+        let told = pages.get_public_ui_settings(request).await.unwrap();
+        assert_eq!(told.into_inner().sign_in_methods, methods, "{origin}");
+    }
 
     let mut watched = pages
         .watch_public_ui_settings(Request::new(()))

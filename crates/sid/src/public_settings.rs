@@ -14,10 +14,12 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
+use sid_authn::system_integration::AccountPages;
+use sid_authn::webauthn::WebAuthnServer;
 use sid_core::models::{EnrollmentMode, EnrollmentPolicy, SecurityPolicy};
 use sid_plugin::storage::StorageBackend;
 use sid_proto::sid::v1::identity::PrincipalType;
-use sid_proto::sid::v1::ui::PublicUiSettings;
+use sid_proto::sid::v1::ui::{PasskeyPages, PublicUiSettings};
 use tokio::sync::watch;
 
 /// How often a process reads the stored revision by default: the longest a
@@ -98,6 +100,47 @@ pub fn projection(policy: &EnrollmentPolicy, revision: u64, served: Served) -> P
         registration_open: served.registration && open_to_visitors(policy.mode),
         sign_in_methods: crate::sign_in::local_sign_in_methods(served.passkeys),
         password_reset_open: served.password_reset,
+        // Of one asking page, never of the installation: see
+        // [`PasskeyAddresses::for_page`].
+        passkey_pages: None,
+    }
+}
+
+/// Where the installation's passkey ceremonies run: a page elsewhere is told
+/// so before its user is asked for anything.
+pub struct PasskeyAddresses {
+    relying_party: Arc<WebAuthnServer>,
+    /// The installation's own sign-in pages, when a ceremony may run there.
+    own: Option<AccountPages>,
+}
+
+impl PasskeyAddresses {
+    /// `pages` are the pages the installation's issuer sends a user who must
+    /// sign in to: a sign-in completed there continues the request.
+    pub fn new(relying_party: Arc<WebAuthnServer>, pages: Option<&AccountPages>) -> Self {
+        let own = pages
+            .filter(|pages| {
+                relying_party.admits_origin(&pages.url().origin().ascii_serialization())
+            })
+            .cloned();
+        Self { relying_party, own }
+    }
+
+    /// `settings` as they hold for the browser page at `origin`: without the
+    /// passkey where no ceremony may run there, and with the installation's
+    /// own pages that run one.
+    pub fn for_page(&self, mut settings: PublicUiSettings, origin: &str) -> PublicUiSettings {
+        if self.relying_party.admits_origin(origin) {
+            return settings;
+        }
+        settings
+            .sign_in_methods
+            .retain(|method| method != crate::sign_in::PASSKEY_METHOD);
+        settings.passkey_pages = self.own.as_ref().map(|pages| PasskeyPages {
+            sign_in_url: pages.sign_in_page().into(),
+            registration_url: pages.registration_page().into(),
+        });
+        settings
     }
 }
 

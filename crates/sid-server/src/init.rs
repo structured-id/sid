@@ -234,6 +234,11 @@ pub struct CeComponents {
     /// The installation's public UI settings, in memory: what the pages
     /// follow before anyone signs in.
     pub public_settings: Arc<sid::public_settings::PublicSettings>,
+    /// Where the installation's account pages are served; `None` when it has
+    /// none.
+    pub account_pages: Option<sid_authn::system_integration::AccountPages>,
+    /// Where passkey ceremonies run; `None` without a relying party.
+    pub passkey_addresses: Option<Arc<sid::public_settings::PasskeyAddresses>>,
     pub security_svc: Arc<crate::grpc::security_service::SecurityServiceImpl>,
     pub account_svc: Arc<crate::grpc::account_service::AccountServiceImpl>,
     pub upstream_svc: Arc<crate::grpc::upstream_service::UpstreamServiceImpl>,
@@ -1717,6 +1722,12 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
             sid_authn::password_operation::PasswordHistoryAuthority::Remote(_)
         ),
     )?;
+    let passkey_addresses = webauthn.clone().map(|relying_party| {
+        Arc::new(sid::public_settings::PasskeyAddresses::new(
+            relying_party,
+            account_pages.as_ref(),
+        ))
+    });
     let auth_svc = AuthServiceImpl::new(
         storage.clone(),
         oauth2.clone(),
@@ -2089,6 +2100,8 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
         enrollment_svc,
         key_svc,
         public_settings,
+        account_pages,
+        passkey_addresses,
         security_svc,
         account_svc,
         upstream_svc,

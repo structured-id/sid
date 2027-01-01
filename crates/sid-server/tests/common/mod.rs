@@ -1202,6 +1202,27 @@ pub fn auth_service_with_sites(
     Arc::new(build_auth_service(storage, cache, options, true).with_site_evidence(identities))
 }
 
+/// The authentication service over `storage` and `cache`, with the CE
+/// defaults, whose passkey ceremonies run at its sign-in page's own origin,
+/// as a browser needs them.
+#[allow(dead_code)]
+pub fn auth_service_with_passkeys_at_its_page(
+    storage: Arc<dyn StorageBackend>,
+    cache: Arc<dyn sid_plugin::cache::CacheBackend>,
+) -> Arc<AuthServiceImpl> {
+    let mut options = default_auth_options(storage.clone(), None, None, test_revocation());
+    options.webauthn = Some(Arc::new(
+        WebAuthnServer::new(
+            "sid.example.com",
+            &Url::parse(SIGN_IN_ORIGIN).unwrap(),
+            storage.clone(),
+            test_key_manager(),
+        )
+        .expect("WebAuthn creation failed"),
+    ));
+    auth_service(storage, cache, options)
+}
+
 fn build_auth_service(
     storage: Arc<dyn StorageBackend>,
     cache: Arc<dyn sid_plugin::cache::CacheBackend>,

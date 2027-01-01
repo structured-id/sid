@@ -3009,13 +3009,14 @@ impl AuthService for AuthServiceImpl {
         &self,
         request: Request<StartEmailRegistrationRequest>,
     ) -> Result<Response<StartEmailRegistrationResponse>, Status> {
-        let req = request.into_inner();
+        let (metadata, _, req) = request.into_parts();
         let enabled = self.feature_flags.is_registration_enabled().await;
         self.email_registrations
             .start(
                 &self.registration,
                 &self.passkeys,
                 &self.otp,
+                sid_infra::authn::ceremony::page_origin(&metadata),
                 &req.principal,
                 req.claim_token.as_deref(),
                 req.invite_code.as_deref(),

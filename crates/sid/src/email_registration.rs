@@ -200,19 +200,21 @@ impl EmailRegistrations {
     /// anything about the address is told; when admitted, a held address
     /// is refused before any code exists. A free address gets a code. The
     /// registration ends in a passkey, so an installation whose `passkeys`
-    /// have no relying party refuses it here, before a code is sent.
+    /// have no relying party, or admit none at the browser `page` that asks
+    /// (its origin), refuses it here, before a code is sent.
     #[allow(clippy::too_many_arguments)]
     pub async fn start(
         &self,
         registration: &Registration,
         passkeys: &Passkeys,
         codes: &OtpService,
+        page: Option<&str>,
         principal: &str,
         claim_token: Option<&str>,
         invite_code: Option<&str>,
         enabled: bool,
     ) -> Result<StartEmailRegistrationResponse, EmailRegistrationError> {
-        passkeys.relying_party().map_err(PasskeyError::from)?;
+        passkeys.admit_page(page).map_err(PasskeyError::from)?;
         Self::email_address(principal)?;
         let pending = registration
             .begin(principal, claim_token, invite_code, enabled)
