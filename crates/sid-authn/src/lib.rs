@@ -78,6 +78,7 @@ pub mod password_sign_in;
 pub mod principal_contest;
 #[cfg(feature = "oidc-provider")]
 pub mod provider;
+pub mod push;
 pub(crate) mod recovery;
 #[cfg(feature = "oidc-provider")]
 pub mod registered_client;

@@ -339,6 +339,22 @@ pub fn magic_link_mail(
     ))))
 }
 
+/// The channel to the browsers of the installation's accounts, as `settings`
+/// configure it (`SID_VAPID_*`, `SID_WEB_PUSH_REACH`); none of them set sends
+/// no Web Push.
+fn web_push(
+    settings: &Settings,
+) -> anyhow::Result<Option<Arc<dyn sid_plugin::notification::WebPushSender>>> {
+    use sid_notify::config::{vapid, web_push_reach};
+    let Some(vapid) = vapid(|name| settings.get(name))? else {
+        return Ok(None);
+    };
+    let reach = web_push_reach(settings.get("SID_WEB_PUSH_REACH")?.as_deref())?;
+    let channel =
+        sid_notify::channels::web_push::WebPushChannel::new(vapid, reach).context("SID_VAPID_*")?;
+    Ok(Some(Arc::new(channel)))
+}
+
 /// The standard authentication mail, sent with the installation's mail
 /// settings in force.
 pub fn standard_mail(
@@ -1619,12 +1635,22 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
         otp_service.clone(),
         standard_mail(&mail_settings),
     ));
-    let invitation_delivery = Arc::new(sid::invitation_delivery::InvitationDelivery::new(
-        storage.clone(),
-        key_manager.clone(),
-        action_pages.clone(),
-        Arc::new(crate::auth_mail::standard_mail(&mail_settings)),
-    ));
+    let account_push = web_push(&settings)?.map(|channel| {
+        Arc::new(sid::account_push::AccountPush::new(
+            storage.clone(),
+            key_manager.clone(),
+            channel,
+        ))
+    });
+    let invitation_delivery = Arc::new(
+        sid::invitation_delivery::InvitationDelivery::new(
+            storage.clone(),
+            key_manager.clone(),
+            action_pages.clone(),
+            Arc::new(crate::auth_mail::standard_mail(&mail_settings)),
+        )
+        .with_push(account_push.clone()),
+    );
 
     // ── IP Intelligence: configurable provider chain ──
     let enabled_providers = enabled_ip_providers(&settings)?;
@@ -2020,7 +2046,8 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
         tokens.clone(),
         revocation_cache.clone(),
     )
-    .with_action_pages(action_pages.clone());
+    .with_action_pages(action_pages.clone())
+    .with_push(account_push);
     // A contact change is authorized at the assurance the sign-ins judge.
     let account_svc = Arc::new(match host.login_policy.clone() {
         Some(source) => account_svc.with_login_policy(source),

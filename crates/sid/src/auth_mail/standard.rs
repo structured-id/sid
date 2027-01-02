@@ -88,6 +88,7 @@ impl InvitationMailer for StandardMail {
             body_text: Some(body_text),
             priority: NotificationPriority::Transactional,
             event_type: event_types::INVITATION_OWED.to_owned(),
+            opens: None,
         };
         self.send(&mail.mailbox, &message).await
     }
@@ -150,6 +151,7 @@ pub(super) fn render(mail: &OwedMail) -> RenderedMessage {
         body_text: Some(body_text),
         priority: NotificationPriority::Transactional,
         event_type: event_type.to_owned(),
+        opens: None,
     }
 }
 

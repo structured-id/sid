@@ -198,6 +198,16 @@ pub async fn export(store: Store<'_>, rules: &dyn SnapshotRules) -> Result<Snaps
         if let Some(preferences) = backend.get_notification_preferences(pid).await? {
             snapshot.notification_preferences.push(preferences);
         }
+        snapshot.push_subscriptions.extend(
+            backend
+                .list_push_subscriptions(pid)
+                .await?
+                .into_iter()
+                .map(|s| sid_core::models::PushSubscription {
+                    session_id: None,
+                    ..s
+                }),
+        );
         if let Some(source) = backend.get_registration_source(pid).await? {
             snapshot.registration_sources.push((pid, source));
         }

@@ -11191,6 +11191,33 @@ impl StorageBackend for PostgresBackend {
         Ok(removed)
     }
 
+    // === PUSH SUBSCRIPTIONS ===
+
+    async fn set_push_subscription(
+        &self,
+        subscription: &sid_core::models::PushSubscription,
+        ctx: MutationContext,
+    ) -> SidResult<bool> {
+        self.set_push_subscription_impl(subscription, ctx).await
+    }
+
+    async fn list_push_subscriptions(
+        &self,
+        profile: ProfileId,
+    ) -> SidResult<Vec<sid_core::models::PushSubscription>> {
+        self.list_push_subscriptions_impl(profile).await
+    }
+
+    async fn remove_push_subscription(
+        &self,
+        profile: ProfileId,
+        endpoint: sid_core::models::PushEndpointDigest,
+        ctx: MutationContext,
+    ) -> SidResult<bool> {
+        self.remove_push_subscription_impl(profile, endpoint, ctx)
+            .await
+    }
+
     // === NOTIFICATION PREFERENCES ===
 
     async fn get_notification_preferences(
@@ -11863,6 +11890,7 @@ mod password_history;
 mod principal_store;
 mod principal_transfer;
 mod provisioning_connector;
+mod push_subscription;
 mod refresh_token;
 mod session;
 mod session_grants;

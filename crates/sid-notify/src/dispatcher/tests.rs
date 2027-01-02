@@ -76,6 +76,7 @@ async fn test_deliver_to_channel() {
         body_text: Some("alert".into()),
         priority: NotificationPriority::Critical,
         event_type: "sid.security.brute_force.v1".into(),
+        opens: None,
     };
 
     let receipt = dispatcher

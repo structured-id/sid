@@ -14,16 +14,24 @@ use jiff::Timestamp;
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use sid_authn::auth_mail::{MailError, outcome_of};
+use sid_authn::normalize::normalize_principal;
+use sid_authn::push::Pushed;
 use sid_authn::sealed_secret::{self, SealedSecretError};
 use sid_authn::work_runner::{RetrySchedule, WorkHandler, WorkOutcome};
+use sid_core::models::event::event_types;
+use sid_core::models::notification::{
+    NotificationCategory, NotificationChannel, NotificationPreferences,
+};
 use sid_core::models::{
     AuditEntry, ClaimedWork, Invite, InviteAddressee, InviteDisplay, InviteId, NewWork,
     PrincipalType, ProfileEmail, ProfileEmailId, ProfileId, ReceivedInvitation, WorkKind,
 };
 use sid_fed::invitation_notice::Invited;
 use sid_keys::KeyManager;
+use sid_plugin::notification::{NotificationPriority, RenderedMessage};
 use sid_plugin::storage::StorageBackend;
 
+use crate::account_push::AccountPush;
 use crate::action_pages::ActionPages;
 use crate::invitation_notice::InvitationNotices;
 
@@ -50,6 +58,13 @@ enum Destination {
     /// The mailbox the invite is addressed to, by mail from here or through
     /// the authority the invite leaves it to.
     Mailbox,
+    /// The Profile that had confirmed the mailbox when the invitation was
+    /// created: it is listed to that Profile while the mailbox is still its
+    /// own, never to a later holder and never mailed past it.
+    MailboxHolder { profile: ProfileId },
+    /// The mail left to do once the invitation was listed to `profile` and
+    /// no browser took it, under the same condition.
+    MailboxHolderMail { profile: ProfileId },
     /// The address `contact` of the Profile an invitation was listed to,
     /// mailed only while that Profile holds the username and the address is
     /// its confirmed primary one.
@@ -76,12 +91,43 @@ fn sealing_context(invite: InviteId) -> String {
 }
 
 /// The work delivering `invite` to the mailbox it is addressed to, owed until
-/// the invite ends.
+/// the invite ends: through the account of `holder`, its [`mailbox_holder`]
+/// now, or by mail alone when it has none. A repeat resolves nothing again.
 pub async fn to_mailbox(
     keys: &dyn KeyManager,
     invite: &Invite,
+    holder: Option<ProfileId>,
 ) -> Result<NewWork, SealedSecretError> {
-    owed(keys, invite, &Destination::Mailbox).await
+    let destination = match holder {
+        Some(profile) => Destination::MailboxHolder { profile },
+        None => Destination::Mailbox,
+    };
+    owed(keys, invite, &destination).await
+}
+
+/// The Profile that signs in with exactly `mailbox`: an address it confirmed,
+/// primary or not. One a sign-in merely equates with it (dots, `+tag`) may be
+/// another mailbox and names nobody here.
+pub(crate) async fn mailbox_holder(
+    storage: &dyn StorageBackend,
+    mailbox: &str,
+) -> sid_core::Result<Option<ProfileId>> {
+    let Some(handle) = normalize_principal(mailbox).ok().and_then(|h| h.email) else {
+        return Ok(None);
+    };
+    let Some(holder) = storage
+        .get_principal_by_value(PrincipalType::Email, &handle.key)
+        .await?
+        .filter(|principal| principal.verified)
+        .and_then(|principal| principal.assigned_profile_id)
+    else {
+        return Ok(None);
+    };
+    let addresses = storage.list_profile_emails(holder).await?;
+    Ok(addresses
+        .iter()
+        .any(|own| own.verified && own.email.eq_ignore_ascii_case(mailbox))
+        .then_some(holder))
 }
 
 /// The work delivering `invite` to `profile`, the holder of `username` now:
@@ -175,6 +221,19 @@ pub struct InvitationDelivery {
     /// What tells the authority of a user reached elsewhere, set once the
     /// host is assembled; unset where the build names no platform.
     notices: std::sync::OnceLock<Arc<InvitationNotices>>,
+    /// What reaches the browsers of a holder; `None` where this installation
+    /// sends no Web Push.
+    push: Option<Arc<AccountPush>>,
+}
+
+/// What is left to do for a holder's invitation once it is listed and pushed.
+enum Told {
+    /// A browser was told: the push service's message id.
+    Pushed(String),
+    /// None was, and the holder takes invitations by mail.
+    ByMail,
+    /// None was, and the holder takes none by mail: it waits in the list.
+    Listed,
 }
 
 impl InvitationDelivery {
@@ -191,7 +250,15 @@ impl InvitationDelivery {
             pages,
             mailer,
             notices: std::sync::OnceLock::new(),
+            push: None,
         }
+    }
+
+    /// The same delivery, telling a holder by `push` before it mails.
+    #[must_use]
+    pub fn with_push(mut self, push: Option<Arc<AccountPush>>) -> Self {
+        self.push = push;
+        self
     }
 
     /// Tell users reached elsewhere through `notices`; set once,
@@ -281,18 +348,47 @@ impl InvitationDelivery {
             .find(|email| email.is_primary && email.verified))
     }
 
-    /// List `invite` to `profile` while it still holds `username`, owing the
-    /// mail to its own address when asked. The attempt that lists it and dies
-    /// before its outcome is stored is repeated: the listing stays one.
-    async fn list_to_holder(
+    /// The mailbox `invite` is addressed to.
+    async fn mailbox(&self, invite: &Invite) -> Result<String, WorkOutcome> {
+        crate::invited_mailbox::of(self.keys.as_ref(), invite)
+            .await
+            .map_err(unopened)?
+            .ok_or_else(|| {
+                WorkOutcome::Permanent("the invitation is addressed to no mailbox".into())
+            })
+    }
+
+    /// The mailbox `invite` is addressed to while it is still `profile`'s
+    /// own; the work ends otherwise, reaching nobody in its place.
+    async fn held_mailbox(
         &self,
         invite: &Invite,
         profile: ProfileId,
-        username: String,
-        mail: bool,
-    ) -> Result<WorkOutcome, WorkOutcome> {
+    ) -> Result<String, WorkOutcome> {
+        let mailbox = self.mailbox(invite).await?;
+        let holder = mailbox_holder(self.storage.as_ref(), &mailbox)
+            .await
+            .map_err(|e| WorkOutcome::Retry(format!("read the address's holder: {e}")))?;
+        if holder == Some(profile) {
+            Ok(mailbox)
+        } else {
+            Err(WorkOutcome::Cancelled(
+                "the address is no longer the profile's it was resolved to".into(),
+            ))
+        }
+    }
+
+    /// List `invite` to `profile` and tell its browsers, as the holder's
+    /// preferences allow. A push whose outcome is unknown is tried again, not
+    /// doubled by another channel. The attempt that lists it and dies before
+    /// its outcome is stored is repeated: the listing stays one.
+    async fn tell_holder(
+        &self,
+        invite: &Invite,
+        profile: ProfileId,
+        link: &url::Url,
+    ) -> Result<Told, WorkOutcome> {
         let retry = |what: &str, e: sid_core::Error| WorkOutcome::Retry(format!("{what}: {e}"));
-        self.require_holder(profile, &username).await?;
         let received = ReceivedInvitation {
             invite_id: invite.id,
             profile_id: profile,
@@ -304,7 +400,88 @@ impl InvitationDelivery {
             .receive_invitation(&received, ctx.into())
             .await
             .map_err(|e| retry("store the received invitation", e))?;
-        let address = if mail {
+        let stored = self
+            .storage
+            .get_notification_preferences(profile)
+            .await
+            .map_err(|e| retry("read the holder's preferences", e))?;
+        let preferences = NotificationPreferences::in_force(profile, stored);
+        let allows =
+            |channel| preferences.should_deliver(&NotificationCategory::Invitations, channel);
+        if let Some(push) = &self.push
+            && allows(NotificationChannel::WebPush)
+        {
+            let message = self.pushed_message(invite, link).await?;
+            match push
+                .send(profile, &message)
+                .await
+                .map_err(|e| retry("push the invitation", e))?
+            {
+                Pushed::Accepted(id) => return Ok(Told::Pushed(id)),
+                Pushed::Unknown(e) => return Err(WorkOutcome::Ambiguous(e)),
+                Pushed::NotAccepted => {}
+            }
+        }
+        Ok(if allows(NotificationChannel::Email) {
+            Told::ByMail
+        } else {
+            Told::Listed
+        })
+    }
+
+    /// The name this installation goes by.
+    async fn site_name(&self) -> Result<Option<String>, WorkOutcome> {
+        Ok(self
+            .storage
+            .web_settings()
+            .await
+            .map_err(|e| WorkOutcome::Retry(format!("read the installation's name: {e}")))?
+            .and_then(|settings| settings.site_name))
+    }
+
+    /// `invite` as a browser shows it; choosing it opens `link`, which the
+    /// shown text never holds.
+    async fn pushed_message(
+        &self,
+        invite: &Invite,
+        link: &url::Url,
+    ) -> Result<RenderedMessage, WorkOutcome> {
+        let application = self
+            .application(invite)
+            .await
+            .map_err(|e| WorkOutcome::Retry(format!("read the application: {e}")))?;
+        let (subject, said) = words(
+            self.site_name().await?.as_deref(),
+            application.as_deref(),
+            invite.display.as_ref(),
+        );
+        Ok(RenderedMessage {
+            subject: Some(subject),
+            body: said,
+            body_text: None,
+            priority: NotificationPriority::Transactional,
+            event_type: event_types::INVITATION_OWED.to_owned(),
+            opens: Some(link.to_string()),
+        })
+    }
+
+    /// Tell `profile` of `invite` while it still holds `username`, owing the
+    /// mail to its own address when asked and no browser took it.
+    async fn list_to_holder(
+        &self,
+        invite: &Invite,
+        profile: ProfileId,
+        username: String,
+        mail: bool,
+        link: &url::Url,
+    ) -> Result<WorkOutcome, WorkOutcome> {
+        self.require_holder(profile, &username).await?;
+        let by_mail = match self.tell_holder(invite, profile, link).await? {
+            Told::Pushed(id) => return Ok(WorkOutcome::Done(Some(id))),
+            Told::ByMail => mail,
+            Told::Listed => false,
+        };
+        let address = if by_mail {
             self.primary_address(profile).await?
         } else {
             None
@@ -356,22 +533,42 @@ impl InvitationDelivery {
             .ok_or_else(|| ended("the page the invitation opens is no longer registered"))?;
         let mailbox = match self.destination(id, sealed).await? {
             Destination::Mailbox => {
-                let mailbox = crate::invited_mailbox::of(self.keys.as_ref(), &invite)
-                    .await
-                    .map_err(unopened)?
-                    .ok_or_else(|| {
-                        WorkOutcome::Permanent("the invitation is addressed to no mailbox".into())
-                    })?;
+                let mailbox = self.mailbox(&invite).await?;
                 if let Some(InviteAddressee::FederatedMailbox(_)) = invite.addressee {
                     return self.notice(&invite, Invited::Email(mailbox)).await;
                 }
                 mailbox
             }
+            Destination::MailboxHolder { profile } => {
+                self.held_mailbox(&invite, profile).await?;
+                let follow_up = match self.tell_holder(&invite, profile, &link).await? {
+                    Told::Pushed(id) => return Ok(WorkOutcome::Done(Some(id))),
+                    Told::Listed => Vec::new(),
+                    Told::ByMail => {
+                        let destination = Destination::MailboxHolderMail { profile };
+                        let mail = owed(self.keys.as_ref(), &invite, &destination).await;
+                        vec![mail.map_err(|e| {
+                            WorkOutcome::Retry(format!("seal the holder's mail: {e}"))
+                        })?]
+                    }
+                };
+                return Ok(WorkOutcome::DoneWith {
+                    result: None,
+                    follow_up,
+                });
+            }
+            Destination::MailboxHolderMail { profile } => {
+                self.held_mailbox(&invite, profile).await?
+            }
             Destination::Holder {
                 profile,
                 username,
                 mail,
-            } => return self.list_to_holder(&invite, profile, username, mail).await,
+            } => {
+                return self
+                    .list_to_holder(&invite, profile, username, mail, &link)
+                    .await;
+            }
             Destination::Authority { username } => {
                 return self.notice(&invite, Invited::Username(username)).await;
             }
@@ -390,12 +587,7 @@ impl InvitationDelivery {
         };
         let mail = InvitationMail {
             mailbox,
-            site: self
-                .storage
-                .web_settings()
-                .await
-                .map_err(|e| retry("read the installation's name", e))?
-                .and_then(|settings| settings.site_name),
+            site: self.site_name().await?,
             application: self
                 .application(&invite)
                 .await
@@ -431,11 +623,14 @@ impl WorkHandler for InvitationDelivery {
     }
 }
 
-/// The subject, HTML and text of the standard invitation `mail`.
-pub(crate) fn standard_text(mail: &InvitationMail) -> (String, String, String) {
-    use sid_plugin::notification::html;
-    let link = mail.link.expose_secret();
-    let (subject, mut said) = match (&mail.display, &mail.application) {
+/// What an invitation says on every channel: its subject, and who invites to
+/// what.
+fn words(
+    site: Option<&str>,
+    application: Option<&str>,
+    display: Option<&InviteDisplay>,
+) -> (String, String) {
+    let (subject, mut said) = match (display, application) {
         (Some(labels), application) => {
             let subject = format!(
                 "{} invited you to {}",
@@ -457,9 +652,21 @@ pub(crate) fn standard_text(mail: &InvitationMail) -> (String, String, String) {
         ),
     };
     // Apart from the application's own words: whose message this is.
-    if let Some(site) = &mail.site {
+    if let Some(site) = site {
         said.push_str(&format!(" This invitation was sent by {site}."));
     }
+    (subject, said)
+}
+
+/// The subject, HTML and text of the standard invitation `mail`.
+pub(crate) fn standard_text(mail: &InvitationMail) -> (String, String, String) {
+    use sid_plugin::notification::html;
+    let link = mail.link.expose_secret();
+    let (subject, said) = words(
+        mail.site.as_deref(),
+        mail.application.as_deref(),
+        mail.display.as_ref(),
+    );
     let closing = "The link is for you alone. If you did not expect this invitation, \
                    ignore this message: nothing is created until you accept.";
     (

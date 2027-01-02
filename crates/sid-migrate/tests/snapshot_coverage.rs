@@ -1100,6 +1100,23 @@ async fn activity(source: &SqliteBackend, installation: &Installation, profile: 
         .save_notification_preferences(&NotificationPreferences::defaults(profile.id), ctx())
         .await
         .unwrap();
+    assert!(
+        source
+            .set_push_subscription(
+                &sid_core::models::PushSubscription {
+                    endpoint: sid_core::models::PushEndpointDigest::of(
+                        "https://push.sid.example.com/browser",
+                    ),
+                    profile_id: profile.id,
+                    session_id: None,
+                    sealed: b"sealed subscription".to_vec(),
+                    set_at: now,
+                },
+                ctx(),
+            )
+            .await
+            .unwrap()
+    );
     source
         .save_flow_config(
             &FlowConfig {

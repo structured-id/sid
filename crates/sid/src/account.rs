@@ -17,18 +17,23 @@ use sid_authn::operation::{CommandError, Effect, KeyedCommand, OperationError};
 use sid_authn::otp::{CodeDestination, Issuance, OtpCheck, OtpError, OtpPurpose, OtpService};
 use sid_core::Error as SidError;
 use sid_core::models::consent::{ClaimDecision, ClaimGrantChange, ClaimType as DomainClaimType};
+use sid_core::models::notification::{
+    CategoryPreference, NotificationCategory, NotificationChannel, NotificationPreferences,
+};
 use sid_core::models::profile_email::{EmailLabel, ProfileEmailId};
 use sid_core::models::profile_phone::{PhoneLabel, ProfilePhoneId};
 use sid_core::models::session::AuthLevel;
 use sid_core::models::{
     AuditEntry, EmailSettings, InviteId, MutationContext, OperationContext, PhoneSettings,
-    ProfileEmail, ProfileId, ProfilePhone, Session,
+    ProfileEmail, ProfileId, ProfilePhone, PushEndpointDigest, Session,
 };
+use sid_plugin::notification::WebPushSubscription;
 use sid_plugin::storage::StorageBackend;
 use sid_proto::keyed::account::account_service as keyed;
 use sid_proto::sid::v1::{self, account as v1a};
 use tracing::info;
 
+use crate::account_push::{AccountPush, SubscribeError};
 use crate::action_pages::ActionPages;
 use crate::paging::{next_page, page_limit, page_offset};
 use crate::wire::{FieldError, stored_id, to_timestamp, wire_id};
@@ -81,6 +86,9 @@ pub enum AccountError {
     /// The contact changed or was removed since its code was sent.
     #[error("email {} changed since its code was sent", .0.0)]
     ContactChanged(ProfileEmailId),
+    /// This installation is not set up for what was asked.
+    #[error("{0} is not configured")]
+    NotConfigured(&'static str),
 }
 
 impl From<AccountError> for Effect<AccountError> {
@@ -141,6 +149,9 @@ pub struct Account {
     /// passkey counts as a second factor decides the account's established
     /// assurance.
     login_policy: Arc<dyn sid_authn::login_policy::LoginPolicySource>,
+    /// What reaches the account's browsers; `None` where the installation
+    /// sends no Web Push.
+    push: Option<Arc<AccountPush>>,
 }
 
 impl Account {
@@ -155,7 +166,15 @@ impl Account {
             login_policy: Arc::new(sid_authn::login_policy::FixedLoginPolicy::of(
                 &sid_core::models::SecurityPolicy::ce_default(),
             )),
+            push: None,
         }
+    }
+
+    /// The same account, its browsers subscribing to `push`.
+    #[must_use]
+    pub fn with_push(mut self, push: Option<Arc<AccountPush>>) -> Self {
+        self.push = push;
+        self
     }
 
     /// The same account, its received invitations opening `pages`.
@@ -535,6 +554,143 @@ impl Account {
         } else {
             Err(AccountError::InvitationNotFound(id))
         }
+    }
+
+    // ── Notifications ──
+
+    /// The caller's notification preferences in force.
+    pub async fn notification_preferences(
+        &self,
+        caller: &Caller,
+    ) -> Result<v1a::NotificationPreferences, AccountError> {
+        let stored = self
+            .storage
+            .get_notification_preferences(caller.profile_id)
+            .await?;
+        Ok(preferences_to_proto(&NotificationPreferences::in_force(
+            caller.profile_id,
+            stored,
+        )))
+    }
+
+    /// Replace the caller's choice for each category the request names; the
+    /// others stay as they are. A retry of a completed change answers as it
+    /// did.
+    pub async fn update_notification_preferences(
+        &self,
+        caller: &Caller,
+        operation: OperationContext,
+        req: v1a::UpdateNotificationPreferencesRequest,
+    ) -> Result<v1a::NotificationPreferences, AccountError> {
+        let chosen = chosen_categories(&req.categories)?;
+        let profile_id = caller.profile_id;
+        let command = KeyedCommand::by_profile::<keyed::UpdateNotificationPreferences>(
+            profile_id, operation, &req,
+        );
+        command
+            .execute(&*self.storage, || async {
+                let stored = self
+                    .storage
+                    .get_notification_preferences(profile_id)
+                    .await?;
+                let mut preferences = NotificationPreferences::in_force(profile_id, stored);
+                for category in &chosen {
+                    preferences.choose(category.clone());
+                }
+                preferences.updated_at = jiff::Timestamp::now();
+                let view = preferences_to_proto(&preferences);
+                let ctx = own_ctx(
+                    profile_id,
+                    "notifications.preferences_changed",
+                    profile_id.to_string(),
+                )
+                .with_operation(command.completion(view.encode_to_vec()));
+                self.storage
+                    .save_notification_preferences(&preferences, ctx)
+                    .await?;
+                Ok(view)
+            })
+            .await
+            .map_err(CommandError::refusal)
+    }
+
+    /// Whether the installation sends Web Push, and whether the caller's
+    /// notifications reach the browser asking.
+    pub async fn push_status(
+        &self,
+        caller: &Caller,
+        req: v1a::GetPushStatusRequest,
+    ) -> Result<v1a::PushStatus, AccountError> {
+        let Some(push) = &self.push else {
+            return Ok(v1a::PushStatus::default());
+        };
+        let subscribed = !req.endpoint.is_empty() && {
+            let endpoint = PushEndpointDigest::of(&req.endpoint);
+            self.storage
+                .list_push_subscriptions(caller.profile_id)
+                .await?
+                .iter()
+                .any(|held| held.endpoint == endpoint)
+        };
+        Ok(v1a::PushStatus {
+            application_server_key: push.application_server_key().to_vec(),
+            subscribed,
+        })
+    }
+
+    /// Have the caller's notifications reach the browser asking.
+    pub async fn set_push_subscription(
+        &self,
+        caller: &Caller,
+        req: v1a::SetPushSubscriptionRequest,
+    ) -> Result<(), AccountError> {
+        let given = req
+            .subscription
+            .ok_or(AccountError::MissingField("subscription"))?;
+        let push = self
+            .push
+            .as_ref()
+            .ok_or(AccountError::NotConfigured("web_push"))?;
+        let session = sid_core::models::SessionId::parse(&caller.session_id)
+            .map_err(|_| EnrollmentError::SessionInvalid)?;
+        let subscription = WebPushSubscription {
+            endpoint: given.endpoint,
+            p256dh: given.p256dh,
+            auth: given.auth,
+        };
+        push.subscribe(caller.profile_id, session, &subscription)
+            .await
+            .map_err(|e| match e {
+                SubscribeError::Unusable(e) => AccountError::InvalidField {
+                    field: "subscription",
+                    reason: e.to_string(),
+                },
+                SubscribeError::SessionEnded => EnrollmentError::SessionInvalid.into(),
+                SubscribeError::Sealing(e) => internal("seal a push subscription", e),
+                SubscribeError::Store(e) => e.into(),
+            })
+    }
+
+    /// Send the browser the request names nothing more.
+    pub async fn remove_push_subscription(
+        &self,
+        caller: &Caller,
+        req: v1a::RemovePushSubscriptionRequest,
+    ) -> Result<(), AccountError> {
+        if req.endpoint.is_empty() {
+            return Err(AccountError::MissingField("endpoint"));
+        }
+        let endpoint = PushEndpointDigest::of(&req.endpoint);
+        let ctx = own_ctx(
+            caller.profile_id,
+            "push.unsubscribed",
+            caller.session_id.clone(),
+        );
+        // One the caller does not hold is as good as removed.
+        self.storage
+            .remove_push_subscription(caller.profile_id, endpoint, ctx)
+            .await?;
+        Ok(())
     }
 
     /// Remove the caller's consent for a site. A retry of a completed
@@ -1059,6 +1215,63 @@ impl Account {
                 .collect::<Result<_, _>>()?,
         })
     }
+}
+
+fn preferences_to_proto(preferences: &NotificationPreferences) -> v1a::NotificationPreferences {
+    v1a::NotificationPreferences {
+        categories: preferences
+            .categories
+            .iter()
+            .map(|chosen| v1a::NotificationCategoryPreference {
+                category: chosen.category.as_str().to_owned(),
+                enabled: chosen.enabled || chosen.category.is_mandatory(),
+                channels: chosen
+                    .channels
+                    .iter()
+                    .map(|channel| channel.as_str().to_owned())
+                    .collect(),
+                mandatory: chosen.category.is_mandatory(),
+            })
+            .collect(),
+    }
+}
+
+/// The choices a request makes, each category named once. A mandatory one
+/// stays on and keeps a channel, whatever the request says of it.
+fn chosen_categories(
+    given: &[v1a::NotificationCategoryPreference],
+) -> Result<Vec<CategoryPreference>, AccountError> {
+    let refused = |reason: String| AccountError::InvalidField {
+        field: "categories",
+        reason,
+    };
+    let mut chosen: Vec<CategoryPreference> = Vec::with_capacity(given.len());
+    for one in given {
+        let category = NotificationCategory::parse(&one.category)
+            .ok_or_else(|| refused(format!("no category {:?}", one.category)))?;
+        if chosen.iter().any(|c| c.category == category) {
+            return Err(refused(format!("{category} is named twice")));
+        }
+        let mut channels = Vec::with_capacity(one.channels.len());
+        for name in &one.channels {
+            // A webhook is an installation's, never an account's.
+            let channel = NotificationChannel::parse(name)
+                .filter(|channel| *channel != NotificationChannel::Webhook)
+                .ok_or_else(|| refused(format!("no channel {name:?}")))?;
+            if !channels.contains(&channel) {
+                channels.push(channel);
+            }
+        }
+        if category.is_mandatory() && channels.is_empty() {
+            return Err(refused(format!("{category} needs a channel")));
+        }
+        chosen.push(CategoryPreference {
+            enabled: one.enabled || category.is_mandatory(),
+            category,
+            channels,
+        });
+    }
+    Ok(chosen)
 }
 
 fn consent_status(active: bool) -> i32 {

@@ -950,6 +950,19 @@ CREATE TABLE notification_preferences (
     CONSTRAINT notification_preferences_profile_id_fkey FOREIGN KEY (profile_id) REFERENCES profiles(id) ON DELETE CASCADE
 );
 
+-- session_id names no foreign key: a subscription outlives the session's
+-- expiry and is dropped by its sign-out or revocation.
+CREATE TABLE push_subscriptions (
+    endpoint bytea NOT NULL,
+    profile_id uuid NOT NULL,
+    session_id uuid,
+    sealed bytea NOT NULL,
+    set_at timestamp with time zone NOT NULL,
+    CONSTRAINT push_subscriptions_pkey PRIMARY KEY (endpoint),
+    CONSTRAINT push_subscriptions_endpoint_check CHECK (octet_length(endpoint) = 32),
+    CONSTRAINT push_subscriptions_profile_id_fkey FOREIGN KEY (profile_id) REFERENCES profiles(id) ON DELETE CASCADE
+);
+
 CREATE TABLE oidc_issuers (
     id uuid NOT NULL,
     handle text NOT NULL,
@@ -2355,6 +2368,10 @@ CREATE INDEX idx_native_generations_session ON native_generations USING btree (s
 CREATE UNIQUE INDEX idx_native_generations_successor ON native_generations USING btree (successor_id) WHERE (successor_id IS NOT NULL);
 
 CREATE INDEX idx_native_credentials_generation ON native_credentials USING btree (generation_id);
+
+CREATE INDEX idx_push_subscriptions_profile ON push_subscriptions USING btree (profile_id);
+
+CREATE INDEX idx_push_subscriptions_session ON push_subscriptions USING btree (session_id);
 
 CREATE INDEX idx_refresh_tokens_family ON refresh_tokens USING btree (family_id);
 

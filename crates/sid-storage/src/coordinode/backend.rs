@@ -3121,6 +3121,32 @@ impl StorageBackend for CoordinodeBackend {
         CoordinodeBackend::save_notification_preferences(self, preferences, ctx).await
     }
 
+    // === PUSH SUBSCRIPTIONS ===
+
+    async fn set_push_subscription(
+        &self,
+        subscription: &sid_core::models::PushSubscription,
+        ctx: MutationContext,
+    ) -> Result<bool> {
+        CoordinodeBackend::set_push_subscription(self, subscription, ctx).await
+    }
+
+    async fn list_push_subscriptions(
+        &self,
+        profile: ProfileId,
+    ) -> Result<Vec<sid_core::models::PushSubscription>> {
+        CoordinodeBackend::list_push_subscriptions(self, profile).await
+    }
+
+    async fn remove_push_subscription(
+        &self,
+        profile: ProfileId,
+        endpoint: sid_core::models::PushEndpointDigest,
+        ctx: MutationContext,
+    ) -> Result<bool> {
+        CoordinodeBackend::remove_push_subscription(self, profile, endpoint, ctx).await
+    }
+
     // === INTEGRITY ===
 
     async fn count_orphaned_sessions(&self) -> Result<u64> {

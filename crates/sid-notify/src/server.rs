@@ -875,6 +875,7 @@ impl sid_proto::sid::v1::admin::notification_template_service_server::Notificati
             body_text: Some(rendered_text),
             priority: sid_plugin::notification::NotificationPriority::Transactional,
             event_type: format!("sid.admin.test_notification.{}", req.template_id),
+            opens: None,
         };
 
         // The message leaves this store, so the command is bound before it is

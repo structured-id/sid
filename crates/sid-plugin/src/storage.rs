@@ -2876,6 +2876,38 @@ pub trait StorageBackend:
         ctx: MutationContext,
     ) -> Result<()>;
 
+    // === PUSH SUBSCRIPTIONS ===
+    //
+    // Ending a session for a reason that `ends_notifications` drops the
+    // subscriptions it set, in the transaction that ends it; ending all of a
+    // profile's sessions so drops every subscription of the profile.
+
+    /// Keep `subscription`, replacing the one of its endpoint, whoever's it
+    /// was, and dropping the profile's oldest beyond
+    /// `MAX_PUSH_SUBSCRIPTIONS`. `false`, storing nothing, when the session
+    /// it names is no longer a live one of its profile: a browser signed out
+    /// meanwhile stays unsubscribed.
+    async fn set_push_subscription(
+        &self,
+        subscription: &sid_core::models::PushSubscription,
+        ctx: MutationContext,
+    ) -> Result<bool>;
+
+    /// The subscriptions of `profile`, the one set last first.
+    async fn list_push_subscriptions(
+        &self,
+        profile: ProfileId,
+    ) -> Result<Vec<sid_core::models::PushSubscription>>;
+
+    /// Drop the subscription of `endpoint` while it is `profile`'s; `false`,
+    /// writing nothing, when it is not.
+    async fn remove_push_subscription(
+        &self,
+        profile: ProfileId,
+        endpoint: sid_core::models::PushEndpointDigest,
+        ctx: MutationContext,
+    ) -> Result<bool>;
+
     // === INTEGRITY VERIFICATION ===
 
     /// Count orphaned sessions (sessions referencing non-existent profiles).

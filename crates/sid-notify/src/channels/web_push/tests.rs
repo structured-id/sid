@@ -59,6 +59,7 @@ fn message() -> RenderedMessage {
         body_text: Some("Your profile was opened with its duress PIN".into()),
         priority: NotificationPriority::Critical,
         event_type: "sid.profile.alert.v1".into(),
+        opens: None,
     }
 }
 
@@ -281,17 +282,17 @@ async fn a_message_reaches_the_push_service_encrypted_to_the_subscription() {
 }
 
 /// The push service's answers map onto the delivery outcomes: a gone
-/// subscription and a refused message are permanent, rate limiting is
-/// told, a server error is worth a retry.
+/// subscription is no recipient, which a refused message does not say of
+/// its subscription; rate limiting is told, a server error is worth a retry.
 /// Bug prevented: retrying a subscription the push service dropped, or
-/// giving up on one that was only busy.
+/// dropping one over a message it refused or while it was only busy.
 #[tokio::test]
 async fn the_push_services_answer_decides_the_outcome() {
     provider();
     let (config, _) = vapid();
     for (status, outcome) in [
-        (410, "rejected"),
-        (404, "rejected"),
+        (410, "gone"),
+        (404, "gone"),
         (413, "rejected"),
         (429, "rate limited"),
         (500, "failed"),
@@ -304,6 +305,7 @@ async fn the_push_services_answer_decides_the_outcome() {
             .await
             .unwrap_err();
         let got = match err {
+            DeliveryError::InvalidRecipient(_) => "gone",
             DeliveryError::Rejected(_) => "rejected",
             DeliveryError::RateLimited => "rate limited",
             DeliveryError::Failed(_) => "failed",
@@ -311,6 +313,37 @@ async fn the_push_services_answer_decides_the_outcome() {
         };
         assert_eq!(got, outcome, "{status}");
     }
+}
+
+/// The address a message opens reaches the browser beside what it shows,
+/// and the key a page subscribes with is the configured one.
+/// Bug prevented: an invitation shown with nothing to open, or its link in
+/// the text a lock screen shows.
+#[tokio::test]
+async fn a_message_carries_the_address_it_opens() {
+    provider();
+    let (config, _) = vapid();
+    let (endpoint, mut received) = push_service(201).await;
+    let (subscription, key, auth) = browser(&endpoint);
+    let channel = local_channel(config.clone());
+    assert_eq!(
+        channel.application_server_key(),
+        b64(&config.public_key).as_slice()
+    );
+    assert!(channel.check(&subscription).is_ok());
+    let opens = RenderedMessage {
+        opens: Some("https://sid.example.com/invite#c".into()),
+        ..message()
+    };
+    channel
+        .deliver(&recipient(Some(subscription)), &opens)
+        .await
+        .unwrap();
+    let got = received.recv().await.unwrap();
+    let plaintext = decrypt(&got.body, &key, &auth).unwrap();
+    let shown: serde_json::Value = serde_json::from_slice(&plaintext).unwrap();
+    assert_eq!(shown["url"], "https://sid.example.com/invite#c");
+    assert_eq!(shown["body"], "Your profile was opened with its duress PIN");
 }
 
 /// A recipient without a subscription is not reachable here; a malformed

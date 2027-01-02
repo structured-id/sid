@@ -8,6 +8,7 @@ fn message(text: Option<&str>) -> RenderedMessage {
         body_text: text.map(str::to_owned),
         priority: NotificationPriority::Transactional,
         event_type: "sid.test.v1".into(),
+        opens: None,
     }
 }
 

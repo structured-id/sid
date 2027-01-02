@@ -99,10 +99,15 @@ fn allowlist(tx: &Statements<'_>) -> SidResult<Vec<(String, String, Timestamp)>>
     ))
 }
 
-/// Delete in `tx` the notification preferences of `profile`.
+/// Delete in `tx` the notification preferences and push subscriptions of
+/// `profile`.
 pub(super) fn delete_profile_records(tx: &Statements<'_>, profile: ProfileId) -> SidResult<()> {
     tx.run(
         "MATCH (n:SidNotificationPreferences) WHERE n.profile_id = $id DETACH DELETE n",
+        Params::default().with("id", Value::Binary(profile.as_bytes().to_vec())),
+    )?;
+    tx.run(
+        "MATCH (s:SidPushSubscription) WHERE s.profile_id = $id DETACH DELETE s",
         Params::default().with("id", Value::Binary(profile.as_bytes().to_vec())),
     )?;
     Ok(())

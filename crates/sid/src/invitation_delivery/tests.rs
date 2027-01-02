@@ -18,6 +18,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 mod platform;
+mod push;
 mod site;
 
 /// The mails sent (mailbox, application and link), and whether the provider
@@ -144,7 +145,13 @@ async fn delivering_over(
 
 impl Delivering {
     async fn owed(&self) -> ClaimedWork {
-        let work = to_mailbox(keys().as_ref(), &self.invite).await.unwrap();
+        // As creating the invitation resolves the mailbox.
+        let holder = mailbox_holder(self.storage.as_ref(), "kim@example.com")
+            .await
+            .unwrap();
+        let work = to_mailbox(keys().as_ref(), &self.invite, holder)
+            .await
+            .unwrap();
         assert_eq!(work.expires_at, self.invite.expires_at);
         claimed(work)
     }
@@ -239,7 +246,7 @@ async fn a_destination_moved_to_another_invitation_is_refused() {
     let d = delivering().await;
     let mut other = d.invite.clone();
     other.id = InviteId::generate();
-    let mut work = claimed(to_mailbox(keys().as_ref(), &other).await.unwrap());
+    let mut work = claimed(to_mailbox(keys().as_ref(), &other, None).await.unwrap());
     work.payload[..16].copy_from_slice(d.invite.id.as_uuid().as_bytes());
     let outcome = d.handler.handle(&work).await;
     assert!(matches!(outcome, WorkOutcome::Permanent(_)), "{outcome:?}");

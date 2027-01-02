@@ -170,6 +170,12 @@ SID can also deliver a single invitation itself. Name its receiver in
   that username here. No email address is needed; when the user has a confirmed
   primary one and a mail provider is set up, SID mails the link there too.
 
+When the receiver already has an account here (the one that confirmed exactly
+that email address, or that holds the username) and notifications are on in
+one of its browsers, SID sends the invitation there first, and mails only if no
+browser could take it. Users choose the channels in their account.
+[Notifications in the browser](#notifications-in-the-browser) turns this on.
+
 The answer is the same whether or not anyone holds the username, and neither
 the answer nor the list of invitations shows the receiver. An invitation that
 is revoked, used up or expired before SID delivers it is not delivered.
@@ -196,6 +202,28 @@ lost with the same pair, and it creates no second invitation.
 A refused call creates nothing. An unknown or inactive application is
 `NOT_FOUND`; an active one without an invitation page is
 `FAILED_PRECONDITION`, reason `FEATURE_NOT_CONFIGURED`.
+
+### Notifications in the browser
+
+SID sends Web Push to the browsers in which users turned notifications on.
+Give the installation a VAPID key pair of its own; any Web Push tool makes one,
+for example `npx web-push generate-vapid-keys`.
+
+| Variable | Meaning |
+|---|---|
+| `SID_VAPID_SUBJECT` | How a push service reaches you: a `mailto:` or `https:` address |
+| `SID_VAPID_PUBLIC_KEY` | The public key, base64url |
+| `SID_VAPID_PRIVATE_KEY` | The private key, base64url. Keep it secret |
+| `SID_WEB_PUSH_REACH` | `public` (default): push services on public addresses only. `network`: also one on your own network |
+
+Set the first three together: the server does not start with only some of them,
+and sends no Web Push without them. Keep the pair: browsers subscribed with the
+old public key get nothing after it changes until their users turn
+notifications on again. The server needs to reach the browsers' push services
+over HTTPS.
+
+Signing out, or removing the device's session, ends the notifications in that
+browser; a session that only ran out does not.
 
 ### The addresses behind a proxy
 

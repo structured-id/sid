@@ -60,6 +60,7 @@ mod platform_ca;
 mod principal;
 mod profile;
 mod project;
+mod push_subscription;
 mod rbac;
 mod registry;
 mod reset;

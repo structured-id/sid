@@ -51,6 +51,7 @@ pub mod organization;
 pub mod principal_assignment;
 pub mod project;
 pub mod provisioning_connector;
+pub mod push_subscription;
 pub mod restart;
 pub mod revocation;
 pub mod role;

@@ -7,6 +7,7 @@
 
 pub mod account;
 pub mod account_client;
+pub mod account_push;
 pub mod action_pages;
 pub mod admin;
 pub mod auth_mail;

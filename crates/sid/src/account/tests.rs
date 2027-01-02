@@ -1,5 +1,7 @@
 use super::*;
 
+mod notifications;
+
 #[test]
 fn test_mask_email_standard() {
     assert_eq!(mask_email("alice@example.com"), "a***@example.com");

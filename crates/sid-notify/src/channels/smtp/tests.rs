@@ -19,6 +19,7 @@ fn test_message() -> RenderedMessage {
         body_text: Some("Test body".into()),
         priority: NotificationPriority::Transactional,
         event_type: "sid.test.v1".into(),
+        opens: None,
     }
 }
 

@@ -351,6 +351,10 @@ pub struct Snapshot {
     /// The profiles' notification preferences.
     pub notification_preferences: Vec<NotificationPreferences>,
 
+    /// The browsers the profiles' notifications reach, naming no session:
+    /// sessions do not move.
+    pub push_subscriptions: Vec<sid_core::models::PushSubscription>,
+
     /// The projects' flow configurations and the actions attached to them.
     pub flow_configs: Vec<FlowConfig>,
     pub flow_actions: Vec<FlowAction>,
@@ -598,6 +602,7 @@ impl Snapshot {
             branding_configs: Vec::new(),
             consents: Vec::new(),
             notification_preferences: Vec::new(),
+            push_subscriptions: Vec::new(),
             flow_configs: Vec::new(),
             flow_actions: Vec::new(),
             invites: Vec::new(),
@@ -709,6 +714,7 @@ impl Snapshot {
             self.branding_configs.len() as u64,
             self.consents.len() as u64,
             self.notification_preferences.len() as u64,
+            self.push_subscriptions.len() as u64,
             self.flow_configs.len() as u64,
             self.flow_actions.len() as u64,
             self.invites.len() as u64,

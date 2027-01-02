@@ -7968,6 +7968,27 @@ impl StorageBackend for MockStorage {
     ) -> SidResult<()> {
         Ok(())
     }
+    async fn set_push_subscription(
+        &self,
+        _: &sid_core::models::PushSubscription,
+        _: MutationContext,
+    ) -> SidResult<bool> {
+        unimplemented!("push subscriptions are exercised by the storage conformance suite")
+    }
+    async fn list_push_subscriptions(
+        &self,
+        _: sid_core::models::ProfileId,
+    ) -> SidResult<Vec<sid_core::models::PushSubscription>> {
+        unimplemented!("push subscriptions are exercised by the storage conformance suite")
+    }
+    async fn remove_push_subscription(
+        &self,
+        _: sid_core::models::ProfileId,
+        _: sid_core::models::PushEndpointDigest,
+        _: MutationContext,
+    ) -> SidResult<bool> {
+        unimplemented!("push subscriptions are exercised by the storage conformance suite")
+    }
     async fn count_orphaned_sessions(&self) -> SidResult<u64> {
         Ok(0)
     }

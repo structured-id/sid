@@ -76,6 +76,10 @@ pub struct RenderedMessage {
 
     /// Original event type that triggered this notification.
     pub event_type: String,
+
+    /// The address a push opens when it is chosen; the other channels carry
+    /// theirs in the body.
+    pub opens: Option<String>,
 }
 
 /// `text` as HTML text or a quoted attribute value of a message's body: a
@@ -213,6 +217,17 @@ pub trait NotificationChannel: Send + Sync {
 
     /// Health check for this channel.
     async fn health(&self) -> Result<ChannelHealth, DeliveryError>;
+}
+
+/// The channel browsers subscribe to.
+pub trait WebPushSender: NotificationChannel {
+    /// The key a page subscribes with (`applicationServerKey`, RFC 8292
+    /// §3.2): the P-256 point, 65 octets uncompressed.
+    fn application_server_key(&self) -> &[u8];
+
+    /// Refuse a subscription no message could be sent to: its keys, or an
+    /// endpoint this channel does not reach.
+    fn check(&self, subscription: &WebPushSubscription) -> Result<(), DeliveryError>;
 }
 
 #[cfg(test)]

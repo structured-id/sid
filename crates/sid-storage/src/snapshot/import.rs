@@ -769,6 +769,24 @@ pub async fn import(
             }
         }
     }
+    for subscription in &snapshot.push_subscriptions {
+        let profile = subscription.profile_id;
+        // One the target holds already, set there since or by an earlier
+        // import, stays.
+        let held = backend.list_push_subscriptions(profile).await?;
+        if held.iter().any(|s| s.endpoint == subscription.endpoint) {
+            continue;
+        }
+        if backend
+            .set_push_subscription(
+                subscription,
+                audit("import_push_subscription", &profile.to_string()),
+            )
+            .await?
+        {
+            result.settings += 1;
+        }
+    }
     for (profile, source) in &snapshot.registration_sources {
         if backend
             .import_registration_source(

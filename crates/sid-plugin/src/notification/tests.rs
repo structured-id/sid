@@ -70,6 +70,7 @@ fn test_rendered_message_serde() {
         body_text: Some("New login from unknown device".into()),
         priority: NotificationPriority::Critical,
         event_type: "sid.session.created.v1".into(),
+        opens: None,
     };
 
     let json = serde_json::to_string(&msg).unwrap();

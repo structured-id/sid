@@ -82,6 +82,21 @@ pub(crate) mod pg_time {
 /// The portable snapshot: over the storage traits, any backend.
 pub mod snapshot;
 
+/// A stored push endpoint digest.
+#[cfg(any(
+    feature = "storage-pg",
+    feature = "storage-sqlite",
+    feature = "storage-coordinode",
+    feature = "storage-coordinode-network"
+))]
+pub(crate) fn push_endpoint(
+    stored: &[u8],
+) -> sid_core::Result<sid_core::models::PushEndpointDigest> {
+    <[u8; 32]>::try_from(stored)
+        .map(Into::into)
+        .map_err(|_| sid_core::Error::Storage("a push endpoint digest is not 32 bytes".into()))
+}
+
 #[cfg(any(feature = "storage-pg", feature = "storage-sqlite"))]
 mod ceremony_key;
 

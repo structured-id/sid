@@ -595,14 +595,20 @@ impl Enrollment {
                     crate::invited_mailbox::sealed(mail.keys.as_ref(), invite.id, &mailbox)
                         .await
                         .map_err(sealing)?;
-                let addressee = if federated {
-                    InviteAddressee::FederatedMailbox(sealed)
+                // Whose mailbox it is here is settled with the invitation too:
+                // no attempt at the delivery resolves it to anyone else.
+                let (addressee, holder) = if federated {
+                    (InviteAddressee::FederatedMailbox(sealed), None)
                 } else {
-                    InviteAddressee::Mailbox(sealed)
+                    let holder =
+                        crate::invitation_delivery::mailbox_holder(self.storage.as_ref(), &mailbox)
+                            .await?;
+                    (InviteAddressee::Mailbox(sealed), holder)
                 };
-                let delivery = crate::invitation_delivery::to_mailbox(mail.keys.as_ref(), invite)
-                    .await
-                    .map_err(sealing)?;
+                let delivery =
+                    crate::invitation_delivery::to_mailbox(mail.keys.as_ref(), invite, holder)
+                        .await
+                        .map_err(sealing)?;
                 Ok((addressee, Some(delivery)))
             }
             To::LocalUsername(name) => {

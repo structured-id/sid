@@ -926,6 +926,7 @@ pub(super) async fn end_sessions(
     .into_iter()
     .map(|row| row.into_domain())
     .collect::<SidResult<_>>()?;
+    super::push_subscription::drop_of_profile(tx, end, profile_id).await?;
     super::session::owe_ends(tx, end, &sessions, &mut ctx.work).await?;
     Ok(sessions)
 }

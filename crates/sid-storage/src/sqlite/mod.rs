@@ -54,6 +54,7 @@ pub use password_history::SqliteHistoryKeyStore;
 mod profile;
 mod project;
 mod provisioning_connector;
+mod push_subscription;
 mod rbac;
 mod reset;
 mod scim_outbound;
@@ -4041,6 +4042,28 @@ impl StorageBackend for SqliteBackend {
         ctx: MutationContext,
     ) -> SidResult<()> {
         self.save_notification_preferences_impl(preferences, ctx)
+            .await
+    }
+    async fn set_push_subscription(
+        &self,
+        subscription: &sid_core::models::PushSubscription,
+        ctx: MutationContext,
+    ) -> SidResult<bool> {
+        self.set_push_subscription_impl(subscription, ctx).await
+    }
+    async fn list_push_subscriptions(
+        &self,
+        profile: sid_core::models::ProfileId,
+    ) -> SidResult<Vec<sid_core::models::PushSubscription>> {
+        self.list_push_subscriptions_impl(profile).await
+    }
+    async fn remove_push_subscription(
+        &self,
+        profile: sid_core::models::ProfileId,
+        endpoint: sid_core::models::PushEndpointDigest,
+        ctx: MutationContext,
+    ) -> SidResult<bool> {
+        self.remove_push_subscription_impl(profile, endpoint, ctx)
             .await
     }
     async fn count_orphaned_sessions(&self) -> SidResult<u64> {

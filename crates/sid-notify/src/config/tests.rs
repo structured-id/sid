@@ -69,6 +69,31 @@ fn test_config_with_vapid() {
     assert_eq!(vapid.subject, "mailto:admin@sid.example.com");
 }
 
+/// Web Push is off with none of its settings and refused with only some.
+/// Bug prevented: a forgotten key leaving pushes silently off.
+#[test]
+fn test_vapid_is_whole_or_absent() {
+    let all = [
+        "SID_VAPID_SUBJECT",
+        "SID_VAPID_PUBLIC_KEY",
+        "SID_VAPID_PRIVATE_KEY",
+    ];
+    let given = |set: Vec<&'static str>| {
+        vapid(move |name| {
+            Ok::<_, ConfigError>(Some(if set.contains(&name) { "x" } else { "" }.to_owned()))
+        })
+    };
+    assert!(given(Vec::new()).unwrap().is_none());
+    assert!(given(all.to_vec()).unwrap().is_some());
+    for missing in all {
+        let some = all.into_iter().filter(|name| *name != missing).collect();
+        assert!(
+            matches!(given(some), Err(ConfigError::Missing(name)) if name == missing),
+            "{missing}"
+        );
+    }
+}
+
 /// Push endpoints reach public hosts unless the installation names its own
 /// network; anything else is refused rather than read as either.
 /// Bug prevented: a misspelt setting silently opening the installation's

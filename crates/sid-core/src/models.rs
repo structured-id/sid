@@ -78,6 +78,7 @@ pub mod profile_metadata;
 pub mod profile_phone;
 pub mod project;
 pub mod provisioning_connector;
+pub mod push_subscription;
 pub mod refresh_token;
 pub mod registration;
 pub mod registration_source;
@@ -283,6 +284,7 @@ pub use provisioning_connector::{
     ConnectorCredentialKind, ConnectorState, ProvisioningConnector, ProvisioningConnectorId,
     ProvisioningCredential, ProvisioningCredentialId, ProvisioningDirection,
 };
+pub use push_subscription::{MAX_PUSH_SUBSCRIPTIONS, PushEndpointDigest, PushSubscription};
 pub use refresh_token::{RefreshToken, RefreshTokenError, ValidatedRefreshToken};
 pub use registration::{
     Admission, EnrollmentGate, NewRegistration, NewUserHandle, RegistrationTarget,

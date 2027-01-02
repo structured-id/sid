@@ -134,6 +134,16 @@ macro_rules! __storage_conformance {
             $crate::__storage_scenarios!($setup [$(super::$finish)?],browser_session:
                 test_ending_a_session_ends_what_it_authenticated
             );
+            $crate::__storage_scenarios!($setup [$(super::$finish)?],push_subscription:
+                test_push_subscription_round_trip
+                test_push_endpoint_has_one_holder
+                test_push_subscription_follows_the_sign_out
+                test_signing_out_everywhere_drops_every_push_subscription
+                test_push_subscription_needs_its_live_session
+                test_push_subscription_races_the_sign_out
+                test_push_subscriptions_are_bounded
+                test_deleting_a_profile_drops_its_push_subscriptions
+            );
             $crate::__storage_scenarios!($setup [$(super::$finish)?],ceremony_commit:
                 test_a_mutation_consumes_its_ceremony
                 test_a_changed_or_absent_ceremony_completes_nothing

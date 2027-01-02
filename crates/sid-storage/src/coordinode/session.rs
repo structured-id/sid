@@ -478,7 +478,8 @@ fn end_with_dependents(tx: &Statements<'_>, id: SessionId) -> SidResult<Vec<Sess
     Ok(ended)
 }
 
-/// Add to `work` what each of `ended` owes. A relying party's logout is
+/// Drop the push subscriptions `ended` set, when `end` ends them, and add to
+/// `work` what each of `ended` owes. A relying party's logout is
 /// tried as often as its client is set to when the session ends: each
 /// distinct client of the sessions owing a logout is read once in `tx`, and
 /// nothing is read when none owes one. A failed read fails the end; it is
@@ -489,6 +490,7 @@ fn owe_ends(
     ended: &[Session],
     work: &mut Vec<sid_core::models::NewWork>,
 ) -> SidResult<()> {
+    super::push_subscription::drop_of_ended(tx, end, ended)?;
     let mut clients: Vec<&str> = ended
         .iter()
         .filter(|session| session.issued.is_some())
@@ -528,6 +530,7 @@ pub(super) fn end_profile_sessions(
     for ended in &sessions {
         drop_session(tx, ended)?;
     }
+    super::push_subscription::drop_of_profile(tx, end, profile)?;
     owe_ends(tx, end, &sessions, &mut ctx.work)?;
     Ok(sessions)
 }

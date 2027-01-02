@@ -57,7 +57,8 @@ pub(super) async fn write(
     Ok(())
 }
 
-/// Add to `work` what each of `ended` owes. A relying party's logout is
+/// Drop the push subscriptions `ended` set, when `end` ends them, and add to
+/// `work` what each of `ended` owes. A relying party's logout is
 /// tried as often as its client is set to when the session ends: the
 /// distinct clients of the sessions owing a logout are read once in `tx`,
 /// and nothing is read when none owes one. A failed read fails the end; it
@@ -68,6 +69,7 @@ pub(super) async fn owe_ends(
     ended: &[Session],
     work: &mut Vec<sid_core::models::NewWork>,
 ) -> SidResult<()> {
+    super::push_subscription::drop_of_ended(tx, end, ended).await?;
     let mut clients: Vec<&str> = ended
         .iter()
         .filter(|session| session.issued.is_some())

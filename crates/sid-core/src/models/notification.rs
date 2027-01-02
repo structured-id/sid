@@ -58,6 +58,19 @@ impl NotificationChannel {
             Self::Webhook => "webhook",
         }
     }
+
+    /// The channel `name` names, as [`Self::as_str`] spells it.
+    pub fn parse(name: &str) -> Option<Self> {
+        [
+            Self::Email,
+            Self::Sms,
+            Self::WebPush,
+            Self::AppPush,
+            Self::Webhook,
+        ]
+        .into_iter()
+        .find(|channel| channel.as_str() == name)
+    }
 }
 
 impl std::fmt::Display for NotificationChannel {
@@ -288,6 +301,8 @@ pub enum NotificationCategory {
     LoginNotifications,
     /// Session expiry reminders.
     SessionReminders,
+    /// Invitations delivered to the user.
+    Invitations,
     /// Product updates, feature announcements.
     Marketing,
 }
@@ -298,8 +313,16 @@ impl NotificationCategory {
             Self::SecurityAlerts => "security_alerts",
             Self::LoginNotifications => "login_notifications",
             Self::SessionReminders => "session_reminders",
+            Self::Invitations => "invitations",
             Self::Marketing => "marketing",
         }
+    }
+
+    /// The category `name` names, as [`Self::as_str`] spells it.
+    pub fn parse(name: &str) -> Option<Self> {
+        Self::all()
+            .into_iter()
+            .find(|category| category.as_str() == name)
     }
 
     /// Whether this category is mandatory (cannot be disabled by user).
@@ -313,6 +336,7 @@ impl NotificationCategory {
             Self::SecurityAlerts,
             Self::LoginNotifications,
             Self::SessionReminders,
+            Self::Invitations,
             Self::Marketing,
         ]
     }
@@ -386,6 +410,12 @@ impl NotificationPreferences {
                     enabled: true,
                     channels: vec![NotificationChannel::Email],
                 },
+                // Push first: mailed only when no browser takes it.
+                CategoryPreference {
+                    category: NotificationCategory::Invitations,
+                    enabled: true,
+                    channels: vec![NotificationChannel::WebPush, NotificationChannel::Email],
+                },
                 CategoryPreference {
                     category: NotificationCategory::Marketing,
                     enabled: false,
@@ -393,6 +423,31 @@ impl NotificationPreferences {
                 },
             ],
             updated_at: Timestamp::now(),
+        }
+    }
+
+    /// What applies to `profile_id`: its `stored` choices, and the defaults
+    /// for every category it made none for.
+    pub fn in_force(profile_id: ProfileId, stored: Option<Self>) -> Self {
+        let mut applied = Self::defaults(profile_id);
+        if let Some(stored) = stored {
+            applied.updated_at = stored.updated_at;
+            for chosen in stored.categories {
+                applied.choose(chosen);
+            }
+        }
+        applied
+    }
+
+    /// Replace the choice for the category of `chosen`.
+    pub fn choose(&mut self, chosen: CategoryPreference) {
+        match self
+            .categories
+            .iter_mut()
+            .find(|c| c.category == chosen.category)
+        {
+            Some(held) => *held = chosen,
+            None => self.categories.push(chosen),
         }
     }
 

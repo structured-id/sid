@@ -111,23 +111,7 @@ impl NotifyConfig {
             env("SID_WEBHOOK_ENABLED")?.as_deref(),
         )?;
 
-        // VAPID is optional — only enabled when all 3 keys are set.
-        let vapid = match (
-            env("SID_VAPID_SUBJECT")?,
-            env("SID_VAPID_PUBLIC_KEY")?,
-            env("SID_VAPID_PRIVATE_KEY")?,
-        ) {
-            (Some(subject), Some(public_key), Some(private_key))
-                if !subject.is_empty() && !public_key.is_empty() && !private_key.is_empty() =>
-            {
-                Some(VapidConfig {
-                    subject,
-                    public_key,
-                    private_key: private_key.into(),
-                })
-            }
-            _ => None,
-        };
+        let vapid = vapid(env)?;
         let web_push_reach = web_push_reach(env("SID_WEB_PUSH_REACH")?.as_deref())?;
 
         let database_url = env("SID_NOTIFY_DATABASE_URL")?
@@ -154,6 +138,28 @@ impl NotifyConfig {
             api,
         })
     }
+}
+
+/// The Web Push identity `read` gives by setting name: none of the three
+/// settings leaves the channel off, and only some of them is refused, never
+/// read as off.
+pub fn vapid<E: From<ConfigError>>(
+    read: impl Fn(&'static str) -> Result<Option<String>, E>,
+) -> Result<Option<VapidConfig>, E> {
+    let given = |name| Ok::<_, E>(read(name)?.filter(|value| !value.is_empty()));
+    let subject = given("SID_VAPID_SUBJECT")?;
+    let public_key = given("SID_VAPID_PUBLIC_KEY")?;
+    let private_key = given("SID_VAPID_PRIVATE_KEY")?;
+    if subject.is_none() && public_key.is_none() && private_key.is_none() {
+        return Ok(None);
+    }
+    Ok(Some(VapidConfig {
+        subject: subject.ok_or(ConfigError::Missing("SID_VAPID_SUBJECT"))?,
+        public_key: public_key.ok_or(ConfigError::Missing("SID_VAPID_PUBLIC_KEY"))?,
+        private_key: private_key
+            .ok_or(ConfigError::Missing("SID_VAPID_PRIVATE_KEY"))?
+            .into(),
+    }))
 }
 
 /// The push endpoints' reach `value` names; unset or empty is public.

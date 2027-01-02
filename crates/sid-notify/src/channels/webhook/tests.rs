@@ -30,6 +30,7 @@ fn test_message() -> RenderedMessage {
         body_text: None,
         priority: NotificationPriority::Critical,
         event_type: "sid.security.brute_force.v1".into(),
+        opens: None,
     }
 }
 

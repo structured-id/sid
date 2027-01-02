@@ -2164,6 +2164,19 @@ CREATE TABLE IF NOT EXISTS notification_preferences (
     updated_at      TEXT NOT NULL
 ) STRICT;
 
+-- session_id names no foreign key: a subscription outlives the session's
+-- expiry and is dropped by its sign-out or revocation.
+CREATE TABLE IF NOT EXISTS push_subscriptions (
+    endpoint        BLOB PRIMARY KEY CHECK (length(endpoint) = 32),
+    profile_id      BLOB NOT NULL CHECK (length(profile_id) = 16) REFERENCES profiles(id) ON DELETE CASCADE,
+    session_id      BLOB CHECK (length(session_id) = 16),
+    sealed          BLOB NOT NULL,
+    set_at          TEXT NOT NULL
+) STRICT;
+
+CREATE INDEX IF NOT EXISTS idx_push_subscriptions_profile ON push_subscriptions (profile_id);
+CREATE INDEX IF NOT EXISTS idx_push_subscriptions_session ON push_subscriptions (session_id);
+
 CREATE TABLE IF NOT EXISTS provisioning_connectors (
     id              BLOB PRIMARY KEY CHECK (length(id) = 16),
     org_id          BLOB NOT NULL CHECK (length(org_id) = 16),

@@ -3,7 +3,6 @@
 
 use super::password_history::fixed32;
 use super::profile::insert_credential;
-use super::session::row_to_session;
 use super::{SqliteBackend, col, dt_col, dt_col_opt, fmt_dt, fmt_dt_opt, uuid_col};
 use sid_core::{
     Error as SidError, Result as SidResult,
@@ -179,15 +178,7 @@ impl SqliteBackend {
             .await
             .map_err(|e| SidError::Storage(e.to_string()))?;
         insert_credential(&mut *tx, credential).await?;
-        let sessions = sqlx::query("DELETE FROM sessions WHERE profile_id = ? RETURNING *")
-            .bind(profile_id)
-            .fetch_all(&mut *tx)
-            .await
-            .map_err(|e| SidError::Storage(e.to_string()))?
-            .iter()
-            .map(row_to_session)
-            .collect::<SidResult<Vec<Session>>>()?;
-        super::session::owe_ends(&mut tx, end, &sessions, &mut ctx.work).await?;
+        let sessions = super::directory::end_sessions(&mut tx, profile_id, end, &mut ctx).await?;
         Self::commit_mutation(tx, &format!("profile:{profile_id}"), ctx).await?;
         Ok(Some(sessions))
     }

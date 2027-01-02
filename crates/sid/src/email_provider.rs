@@ -504,6 +504,7 @@ fn test_message() -> RenderedMessage {
         ),
         priority: NotificationPriority::Transactional,
         event_type: "sid.admin.test_email".into(),
+        opens: None,
     }
 }
 
