@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.146](https://github.com/structured-id/sid/compare/v0.2.145...v0.2.146) - 2027-01-02
+
+### Added
+
+- connect mail by provider and deliver invitations ([#1370](https://github.com/structured-id/sid/pull/1370))
+
+### Fixed
+
+- *(ui)* ship invitation pages in both images ([#1373](https://github.com/structured-id/sid/pull/1373))
+
 ## [0.2.145](https://github.com/structured-id/sid/compare/v0.2.144...v0.2.145) - 2027-01-01
 
 ### Fixed
