@@ -299,6 +299,25 @@ impl DeliveredInvitations {
     }
 }
 
+/// The domains the platform hosting an installation assigned to it.
+#[async_trait::async_trait]
+pub trait AssignedDomains: Send + Sync {
+    /// Whether `domain`, a whole lowercase domain, is assigned to the
+    /// installation now. An assignment that cannot be read is an error, never
+    /// an absent one.
+    async fn serves(&self, domain: &str) -> Result<bool, SidError>;
+}
+
+/// The shared host an installation is served on among others.
+#[derive(Clone)]
+pub struct SharedHost {
+    /// Its exact origin: the installation's issuers are entered at their
+    /// addressed mounts there.
+    pub origin: url::Origin,
+    /// The domains assigned to this installation of it.
+    pub domains: Arc<dyn AssignedDomains>,
+}
+
 /// The site of one installation.
 pub struct FederationSite {
     storage: Arc<dyn StorageBackend>,
@@ -306,9 +325,8 @@ pub struct FederationSite {
     identities: Arc<dyn PresentedIdentities>,
     /// The organization this installation serves.
     organization: OrgId,
-    /// The exact origin of the shared host this installation is served on,
-    /// when it is: its issuers are entered at their addressed mounts there.
-    shared: Option<url::Origin>,
+    /// The shared host this installation is served on, when it is.
+    shared: Option<SharedHost>,
 }
 
 /// Which of the certified `mounts` serves `domain`: exactly the one it is
@@ -362,12 +380,11 @@ impl FederationSite {
         }
     }
 
-    /// The site of an installation served on the shared host at `origin`,
-    /// as the hosting runtime reads it from the platform's approved
-    /// references: it is entered at its issuers' addressed mounts there.
+    /// The site of an installation served on the shared host `host`, as the
+    /// hosting runtime reads it from the platform's approved references.
     #[must_use]
-    pub fn served_on(mut self, origin: url::Origin) -> Self {
-        self.shared = Some(origin);
+    pub fn served_on(mut self, host: SharedHost) -> Self {
+        self.shared = Some(host);
         self
     }
 
@@ -399,7 +416,7 @@ impl FederationSite {
             // is no entry another installation can be sent to.
             if let Some(mount) = Mount::parse(&sid_authn::issuer::entry_mount(
                 &issuer,
-                self.shared.as_ref(),
+                self.shared.as_ref().map(|host| &host.origin),
             )) {
                 mounts.push(mount);
             }
@@ -420,11 +437,14 @@ impl FederationSite {
     /// address is served there or not at all: once the certificate or the
     /// installation no longer has that address, no other takes its place.
     /// Any other domain is served only by an installation with one entry, at
-    /// exactly that host. On a shared host the platform's own assignment
-    /// answers, never this.
+    /// exactly that host. On a shared host the platform's assignment alone
+    /// answers, whatever the installation stores, and the one certified entry
+    /// serves it: the host's own name belongs to no single installation.
     pub async fn entry_serving(&self, domain: &str) -> Result<CertifiedEntry, FederationSiteError> {
         let not_served = || FederationSiteError::NotServed(domain.to_owned());
-        if self.shared.is_some() {
+        if let Some(host) = &self.shared
+            && !host.domains.serves(domain).await?
+        {
             return Err(not_served());
         }
         let held = self
@@ -432,19 +452,26 @@ impl FederationSite {
             .site_enrollment()
             .await?
             .ok_or_else(not_served)?;
-        let bound = self
-            .storage
-            .web_settings()
-            .await?
-            .into_iter()
-            .flat_map(|settings| settings.served_domains)
-            .find(|served| served.domain == domain);
         let accepted = self
             .accept(&held.certificate, &held.chain, SystemTime::now())
             .await?;
-        let bound = bound.as_ref().map(|served| served.mount.as_str());
-        let mount =
-            entry_for(domain, bound, &accepted.participant.mounts).ok_or_else(not_served)?;
+        let mounts = &accepted.participant.mounts;
+        let mount = if self.shared.is_some() {
+            match mounts.as_slice() {
+                [only] => Some(only.clone()),
+                _ => None,
+            }
+        } else {
+            let bound = self
+                .storage
+                .web_settings()
+                .await?
+                .into_iter()
+                .flat_map(|settings| settings.served_domains)
+                .find(|served| served.domain == domain);
+            entry_for(domain, bound.as_ref().map(|b| b.mount.as_str()), mounts)
+        }
+        .ok_or_else(not_served)?;
         Ok(CertifiedEntry {
             mount,
             certificate: held.certificate,

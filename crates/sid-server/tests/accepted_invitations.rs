@@ -450,7 +450,12 @@ fn reference(invite: &Invite) -> String {
 /// existing account, or a lost answer losing the result.
 async fn a_shared_invite(i: Installation) {
     i.agreed().await;
-    for data in [None, Some(&b""[..]), Some(DATA)] {
+    // Every byte value, as long as data may be.
+    let longest: Vec<u8> = (0..=u8::MAX)
+        .cycle()
+        .take(MAX_APPLICATION_PAYLOAD)
+        .collect();
+    for data in [None, Some(&b""[..]), Some(DATA), Some(&longest[..])] {
         let invite = i.invite(data, None).await;
         let code = i.sign_in(&[("invite", &invite.code)]).await.code();
         let standing = i

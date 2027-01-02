@@ -113,10 +113,10 @@ pub fn federation_site(c: &CeComponents) -> sid::federation_site::FederationSite
 /// issuers' own URLs.
 fn entered_at(
     site: sid::federation_site::FederationSite,
-    shared: Option<&url::Origin>,
+    shared: Option<&sid::federation_site::SharedHost>,
 ) -> sid::federation_site::FederationSite {
     match shared {
-        Some(origin) => site.served_on(origin.clone()),
+        Some(host) => site.served_on(host.clone()),
         None => site,
     }
 }
@@ -203,9 +203,9 @@ pub struct CeComponents {
     pub organization: sid_core::models::Organization,
     /// The registered connections federated sign-ins arrive through.
     pub entry_connections: Arc<sid::entry_connections::EntryConnections>,
-    /// The exact origin of the shared host the installation is served on,
-    /// when its host serves it there.
-    pub shared_entry: Option<url::Origin>,
+    /// The shared host the installation is served on, when its host serves
+    /// it there.
+    pub shared_entry: Option<sid::federation_site::SharedHost>,
     /// The connections to other installations: the issuers sign-ins arrive
     /// from, the platform and the organizations' publications.
     pub peers: Peers,
@@ -872,11 +872,11 @@ pub struct CeHost {
     /// the host for each page origin (a hosted site's routing owner); none
     /// admits it on the installation's own sign-in page only.
     pub local_sign_in: Option<Arc<dyn sid_authn::login_policy::LocalSignInAdmission>>,
-    /// The exact origin of the shared host the host serves the installation
-    /// on, from the platform's approved references: its issuers are entered
-    /// at their addressed mounts there. None for an installation entered at
-    /// its issuers' own URLs.
-    pub shared_entry: Option<url::Origin>,
+    /// The shared host the host serves the installation on, from the
+    /// platform's approved references: its issuers are entered at their
+    /// addressed mounts there, and the domains assigned to it are its host's
+    /// to say. None for an installation entered at its issuers' own URLs.
+    pub shared_entry: Option<sid::federation_site::SharedHost>,
     /// Where the host addresses the issuers the installation keeps for other
     /// organizations' federation sites; none for an installation whose
     /// issuers are served wherever it is reached.
@@ -1899,7 +1899,7 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
         ),
     );
     let entry_connections = Arc::new(match host.shared_entry.clone() {
-        Some(origin) => entry_connections.served_on(origin),
+        Some(shared) => entry_connections.served_on(shared.origin),
         None => entry_connections,
     });
     // A sign-in page is offered an issuer's federated entry while its

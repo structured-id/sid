@@ -200,11 +200,55 @@ async fn a_binding_that_cannot_serve_is_refused() {
 
     i.enrolled().await;
     i.site.entry_serving("example.com").await.unwrap();
-    i.site = i.site.served_on(
-        url::Url::parse("https://shared.example.com")
-            .unwrap()
-            .origin(),
-    );
+    i.site = i.site.served_on(shared(Some("example.net")));
     assert!(bind(&i, &[("example.net", mount)]).await.is_err());
     not_served(&i, "example.com").await;
+}
+
+/// The one domain the platform assigned; none stands for a catalog that
+/// cannot be read.
+struct Assigned(Option<&'static str>);
+
+#[async_trait::async_trait]
+impl AssignedDomains for Assigned {
+    async fn serves(&self, domain: &str) -> Result<bool, SidError> {
+        match self.0 {
+            Some(assigned) => Ok(assigned == domain),
+            None => Err(SidError::Storage("the catalog is away".into())),
+        }
+    }
+}
+
+/// A shared host whose platform assigned `domain` to the installation.
+fn shared(domain: Option<&'static str>) -> SharedHost {
+    SharedHost {
+        origin: url::Url::parse("https://shared.example.com")
+            .unwrap()
+            .origin(),
+        domains: Arc::new(Assigned(domain)),
+    }
+}
+
+// An installation on a shared host answers for the domain the platform
+// assigned to it, at its one certified entry, and for nothing else: not for
+// the host of that entry, which its neighbours are entered at too. Without a
+// certificate it answers nothing, and an assignment that cannot be read is
+// asked again later. Bug prevented: people of a hosted organization never
+// found under their own domain, a shared host's name taken for one tenant, or
+// a catalog outage read as "no such site".
+#[tokio::test]
+async fn a_hosted_installation_serves_its_assigned_domain() {
+    let mut i = installed().await;
+    i.site = i.site.served_on(shared(Some("example.net")));
+    not_served(&i, "example.net").await;
+
+    i.enrolled().await;
+    let entry = i.site.entry_serving("example.net").await.unwrap();
+    assert_eq!(entry.mount, Mount::parse(&i.mount).unwrap());
+    not_served(&i, ENTRY_HOST).await;
+    not_served(&i, "a.example.net").await;
+
+    i.site = i.site.served_on(shared(None));
+    let unread = i.site.entry_serving("example.net").await.unwrap_err();
+    assert!(unread.undecided(), "{unread:?}");
 }
