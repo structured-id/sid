@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.147](https://github.com/structured-id/sid/compare/v0.2.146...v0.2.147) - 2027-01-02
+
+### Fixed
+
+- *(ui)* save enrollment policy while lists load ([#1374](https://github.com/structured-id/sid/pull/1374))
+- *(authn)* release the store on close ([#1375](https://github.com/structured-id/sid/pull/1375))
+
 ## [0.2.146](https://github.com/structured-id/sid/compare/v0.2.145...v0.2.146) - 2027-01-02
 
 ### Added
