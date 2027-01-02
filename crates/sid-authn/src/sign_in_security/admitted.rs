@@ -8,8 +8,8 @@
 use std::net::IpAddr;
 
 use jiff::Timestamp;
-use sid_core::models::ActorFence;
 use sid_core::models::session::{AuthLevel, Elevation, ExternalSignIn, Session};
+use sid_core::models::{ActorFence, InviteId};
 use uuid::Uuid;
 
 /// What a decided authentication may become: fixed by the operation the rules
@@ -43,6 +43,7 @@ pub struct AdmittedSession<O> {
     device: Option<sid_core::models::DeviceId>,
     user_agent_fingerprint: Option<Uuid>,
     user_agent: Option<String>,
+    invitation: Option<InviteId>,
 }
 
 impl<O: Clone> AdmittedSession<O> {
@@ -66,6 +67,7 @@ impl<O: Clone> AdmittedSession<O> {
             device: probe.device,
             user_agent_fingerprint: probe.user_agent_fingerprint,
             user_agent: probe.user_agent.clone(),
+            invitation: None,
         }
     }
 
@@ -118,6 +120,14 @@ impl<O: Clone> AdmittedSession<O> {
         self
     }
 
+    /// The invite the authority that signed the user in confirmed to be
+    /// theirs: not decided by the rules, recorded on the full session.
+    #[must_use]
+    pub fn invited_by(mut self, invitation: Option<InviteId>) -> Self {
+        self.invitation = invitation;
+        self
+    }
+
     /// This admission holding its commit to `fence` too: the policy epoch the
     /// operation it completes was admitted under. None when the two epochs
     /// differ: the settings moved between the two reads.
@@ -148,6 +158,7 @@ impl<O: Clone> AdmittedSession<O> {
                 session.profile_id = self.owner;
                 session.ip_address = self.client_ip;
                 session.is_provisional = false;
+                session.invitation = self.invitation;
                 session
             }
             AdmittedKind::AwaitingSecondFactor { .. } => Session::new_awaiting_second_factor(

@@ -447,6 +447,7 @@ pub async fn redeem_code<H: GrantHost>(
     session.client_id = Some(client.client_id.clone());
     session.scopes = exchanged.scopes().to_vec();
     session.own_use = exchanged.own_use();
+    session.invitation = exchanged.invitation();
     let fence = host
         .admit(&issuer, &client, &target, &session)
         .await

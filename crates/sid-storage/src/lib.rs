@@ -481,6 +481,19 @@ fn transfer_repeat<T: PartialEq>(stored: &T, wanted: &T, what: &str) -> sid_core
     }
 }
 
+/// An application's stored data as the model holds it; the schema keeps it
+/// within the model's bound.
+#[cfg(any(
+    feature = "storage-pg",
+    feature = "storage-sqlite",
+    feature = "storage-coordinode",
+    feature = "storage-coordinode-network"
+))]
+fn stored_payload(bytes: Vec<u8>) -> sid_core::Result<sid_core::models::ApplicationPayload> {
+    sid_core::models::ApplicationPayload::new(bytes)
+        .ok_or_else(|| sid_core::Error::Storage("a stored application payload is too long".into()))
+}
+
 /// The time before which an IP reputation entry counts as stale for a decay
 /// window of `older_than`; a window that no date can express is refused.
 #[cfg(any(

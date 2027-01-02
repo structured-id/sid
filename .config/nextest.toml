@@ -67,7 +67,8 @@ binary_id(sid-storage::postgres_integration) | binary_id(sid-authz::postgres_dec
     test(/^email_settings_pg::/) | test(/^flow_action_pg::/) | test(/^inherited_policies_pg::/)
     | test(/^scim_http::/)))
 | (binary_id(sid-server::applications) & (
-    test(/^backchannel_logout::.*_on_postgres$/) | test(/^own_application_stores::.*_on_postgres$/)))
+    test(/^backchannel_logout::.*_on_postgres$/) | test(/^own_application_stores::.*_on_postgres$/)
+    | test(/^accepted_invitations::.*_on_postgres$/)))
 | (binary_id(sid-server::installation) & (
     test(/^installation_work_pg::/) | test(/^operation_retry_transports::/)
     | test(/^shared_database_replicas::/)))

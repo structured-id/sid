@@ -72,6 +72,7 @@ pub(super) fn row_to_auth_code(row: &sqlx::sqlite::SqliteRow) -> SidResult<Autho
         session_id: col(row, "session_id")?,
         presentation: col(row, "presentation")?,
         own_use: super::session::own_use_col(row)?,
+        invitation: col(row, "invitation")?,
         issuer_site: col::<Option<Vec<u8>>>(row, "issuer_site_certificate")?
             .map(|certificate| {
                 let chain = col::<Option<Vec<u8>>>(row, "issuer_site_chain")?.unwrap_or_default();
@@ -146,8 +147,8 @@ pub(super) async fn insert_auth_code(
         "INSERT INTO authorization_codes (code_hash, profile_id, client_id, redirect_uri, scopes, code_challenge, nonce, expires_at, created_at, used, resource_id,
             authenticated_at, amr, assurance_level, elevation_level, elevation_until, authorizing_session_id, session_id,
             presentation, issuer_site_certificate, issuer_site_chain, external_sign_in, own_use,
-            invitation_confirmation)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+            invitation_confirmation, invitation)
+         VALUES (?, ?,?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
     )
     .bind(&code.code_hash).bind(code.profile_id)
     .bind(&code.client_id)
@@ -177,6 +178,7 @@ pub(super) async fn insert_auth_code(
             .map(|c| c.stored())
             .transpose()?,
     )
+    .bind(code.invitation)
     .execute(&mut **tx)
     .await
     .map_err(|e| match &e {
@@ -346,6 +348,9 @@ impl SqliteBackend {
 
         super::session::insert_session(&mut *tx, session).await?;
         insert_refresh_token(&mut tx, refresh_token).await?;
+        if let Some(invite) = session.invitation {
+            super::accepted_invitation::accept(&mut tx, session.profile_id, invite).await?;
+        }
         Self::commit_mutation(tx, &format!("session:{}", session.id), audit).await?;
         Ok(AuthCodeRedemption::Redeemed)
     }

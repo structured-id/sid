@@ -13,11 +13,11 @@ use coordinode_core::graph::types::Value;
 use jiff::Timestamp;
 use sid_core::enrollment::EnrollmentDenialReason;
 use sid_core::models::{
-    AuditEntry, BootstrapPolicy, CentralAdoption, CredentialId, EnrollmentGate, EnrollmentPolicy,
-    InstanceSecret, Invite, InviteAddressee, InviteConfig, InviteCreator, InviteDisplay,
-    InviteFilter, InviteId, InviteReceiver, InviteRedemption, MachineUserId, MutationContext,
-    NewRegistration, PresentedInvite, ProfileId, ReceivedInvitation, RegistrationSource,
-    RegistrationSourceType, RegistrationTarget, SourceRecording, UtmParams,
+    ApplicationPayload, AuditEntry, BootstrapPolicy, CentralAdoption, CredentialId, EnrollmentGate,
+    EnrollmentPolicy, InstanceSecret, Invite, InviteAddressee, InviteConfig, InviteCreator,
+    InviteDisplay, InviteFilter, InviteId, InviteReceiver, InviteRedemption, MachineUserId,
+    MutationContext, NewRegistration, PresentedInvite, ProfileId, ReceivedInvitation,
+    RegistrationSource, RegistrationSourceType, RegistrationTarget, SourceRecording, UtmParams,
 };
 use sid_core::{Error as SidError, Result as SidResult};
 
@@ -31,7 +31,7 @@ use super::{
 /// The scope both installation policies are recorded under.
 const SCOPE: &str = "installation";
 
-const INVITE: &str = "i.id AS id, i.code AS code, i.created_by AS created_by,
+pub(super) const INVITE: &str = "i.id AS id, i.code AS code, i.created_by AS created_by,
     i.created_by_machine AS created_by_machine, i.created_by_name AS created_by_name,
     i.metadata_keys AS metadata_keys, i.metadata_values AS metadata_values,
     i.max_uses AS max_uses, i.use_count AS use_count, i.expires_at AS expires_at,
@@ -306,7 +306,7 @@ fn delete_claim(tx: &Statements<'_>) -> SidResult<()> {
 
 // === Invites ===
 
-fn invite(row: &Row) -> SidResult<Invite> {
+pub(super) fn invite(row: &Row) -> SidResult<Invite> {
     let id: InviteId = get_id(row, "id")?;
     let created_by = match (
         get_opt_id::<ProfileId>(row, "created_by")?,
@@ -498,6 +498,7 @@ pub(super) fn delete_profile_records(tx: &Statements<'_>, profile: ProfileId) ->
         "MATCH (s:SidRegistrationSource) WHERE s.profile_id = $id DETACH DELETE s",
         "MATCH (r:SidInviteRedemption) WHERE r.profile_id = $id DETACH DELETE r",
         "MATCH (r:SidReceivedInvitation) WHERE r.profile_id = $id DETACH DELETE r",
+        "MATCH (a:SidAcceptedInvitation) WHERE a.profile_id = $id DETACH DELETE a",
     ] {
         tx.run(query, Params::default().with("id", bin(profile.as_bytes())))?;
     }
@@ -900,13 +901,32 @@ impl CoordinodeBackend {
         invites: &[Invite],
         ctx: MutationContext,
     ) -> SidResult<()> {
-        let Some(first) = invites.first() else {
+        let invites = invites.iter().map(|i| (i.clone(), None)).collect();
+        self.store_invites(invites, ctx).await
+    }
+
+    pub(super) async fn create_invite_with_payload(
+        &self,
+        invite: &Invite,
+        payload: &ApplicationPayload,
+        ctx: MutationContext,
+    ) -> SidResult<()> {
+        self.store_invites(vec![(invite.clone(), Some(payload.clone()))], ctx)
+            .await
+    }
+
+    /// Create every invite with what its application attached, or none.
+    async fn store_invites(
+        &self,
+        invites: Vec<(Invite, Option<ApplicationPayload>)>,
+        ctx: MutationContext,
+    ) -> SidResult<()> {
+        let Some((first, _)) = invites.first() else {
             return Ok(());
         };
         let chain = format!("invite:{}", first.id);
-        let invites = invites.to_vec();
         self.mutate(chain, ctx, move |tx| {
-            for i in &invites {
+            for (i, payload) in &invites {
                 let (creator, by_profile, by_machine) = match i.created_by {
                     InviteCreator::Profile(p) => ("SidProfile", bin(p.as_bytes()), Value::Null),
                     InviteCreator::MachineUser(m) => {
@@ -946,8 +966,15 @@ impl CoordinodeBackend {
                         addressee: $addressee, addressee_mailbox: $addressee_mailbox,
                         display_inviter: $display_inviter,
                         display_destination: $display_destination,
+                        application_payload: $application_payload,
                         created_at: $created_at})",
                     Params::default()
+                        .with(
+                            "application_payload",
+                            payload
+                                .as_ref()
+                                .map_or(Value::Null, |p| Value::Binary(p.as_bytes().to_vec())),
+                        )
                         .with("id", uuid(i.id.as_uuid()))
                         .with("code", Value::String(i.code.clone()))
                         .with("code_key", Value::String(i.code.trim().to_uppercase()))

@@ -26,6 +26,7 @@ use jiff::Timestamp;
 use sid_core::models::MutationContext;
 use sid_core::{Error as SidError, Result as SidResult};
 
+mod accepted_invitation;
 mod audit;
 mod authorization_operation;
 mod backend;

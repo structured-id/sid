@@ -17,9 +17,9 @@ use sid_core::models::consent::ConsentRecord;
 use sid_core::models::notification::NotificationPreferences;
 use sid_core::models::{
     AccessRequest, AnomalyEventRecord, BootstrapPolicy, EnrollmentPolicy, FlowAction, FlowConfig,
-    Invite, InviteId, InviteRedemption, IpReputation, LoginSettings, PasswordResetSession,
-    ProfileId, ProvisioningConnector, ProvisioningCredential, ReceivedInvitation,
-    RegistrationSource,
+    InvitationResults, Invite, InviteId, InviteRedemption, IpReputation, LoginSettings,
+    PasswordResetSession, ProfileId, ProvisioningConnector, ProvisioningCredential,
+    ReceivedInvitation, RegistrationSource,
 };
 use sid_core::models::{
     Application, BrandingConfig, CedarPolicy, ClosureRequest, Credential, Device,
@@ -366,6 +366,9 @@ pub struct Snapshot {
     /// The invites delivered to Profiles, dismissed ones included.
     pub received_invitations: Vec<ReceivedInvitation>,
 
+    /// The invites' acceptances and the data applications attached to them.
+    pub invitation_results: InvitationResults,
+
     /// Where each profile came from.
     pub registration_sources: Vec<(ProfileId, RegistrationSource)>,
 
@@ -608,6 +611,7 @@ impl Snapshot {
             invites: Vec::new(),
             invite_redemptions: Vec::new(),
             received_invitations: Vec::new(),
+            invitation_results: InvitationResults::default(),
             registration_sources: Vec::new(),
             access_requests: Vec::new(),
             enrollment_policy: None,
@@ -720,6 +724,7 @@ impl Snapshot {
             self.invites.len() as u64,
             self.invite_redemptions.len() as u64,
             self.received_invitations.len() as u64,
+            self.invitation_results.accepted.len() as u64,
             self.registration_sources.len() as u64,
             self.access_requests.len() as u64,
             u64::from(self.enrollment_policy.is_some()),

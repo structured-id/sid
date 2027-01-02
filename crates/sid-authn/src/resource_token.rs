@@ -131,15 +131,30 @@ impl ResourceTokenVerifier {
     /// call carries no proof, RFC 9449 §7.1) and naming no ProfileId. Whose
     /// credential it is remains the caller's check against current state.
     pub async fn verify_own(&self, token: &str) -> Result<AccessTokenClaims, OwnTokenError> {
+        self.verify_credential(token, IssuedCredential::Client)
+            .await
+    }
+
+    /// The claims of `token` when a user's sign-in gave it to an application
+    /// for this resource: under the same conditions as
+    /// [`Self::verify_own`]. Whether that sign-in still stands remains the
+    /// caller's check.
+    pub async fn verify_delegated(&self, token: &str) -> Result<AccessTokenClaims, OwnTokenError> {
+        self.verify_credential(token, IssuedCredential::Delegated)
+            .await
+    }
+
+    async fn verify_credential(
+        &self,
+        token: &str,
+        kind: IssuedCredential,
+    ) -> Result<AccessTokenClaims, OwnTokenError> {
         let claims = match self.verify(token).await {
             Ok(claims) => claims,
             Err(SidError::AuthenticationFailed(_)) => return Err(OwnTokenError::Unauthenticated),
             Err(e) => return Err(OwnTokenError::Storage(e)),
         };
-        if claims.credential_kind != Some(IssuedCredential::Client)
-            || claims.cnf.is_some()
-            || claims.pid.is_some()
-        {
+        if claims.credential_kind != Some(kind) || claims.cnf.is_some() || claims.pid.is_some() {
             return Err(OwnTokenError::Unauthenticated);
         }
         Ok(claims)

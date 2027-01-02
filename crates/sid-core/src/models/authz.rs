@@ -158,6 +158,16 @@ pub const INVITE_REVOKE: &str = "enrollment.invite.revoke";
 /// Every invite action.
 pub const INVITE_ACTIONS: [&str; 3] = [INVITE_CREATE, INVITE_READ, INVITE_REVOKE];
 
+/// Reading what a user accepted, with the application's own data, by the
+/// token of that user's sign-in to it. A scope of the enrollment API only: no
+/// role grants it and it is no invite action.
+pub const ACCEPTANCE_READ: &str = "enrollment.acceptance.read";
+
+/// Every scope of the enrollment API: a service's invite actions, and the
+/// read an application makes with a user's sign-in.
+pub const ENROLLMENT_API_SCOPES: [&str; 4] =
+    [INVITE_CREATE, INVITE_READ, INVITE_REVOKE, ACCEPTANCE_READ];
+
 /// Whether `action` is an invite action: held by a machine user only, since
 /// only such a caller can exercise it. Held on the enrollment API it manages
 /// invites; held on an application it acts for that application, whose users'

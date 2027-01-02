@@ -368,6 +368,7 @@ fn completion(
         disclosure: None,
         repeat_only: false,
         held_from: None,
+        invitation: None,
     }
 }
 

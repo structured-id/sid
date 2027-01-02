@@ -404,6 +404,7 @@ pub async fn export(store: Store<'_>, rules: &dyn SnapshotRules) -> Result<Snaps
         snapshot.invites.extend(batch);
     }
     snapshot.received_invitations = backend.export_received_invitations().await?;
+    snapshot.invitation_results = backend.export_invitation_results().await?;
     snapshot.access_requests = backend.export_access_requests().await?;
     snapshot.reset_sessions = backend.export_reset_sessions().await?;
     // The policies a sign-in or a registration is admitted under.

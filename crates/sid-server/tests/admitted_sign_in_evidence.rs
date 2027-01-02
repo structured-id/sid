@@ -46,6 +46,7 @@ async fn repeats_record_no_further_sign_in() {
         disclosure: None,
         repeat_only: false,
         held_from: None,
+        invitation: None,
     };
     let assignment = common::federated_assignment(svc.storage.as_ref(), profile.id).await;
 

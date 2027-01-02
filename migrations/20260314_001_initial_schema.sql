@@ -1308,6 +1308,9 @@ CREATE TABLE sessions (
     issued_sub uuid,
     external_sign_in text,
     own_use integer,
+    -- The invite this sign-in is about; only accepted_invitations says
+    -- whether an application's user accepted it.
+    invitation uuid,
     CONSTRAINT sessions_own_use CHECK (((own_use IS NULL) OR ((own_use >= 0) AND (client_id IS NOT NULL)))),
     CONSTRAINT sessions_external_sign_in CHECK ((external_sign_in = ANY (ARRAY['upstream'::text, 'federated'::text]))),
     CONSTRAINT sessions_issued_subject CHECK ((((issuer_id IS NULL) AND (issued_sub IS NULL)) OR ((issuer_id IS NOT NULL) AND (issued_sub IS NOT NULL) AND (client_id IS NOT NULL)))),
@@ -1676,6 +1679,10 @@ CREATE TABLE invites (
     -- Who invites and to what, as the inviting application words it.
     display_inviter text,
     display_destination text,
+    -- What the application attached for itself, returned only with an
+    -- acceptance; dropped when no acceptance can return it any more.
+    application_payload bytea,
+    CONSTRAINT invites_application_payload CHECK ((octet_length(application_payload) <= 4096)),
     CONSTRAINT invites_addressee CHECK ((addressee IN ('mailbox', 'local_holder', 'federated_holder'))),
     CONSTRAINT invites_addressed_mailbox CHECK (((addressee IS NOT DISTINCT FROM 'federated_holder') OR ((addressee IS NOT DISTINCT FROM 'mailbox') = (addressee_mailbox IS NOT NULL)))),
     CONSTRAINT invites_whole_display CHECK (((display_inviter IS NULL) = (display_destination IS NULL))),
@@ -1791,6 +1798,8 @@ CREATE TABLE authorization_codes (
     invitation_confirmation bytea,
     external_sign_in text,
     own_use integer,
+    -- The invite redeeming the code accepts, if it is for one.
+    invitation uuid,
     CONSTRAINT authorization_codes_own_use CHECK ((own_use >= 0)),
     CONSTRAINT authorization_codes_issuer_site CHECK (((issuer_site_certificate IS NULL) = (issuer_site_chain IS NULL))),
     CONSTRAINT authorization_codes_external_sign_in CHECK ((external_sign_in = ANY (ARRAY['upstream'::text, 'federated'::text]))),
@@ -1820,6 +1829,9 @@ CREATE TABLE authorization_operations (
     site_request jsonb,
     held_disclosure bytea,
     requested_invitation bytea,
+    -- The invite of this installation the request named, when it is for the
+    -- Profile signing in.
+    invitation uuid,
     session_id uuid NOT NULL,
     profile_id uuid NOT NULL,
     status text NOT NULL,
@@ -1921,6 +1933,17 @@ CREATE TABLE received_invitations (
     CONSTRAINT received_invitations_pkey PRIMARY KEY (profile_id, invite_id),
     CONSTRAINT received_invitations_invite_id_fkey FOREIGN KEY (invite_id) REFERENCES invites(id) ON DELETE CASCADE,
     CONSTRAINT received_invitations_profile_id_fkey FOREIGN KEY (profile_id) REFERENCES profiles(id) ON DELETE CASCADE
+);
+
+-- The invites Profiles accepted in a completed sign-in to the application
+-- each invite is for.
+CREATE TABLE accepted_invitations (
+    invite_id uuid NOT NULL,
+    profile_id uuid NOT NULL,
+    accepted_at timestamp with time zone NOT NULL,
+    CONSTRAINT accepted_invitations_pkey PRIMARY KEY (invite_id, profile_id),
+    CONSTRAINT accepted_invitations_invite_id_fkey FOREIGN KEY (invite_id) REFERENCES invites(id) ON DELETE CASCADE,
+    CONSTRAINT accepted_invitations_profile_id_fkey FOREIGN KEY (profile_id) REFERENCES profiles(id) ON DELETE CASCADE
 );
 
 CREATE TABLE oauth2_clients (
@@ -2266,6 +2289,8 @@ CREATE INDEX idx_invite_redemptions_order ON invite_redemptions USING btree (inv
 CREATE INDEX idx_invite_redemptions_profile ON invite_redemptions USING btree (profile_id);
 
 CREATE INDEX idx_received_invitations_invite ON received_invitations USING btree (invite_id);
+
+CREATE INDEX idx_accepted_invitations_profile ON accepted_invitations USING btree (profile_id);
 
 CREATE INDEX idx_invites_active ON invites USING btree (active, created_at DESC);
 

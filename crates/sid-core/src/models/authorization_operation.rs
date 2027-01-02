@@ -250,6 +250,11 @@ pub struct AuthorizationOperation {
     /// to this Profile; an operation awaiting a presentation keeps it only
     /// once nothing of it is left to decide.
     pub requested_invitation: Option<super::RequestedInvitation>,
+    /// The invite of this installation the request named for the client's
+    /// application, when it is for this Profile; kept as
+    /// `requested_invitation` is. A client has one of the two at most: a
+    /// federation site's request names its own.
+    pub invitation: Option<super::InviteId>,
     /// The IdP session that authenticated the review; only it reads and
     /// decides the operation.
     pub session_id: SessionId,

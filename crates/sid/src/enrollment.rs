@@ -8,13 +8,15 @@ use std::sync::Arc;
 
 use prost::Message;
 use sid_authn::caller::{Caller, CallerError};
+use sid_authn::delegated_auth::DelegatedGrant;
 use sid_authn::operation::{CommandError, Effect, KeyedCommand, OperationError};
 use sid_core::Error as SidError;
 use sid_core::models::{
-    AuditEntry, BoundPage, EnrollmentMode, EnrollmentPolicy, Invite, InviteAddressee,
-    InviteCreator, InviteDisplay, InviteFilter, InviteId, InviteStatus, MAX_INVITE_LABEL,
-    MachineUserId, MutationContext, NewWork, OperationContext, PagePurpose, PrincipalType,
-    ProfileId, SecurityPolicy, generate_invite_code, is_full_domain, validate_corporate_login,
+    ApplicationPayload, AuditEntry, BoundPage, EnrollmentMode, EnrollmentPolicy, Invite,
+    InviteAddressee, InviteCreator, InviteDisplay, InviteFilter, InviteId, InviteStatus,
+    MAX_APPLICATION_PAYLOAD, MAX_INVITE_LABEL, MachineUserId, MutationContext, NewWork,
+    OperationContext, PagePurpose, PrincipalType, ProfileId, SecurityPolicy, generate_invite_code,
+    is_full_domain, validate_corporate_login,
 };
 use sid_plugin::storage::StorageBackend;
 use sid_proto::keyed::admin::enrollment_service as keyed;
@@ -121,6 +123,10 @@ pub enum EnrollmentError {
     InvalidField { field: &'static str, reason: String },
     #[error("invite {0} not found")]
     InviteNotFound(InviteId),
+    /// The sign-in accepted no invitation, or its result is no longer given
+    /// back: the same answer for every cause.
+    #[error("this sign-in accepted no invitation")]
+    NothingAccepted,
     /// The named part of the installation the delivery needs is not set up.
     #[error("{0} is not configured")]
     NotConfigured(&'static str),
@@ -206,6 +212,30 @@ impl Inviter {
             Self::Machine(id) => KeyedCommand::of::<M>(format!("machine:{id}"), context, req),
         }
     }
+}
+
+/// The data `req` attaches for its application, checked before anything is
+/// created: only an application can read it back, and it is bounded.
+fn application_payload(
+    req: &v1::CreateInviteRequest,
+) -> Result<Option<ApplicationPayload>, EnrollmentError> {
+    let Some(bytes) = &req.application_payload else {
+        return Ok(None);
+    };
+    if req.application_id.is_none() {
+        return Err(invalid_field(
+            "application_payload",
+            "only an invite to an application carries its data",
+        ));
+    }
+    ApplicationPayload::new(bytes.clone())
+        .map(Some)
+        .ok_or_else(|| {
+            invalid_field(
+                "application_payload",
+                format!("longer than {MAX_APPLICATION_PAYLOAD} bytes"),
+            )
+        })
 }
 
 /// An invite expiry: a valid timestamp in the future, never replaced by
@@ -488,6 +518,7 @@ impl Enrollment {
         operation: OperationContext,
         req: v1::CreateInviteRequest,
     ) -> Result<v1::Invite, EnrollmentError> {
+        let payload = application_payload(&req)?;
         let command = inviter.command::<keyed::CreateInvite>(operation, &req);
         let mut created = command
             .execute(&*self.storage, || async {
@@ -526,9 +557,18 @@ impl Enrollment {
                         ctx = ctx.with_work(delivery);
                     }
                 }
-                self.storage
-                    .create_invites(std::slice::from_ref(&invite), ctx)
-                    .await?;
+                match &payload {
+                    Some(payload) => {
+                        self.storage
+                            .create_invite_with_payload(&invite, payload, ctx)
+                            .await?;
+                    }
+                    None => {
+                        self.storage
+                            .create_invites(std::slice::from_ref(&invite), ctx)
+                            .await?;
+                    }
+                }
                 info!("Created invite {}", invite.id);
                 Ok(response)
             })
@@ -537,6 +577,30 @@ impl Enrollment {
         self.link_created(std::slice::from_mut(&mut created))
             .await?;
         Ok(created)
+    }
+
+    /// What the user of `grant` accepted in the sign-in it comes from, with
+    /// the data the application attached, as that application knows the user.
+    pub async fn accepted_invitation(
+        &self,
+        grant: &DelegatedGrant,
+    ) -> Result<v1::AcceptedInvitation, EnrollmentError> {
+        let invitation = self
+            .storage
+            .get_session(grant.session)
+            .await?
+            .and_then(|session| session.invitation)
+            .ok_or(EnrollmentError::NothingAccepted)?;
+        let (accepted, payload) = self
+            .storage
+            .accepted_invitation(grant.profile, invitation)
+            .await?
+            .ok_or(EnrollmentError::NothingAccepted)?;
+        Ok(v1::AcceptedInvitation {
+            invite_id: Some(accepted.invite_id.into()),
+            subject: grant.subject.clone(),
+            application_payload: payload.map(ApplicationPayload::into_bytes),
+        })
     }
 
     /// Whether this installation is enrolled as a site of the federation: by

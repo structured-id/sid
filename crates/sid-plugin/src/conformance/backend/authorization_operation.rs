@@ -77,6 +77,8 @@ async fn awaiting_for(
             invitation: Uuid::now_v7(),
             request: [6; 32],
         }),
+        // And one of this installation, kept apart from it.
+        invitation: Some(sid_core::models::InviteId::generate()),
         session_id: session.id,
         profile_id: profile.id,
         status: AuthorizationStatus::AwaitingConsent,
@@ -151,6 +153,7 @@ fn code(operation: &AuthorizationOperation, session: &Session) -> AuthorizationC
         issuer_site: None,
         invitation_confirmation: None,
         own_use: None,
+        invitation: None,
     }
 }
 
@@ -179,6 +182,7 @@ pub async fn test_authorization_operation_roundtrip(backend: &dyn StorageBackend
     assert_eq!(stored.site_request, operation.site_request);
     assert_eq!(stored.held_disclosure, operation.held_disclosure);
     assert_eq!(stored.requested_invitation, operation.requested_invitation);
+    assert_eq!(stored.invitation, operation.invitation);
     assert_eq!(stored.session_id, operation.session_id);
     assert_eq!(stored.profile_id, operation.profile_id);
     assert_eq!(stored.status, AuthorizationStatus::AwaitingConsent);

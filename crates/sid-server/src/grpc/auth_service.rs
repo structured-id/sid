@@ -624,6 +624,7 @@ impl AuthServiceImpl {
                 &SecurityPolicy::ce_default(),
             )),
             installation_url: issuer.clone(),
+            keys: key_manager.clone(),
         });
         let registration = sid::registration::Registration::new(
             storage.clone(),

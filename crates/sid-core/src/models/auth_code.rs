@@ -8,7 +8,7 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
-use super::invite::InvitationConfirmation;
+use super::invite::{InvitationConfirmation, InviteId};
 use super::own_use::OwnUse;
 use super::site_enrollment::SiteEnrollment;
 use super::{GrantAuthentication, ProfileId, ResourceId, SessionId};
@@ -102,6 +102,11 @@ pub struct AuthorizationCode<O = ProfileId> {
     /// What the session this code redeems into may read as own use of the
     /// organization's application; none where the holder's consent decides.
     pub own_use: Option<OwnUse>,
+
+    /// The invite of this installation its redemption accepts for the user:
+    /// one for the client's application, of which the user was established to
+    /// be the addressee. None for any other authorization.
+    pub invitation: Option<InviteId>,
 }
 
 /// Outcome of redeeming an authorization code in storage.
@@ -167,6 +172,11 @@ impl<O> ExchangedCode<O> {
     /// What the authorization covered as own use, if it did.
     pub fn own_use(&self) -> Option<OwnUse> {
         self.inner.own_use
+    }
+
+    /// The invite redeeming this code accepts, if any.
+    pub fn invitation(&self) -> Option<InviteId> {
+        self.inner.invitation
     }
 
     /// The holder's proof made for this code's sign-in, if one was.

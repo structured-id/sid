@@ -455,6 +455,9 @@ pub struct Resolved {
     /// The kept snapshot an answer by reference was resolved against
     /// ([`Admitted::held_from`]), which the session's commit holds to.
     pub held_from: Option<AdmittedDisclosure>,
+    /// The invite confirmed to be this holder's ([`Admitted::invitation`]),
+    /// which the session keeps.
+    pub invitation: Option<InviteId>,
 }
 
 /// The Profile the entry `returned` through `connection` signs in at the
@@ -507,6 +510,7 @@ pub async fn resolve(
                     disclosure: None,
                     declined: Vec::new(),
                     held_from: None,
+                    invitation: None,
                 });
             }
         }
@@ -534,6 +538,7 @@ pub async fn resolve(
         disclosure,
         declined: admitted.declined,
         held_from: admitted.held_from,
+        invitation: admitted.invitation,
     })
 }
 
@@ -576,6 +581,9 @@ pub struct Admitted {
     /// The kept snapshot an answer by reference was resolved against, which
     /// the session's commit holds to; none for an answer carried inline.
     pub held_from: Option<AdmittedDisclosure>,
+    /// The invite the entry named, once the identity's own authority
+    /// confirmed that it was delivered to this holder.
+    pub invitation: Option<InviteId>,
 }
 
 impl Admitted {
@@ -859,6 +867,27 @@ pub async fn admit(
     // identity alone included, holds to the origin the record was admitted
     // from.
     let by_reference = disclosure.as_ref().is_some_and(|d| d.reuse.is_some());
+    // Also for an identity recorded before: it registers nothing, and may
+    // still accept the invitation.
+    let invite = match returned.invitation {
+        Some(invitation) => {
+            confirmed_invite(
+                storage,
+                identities,
+                connection,
+                (subject, accepted.source),
+                invitation,
+                &settings.status_policy,
+                at,
+            )
+            .await?
+        }
+        None => None,
+    };
+    let invitation = match &invite {
+        Some(PresentedInvite::ConfirmedHolder(id)) => Some(*id),
+        _ => None,
+    };
     let record = if by_reference {
         existing_record(storage, subject)
             .await
@@ -869,21 +898,6 @@ pub async fn admit(
             .map_err(record_refusal)?
     } else {
         let creation = if returned.registration_enabled {
-            let invite = match returned.invitation {
-                Some(invitation) => {
-                    confirmed_invite(
-                        storage,
-                        identities,
-                        connection,
-                        (subject, accepted.source),
-                        invitation,
-                        &settings.status_policy,
-                        at,
-                    )
-                    .await?
-                }
-                None => None,
-            };
             Creation::SelfRegistration(EnrollmentGate {
                 email: verified_email(&disclosed, &attested).map(str::to_owned),
                 invite,
@@ -911,6 +925,7 @@ pub async fn admit(
         held,
         asked: returned.claims.to_vec(),
         use_scope: returned.use_scope,
+        invitation,
     };
     // A presentation contradicting what this identity's earlier entries
     // proved for the same revision signs nothing in; one that only repeats

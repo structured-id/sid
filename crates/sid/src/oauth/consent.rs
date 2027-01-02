@@ -700,20 +700,26 @@ impl OAuth {
         })
     }
 
-    /// What confirming the invitation the site of `operation` named takes of
-    /// its holder now.
+    /// What the invitation of `operation` takes of its holder now: confirming
+    /// the one its site named, or accepting the one of this installation its
+    /// application named.
     async fn operation_link(
         &self,
         issuer: &OidcIssuer,
         client: &OAuth2Client,
         operation: &AuthorizationOperation,
     ) -> InvitationLink {
-        match &operation.requested_invitation {
-            None => InvitationLink::NotDelivered,
-            Some(requested) => {
-                self.invitation_link((client, issuer), operation.profile_id, requested)
+        let holder = operation.profile_id;
+        match (&operation.requested_invitation, operation.invitation) {
+            (Some(requested), _) => {
+                self.invitation_link((client, issuer), holder, requested)
                     .await
             }
+            (None, Some(id)) => {
+                Box::pin(self.kept_invite_link((client, issuer), holder, operation.resource_id, id))
+                    .await
+            }
+            (None, None) => InvitationLink::NotDelivered,
         }
     }
 

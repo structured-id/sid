@@ -269,6 +269,53 @@ async fn policy_tracks_source(tx: &mut sqlx::PgConnection) -> SidResult<bool> {
     ))
 }
 
+/// Insert `invite` in `tx` with what its application attached, if anything;
+/// an existing id or code is a `Conflict`.
+async fn insert_invite(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    invite: &Invite,
+    payload: Option<&sid_core::models::ApplicationPayload>,
+) -> SidResult<()> {
+    let count = |what: &str, n: u32| {
+        i32::try_from(n).map_err(|e| SidError::Validation(format!("invite {what}: {e}")))
+    };
+    let metadata = serde_json::to_value(&invite.metadata)
+        .map_err(|e| SidError::Validation(format!("invite metadata: {e}")))?;
+    let (by_profile, by_machine) = match invite.created_by {
+        sid_core::models::InviteCreator::Profile(id) => (Some(id), None),
+        sid_core::models::InviteCreator::MachineUser(id) => (None, Some(id)),
+    };
+    sqlx::query(
+        "INSERT INTO invites (id, code, created_by, created_by_machine, created_by_name, metadata, max_uses, use_count, expires_at, active, page_url, application_id, created_at, page_registration, receiver_organization, receiver_site, addressee, addressee_mailbox, display_inviter, display_destination, application_payload)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)",
+    )
+    .bind(invite.id)
+    .bind(&invite.code)
+    .bind(by_profile)
+    .bind(by_machine)
+    .bind(&invite.created_by_name)
+    .bind(metadata)
+    .bind(count("max uses", invite.max_uses)?)
+    .bind(count("use count", invite.use_count)?)
+    .bind(invite.expires_at.pg())
+    .bind(invite.active)
+    .bind(invite.page.as_ref().map(|p| p.url.as_str()))
+    .bind(invite.page.as_ref().and_then(|p| p.application()))
+    .bind(invite.created_at.pg())
+    .bind(invite.page.as_ref().and_then(|p| p.registration()))
+    .bind(invite.receiver.map(|r| r.columns().0))
+    .bind(invite.receiver.map(|r| r.columns().1))
+    .bind(invite.addressee.as_ref().map(|a| a.kind()))
+    .bind(invite.addressee.as_ref().and_then(|a| a.sealed_mailbox()))
+    .bind(invite.display.as_ref().map(|d| &d.inviter_name))
+    .bind(invite.display.as_ref().map(|d| &d.destination_name))
+    .bind(payload.map(|p| p.as_bytes()))
+    .execute(&mut **tx)
+    .await
+    .map_err(|e| insert_error("invite", e))?;
+    Ok(())
+}
+
 /// Revoke the active consents of `profile_id` in `tx` and return how many.
 /// A revoked consent shares nothing: its claim grants end with it.
 async fn revoke_consents_in(tx: &mut sqlx::PgConnection, profile_id: ProfileId) -> SidResult<u64> {
@@ -3120,6 +3167,9 @@ impl GrantStore for PostgresBackend {
 
         session::write(&mut tx, session).await?;
         refresh_token::insert(&mut tx, refresh_token).await?;
+        if let Some(invite) = session.invitation {
+            accepted_invitation::accept(&mut tx, session.profile_id, invite).await?;
+        }
 
         Self::audit_in_tx(&mut tx, &format!("profile:{}", session.profile_id), audit).await?;
         tx.commit()
@@ -10696,53 +10746,74 @@ impl StorageBackend for PostgresBackend {
         let Some(first) = invites.first() else {
             return Ok(());
         };
-        let count = |what: &str, n: u32| {
-            i32::try_from(n).map_err(|e| SidError::Validation(format!("invite {what}: {e}")))
-        };
         let mut tx = self
             .pool
             .begin()
             .await
             .map_err(|e| SidError::Storage(e.to_string()))?;
         for invite in invites {
-            let metadata = serde_json::to_value(&invite.metadata)
-                .map_err(|e| SidError::Validation(format!("invite metadata: {e}")))?;
-            let (by_profile, by_machine) = match invite.created_by {
-                sid_core::models::InviteCreator::Profile(id) => (Some(id), None),
-                sid_core::models::InviteCreator::MachineUser(id) => (None, Some(id)),
-            };
-            sqlx::query(
-                "INSERT INTO invites (id, code, created_by, created_by_machine, created_by_name, metadata, max_uses, use_count, expires_at, active, page_url, application_id, created_at, page_registration, receiver_organization, receiver_site, addressee, addressee_mailbox, display_inviter, display_destination)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)",
-            ).bind(invite.id)
-            .bind(&invite.code)
-            .bind(by_profile)
-            .bind(by_machine)
-            .bind(&invite.created_by_name)
-            .bind(metadata)
-            .bind(count("max uses", invite.max_uses)?)
-            .bind(count("use count", invite.use_count)?)
-            .bind(invite.expires_at.pg())
-            .bind(invite.active)
-            .bind(invite.page.as_ref().map(|p| p.url.as_str()))
-            .bind(invite.page.as_ref().and_then(|p| p.application()))
-            .bind(invite.created_at.pg())
-            .bind(invite.page.as_ref().and_then(|p| p.registration()))
-            .bind(invite.receiver.map(|r| r.columns().0))
-            .bind(invite.receiver.map(|r| r.columns().1))
-            .bind(invite.addressee.as_ref().map(|a| a.kind()))
-            .bind(invite.addressee.as_ref().and_then(|a| a.sealed_mailbox()))
-            .bind(invite.display.as_ref().map(|d| &d.inviter_name))
-            .bind(invite.display.as_ref().map(|d| &d.destination_name))
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| insert_error("invite", e))?;
+            insert_invite(&mut tx, invite, None).await?;
         }
         Self::audit_in_tx(&mut tx, &format!("invite:{}", first.id), audit).await?;
         tx.commit()
             .await
             .map_err(|e| SidError::Storage(e.to_string()))?;
         Ok(())
+    }
+
+    async fn create_invite_with_payload(
+        &self,
+        invite: &Invite,
+        payload: &sid_core::models::ApplicationPayload,
+        ctx: MutationContext,
+    ) -> SidResult<()> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| SidError::Storage(e.to_string()))?;
+        insert_invite(&mut tx, invite, Some(payload)).await?;
+        Self::audit_in_tx(&mut tx, &format!("invite:{}", invite.id), ctx).await?;
+        tx.commit()
+            .await
+            .map_err(|e| SidError::Storage(e.to_string()))
+    }
+
+    async fn invitation_standing(
+        &self,
+        profile: ProfileId,
+        id: InviteId,
+    ) -> SidResult<sid_core::models::InvitationStanding> {
+        self.standing_of_invitation(profile, id).await
+    }
+
+    async fn accepted_invitation(
+        &self,
+        profile: ProfileId,
+        id: InviteId,
+    ) -> SidResult<
+        Option<(
+            sid_core::models::AcceptedInvitation,
+            Option<sid_core::models::ApplicationPayload>,
+        )>,
+    > {
+        self.read_accepted_invitation(profile, id).await
+    }
+
+    async fn export_invitation_results(&self) -> SidResult<sid_core::models::InvitationResults> {
+        self.all_invitation_results().await
+    }
+
+    async fn import_accepted_invitation(
+        &self,
+        accepted: &sid_core::models::AcceptedInvitation,
+        ctx: MutationContext,
+    ) -> SidResult<bool> {
+        self.store_accepted_invitation(accepted, ctx).await
+    }
+
+    async fn purge_invitation_results(&self, now: Timestamp) -> SidResult<u64> {
+        self.drop_ended_invitation_results(now).await
     }
 
     async fn get_invite(&self, id: InviteId) -> SidResult<Option<Invite>> {
@@ -11856,6 +11927,7 @@ impl AccessRequestRow {
     }
 }
 
+mod accepted_invitation;
 mod application;
 mod assignment_set;
 mod audit_retention;

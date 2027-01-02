@@ -41,6 +41,11 @@ pub(crate) struct ServedIssuer {
     pub(crate) issuer: OidcIssuer,
     pub(crate) userinfo: ProtectedResource,
     pub(crate) profile: Profile,
+    pub(crate) issuers: Arc<IssuerRegistry>,
+    pub(crate) jwt: Arc<sid_authn::jwt::JwtService>,
+    pub(crate) revocation: Arc<RevocationCache>,
+    /// The holder's browser: its `Cookie` header after the sign-in.
+    pub(crate) cookie: String,
     /// The base of the issuer's HTTP endpoints.
     base: String,
     /// The bearer of the holder's sign-in session, which authorizes grants.
@@ -135,19 +140,27 @@ pub(crate) async fn serve(
     let project = Arc::new(ProjectServiceImpl::new(
         storage.clone(),
         jwt.shared_verifier(),
-        revocation,
+        revocation.clone(),
         issuer.clone(),
-        issuers,
+        issuers.clone(),
         None,
     ));
-    let provider = OidcProviderServiceImpl::new(auth.clone(), project, Arc::new(None::<url::Url>));
+    let page = url::Url::parse(&format!("{}/sign-in", common::SIGN_IN_ORIGIN)).unwrap();
+    let provider = OidcProviderServiceImpl::new(auth.clone(), project, Arc::new(Some(page)));
     let base = over_http(tonic::service::Routes::new(OidcProviderServiceServer::new(
         provider,
     )))
     .await;
 
     // The holder's sign-in session: the parent of every grant made below.
-    let session = common::authenticated_session(&profile, sid_core::models::AuthLevel::Basic, 0);
+    let mut session =
+        common::authenticated_session(&profile, sid_core::models::AuthLevel::Basic, 0);
+    let secret = sid_authn::browser_session::BrowserSecret::generate();
+    session.browser_csrf = Some(sid_authn::browser_session::BrowserCsrf::generate());
+    let browser = sid_authn::browser_session::BrowserCookie::for_issuer(&issuer.handle);
+    session.browser_secret_hash = Some(browser.session_hash(&secret));
+    let set = browser.set(&secret, 3600);
+    let cookie = set.split(';').next().unwrap().to_owned();
     storage
         .create_session(&session, AuditEntry::system("test", "session").into())
         .await
@@ -159,6 +172,10 @@ pub(crate) async fn serve(
         storage,
         auth,
         base: format!("{base}/i/{}", issuer.handle),
+        issuers,
+        jwt,
+        revocation,
+        cookie,
         issuer,
         userinfo,
         profile,
@@ -167,7 +184,7 @@ pub(crate) async fn serve(
 }
 
 /// `routes` behind the transcoder a server embeds; returns the base URL.
-async fn over_http(routes: tonic::service::Routes) -> String {
+pub(crate) async fn over_http(routes: tonic::service::Routes) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr: SocketAddr = listener.local_addr().unwrap();
     let proxy = sid_server::serve::http_transcoder(Some("127.0.0.1:0"), None, None)
@@ -188,8 +205,10 @@ async fn over_http(routes: tonic::service::Routes) -> String {
     format!("http://{addr}")
 }
 
-fn http() -> reqwest::Client {
+/// An HTTP client that shows redirects instead of following them.
+pub(crate) fn http() -> reqwest::Client {
     common::crypto::with_tls(sid_plugin::client_builder)
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .unwrap()
 }
@@ -213,6 +232,42 @@ impl ServedIssuer {
             .send()
             .await
             .unwrap()
+    }
+
+    /// Where the holder's browser is sent by the relying party's
+    /// authorization request for `scope` with the `extra` parameters.
+    pub(crate) async fn browse(&self, scope: &str, extra: &[(&str, &str)]) -> url::Url {
+        let mut asked = url::Url::parse(&self.issuer.canonical_url).unwrap();
+        asked.set_path(&format!("{}/oauth2/authorize", asked.path()));
+        asked
+            .query_pairs_mut()
+            .extend_pairs([
+                ("response_type", "code"),
+                ("client_id", CLIENT),
+                ("redirect_uri", REDIRECT_URI),
+                ("scope", scope),
+                ("state", "test-state"),
+                ("nonce", "test-nonce"),
+                ("code_challenge", CODE_CHALLENGE),
+                ("code_challenge_method", "S256"),
+            ])
+            .extend_pairs(extra);
+        self.follow(asked.as_str()).await
+    }
+
+    /// Where the holder's browser is sent from `url` of the issuer.
+    pub(crate) async fn follow(&self, url: &str) -> url::Url {
+        let served = url
+            .strip_prefix(&self.issuer.canonical_url)
+            .expect("a URL of the issuer");
+        let answered = http()
+            .get(format!("{}{served}", self.base))
+            .header("cookie", &self.cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(answered.status(), 303, "{:?}", answered.headers());
+        url::Url::parse(answered.headers()["location"].to_str().unwrap()).unwrap()
     }
 
     /// The answer to the relying party asking for `scope` with the holder's

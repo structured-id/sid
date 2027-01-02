@@ -4,6 +4,7 @@
 //! decision, and one `unauthenticated` for every failed check.
 
 use sid_authn::connector_auth::{self, ConnectorCaller};
+use sid_authn::delegated_auth::{self, DelegatedGrant};
 use sid_authn::machine_auth::{self, MachineCaller};
 use sid_authn::resource_token::{OwnTokenError, ResourceTokenVerifier};
 use sid_authn::revocation_cache::RevocationCache;
@@ -55,6 +56,24 @@ pub async fn authenticate_service<T>(
         return Ok(service.clone());
     }
     service_auth::authenticate_service(bearer_token(request)?, storage, tokens, revocation)
+        .await
+        .or_status()
+}
+
+/// The user's grant to an application `request`'s bearer token stands for at
+/// the API `tokens` verifies; one the access guard already authenticated for
+/// this request is taken as it authenticated it.
+#[allow(clippy::result_large_err)]
+pub async fn authenticate_delegated<T>(
+    request: &Request<T>,
+    storage: &dyn StorageBackend,
+    tokens: &ResourceTokenVerifier,
+    revocation: &RevocationCache,
+) -> Result<DelegatedGrant, Status> {
+    if let Some(grant) = super::access::delegated_grant(request.extensions()) {
+        return Ok(grant.clone());
+    }
+    delegated_auth::authenticate_delegated(bearer_token(request)?, storage, tokens, revocation)
         .await
         .or_status()
 }

@@ -7631,6 +7631,46 @@ impl StorageBackend for MockStorage {
     async fn purge_ended_received_invitations(&self) -> SidResult<u64> {
         unimplemented!("received invitations are tested against the real backends")
     }
+    async fn create_invite_with_payload(
+        &self,
+        _: &sid_core::models::Invite,
+        _: &sid_core::models::ApplicationPayload,
+        _: MutationContext,
+    ) -> SidResult<()> {
+        unimplemented!("accepted invitations are tested against the real backends")
+    }
+    async fn invitation_standing(
+        &self,
+        _: ProfileId,
+        _: sid_core::models::InviteId,
+    ) -> SidResult<sid_core::models::InvitationStanding> {
+        unimplemented!("accepted invitations are tested against the real backends")
+    }
+    async fn accepted_invitation(
+        &self,
+        _: ProfileId,
+        _: sid_core::models::InviteId,
+    ) -> SidResult<
+        Option<(
+            sid_core::models::AcceptedInvitation,
+            Option<sid_core::models::ApplicationPayload>,
+        )>,
+    > {
+        unimplemented!("accepted invitations are tested against the real backends")
+    }
+    async fn export_invitation_results(&self) -> SidResult<sid_core::models::InvitationResults> {
+        unimplemented!("instance transfer is tested against the real backends")
+    }
+    async fn import_accepted_invitation(
+        &self,
+        _: &sid_core::models::AcceptedInvitation,
+        _: MutationContext,
+    ) -> SidResult<bool> {
+        unimplemented!("instance transfer is tested against the real backends")
+    }
+    async fn purge_invitation_results(&self, _: jiff::Timestamp) -> SidResult<u64> {
+        unimplemented!("accepted invitations are tested against the real backends")
+    }
     async fn import_invite_redemption(
         &self,
         _: sid_core::models::InviteId,

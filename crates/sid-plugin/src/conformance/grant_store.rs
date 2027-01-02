@@ -186,6 +186,8 @@ async fn code<H: GrantHarness>(
             br#"{"payload":"e30","signatures":[]}"#.to_vec(),
         )),
         own_use: Some(crate::conformance::own_use()),
+        // Only a store that keeps invites takes one: see the storage contract.
+        invitation: None,
     }
 }
 

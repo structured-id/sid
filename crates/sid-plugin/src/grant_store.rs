@@ -260,6 +260,12 @@ pub trait GrantStore: Send + Sync {
     /// it to `session`, and store `session` and `refresh_token`. Of any number
     /// of concurrent redemptions exactly one gets `Redeemed`; the others get
     /// `AlreadyRedeemed` with the first redemption's session and store nothing.
+    ///
+    /// When `session` names an invitation, the same transaction records its
+    /// acceptance by the session's holder, once, if the invite still admits
+    /// it (`Invite::admits_acceptance`); otherwise the redemption stands and
+    /// no acceptance is recorded. A store that keeps no invites refuses such
+    /// a session.
     async fn redeem_auth_code(
         &self,
         code_hash: &[u8],

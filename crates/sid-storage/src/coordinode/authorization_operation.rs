@@ -30,7 +30,7 @@ const FIELDS: &str = "o.id AS id, o.issuer_id AS issuer_id, o.client_id AS clien
     o.nonce AS nonce, o.resource_id AS resource_id, o.scopes AS scopes,
     o.acr_values AS acr_values, o.claim_requests AS claim_requests,
     o.site_request AS site_request, o.held_disclosure AS held_disclosure,
-    o.requested_invitation AS requested_invitation,
+    o.requested_invitation AS requested_invitation, o.invitation AS invitation,
     o.session_id AS session_id, o.profile_id AS profile_id, o.status AS status,
     o.revision AS revision, o.decision AS decision,
     o.created_at AS created_at, o.expires_at AS expires_at, o.decided_at AS decided_at";
@@ -85,6 +85,7 @@ fn operation_of(row: &Row) -> SidResult<AuthorizationOperation> {
         requested_invitation: super::get_opt_bytes(row, "requested_invitation")?
             .map(|stored| sid_core::models::RequestedInvitation::from_stored(&stored))
             .transpose()?,
+        invitation: super::get_opt_id(row, "invitation")?,
         session_id: get_id(row, "session_id")?,
         profile_id: sid_core::models::ProfileId::from_slice(&profile)
             .map_err(|e| SidError::Storage(format!("profile_id: {e}")))?,
@@ -191,7 +192,8 @@ impl AuthorizationOperationStore for CoordinodeBackend {
                     resource_id: $resource_id, scopes: $scopes, acr_values: $acr_values,
                     claim_requests: $claim_requests, site_request: $site_request,
                     held_disclosure: $held_disclosure,
-                    requested_invitation: $requested_invitation, session_id: $session_id,
+                    requested_invitation: $requested_invitation,
+                    invitation: $invitation, session_id: $session_id,
                     profile_id: $profile_id, status: $status, revision: $revision,
                     decision: $decision, created_at: $created_at,
                     expires_at: $expires_at, decided_at: $decided_at})",
@@ -237,6 +239,10 @@ impl AuthorizationOperationStore for CoordinodeBackend {
                         "requested_invitation",
                         o.requested_invitation
                             .map_or(Value::Null, |named| Value::Binary(named.stored())),
+                    )
+                    .with(
+                        "invitation",
+                        super::opt_uuid(o.invitation.as_ref().map(|i| i.as_uuid())),
                     )
                     .with("session_id", uuid(o.session_id.as_uuid()))
                     .with("profile_id", profile_value(o.profile_id))

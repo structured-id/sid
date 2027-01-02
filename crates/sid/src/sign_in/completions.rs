@@ -63,6 +63,10 @@ pub struct AdmittedCompletion<'a> {
     /// replaced or lost before the commit stores no session. None for an
     /// answer carried inline and for the organization's own Profile.
     pub held_from: Option<&'a sid_core::models::admitted_disclosure::AdmittedDisclosure>,
+    /// The invite the user's authority confirmed to be theirs in this return:
+    /// the session keeps it, so that the application it leads to can have it
+    /// accepted. None for the organization's own Profile.
+    pub invitation: Option<sid_core::models::InviteId>,
 }
 
 impl AdmittedCompletion<'_> {
@@ -395,7 +399,9 @@ impl SignIn {
             e => e,
         };
         let admitted = match evaluated {
-            Evaluated::Admitted(_, admitted) => held(admitted)?,
+            Evaluated::Admitted(_, admitted) => {
+                held(admitted)?.invited_by(completion.as_ref().and_then(|c| c.invitation))
+            }
             Evaluated::Owed { owed, pending } => {
                 let owed = SignInError::Rules(owed);
                 // Only a keyed operation names where it returns; without one

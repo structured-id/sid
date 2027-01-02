@@ -74,6 +74,7 @@ pub(super) fn row_to_session(row: &sqlx::sqlite::SqliteRow) -> SidResult<Session
         issued: issued_col(row)?,
         external_sign_in: external_sign_in_col(row)?,
         own_use: own_use_col(row)?,
+        invitation: col(row, "invitation")?,
     })
 }
 
@@ -125,8 +126,8 @@ where
             user_agent, scopes, assurance_level, elevation_level, elevation_until, is_provisional,
             passkey_prompt, authenticated_at, amr, policy_grace, grace_deadline, created_at,
             expires_at, last_activity_at, browser_secret_hash, browser_csrf, authenticated_by,
-            issuer_id, issued_sub, external_sign_in, device_id, own_use)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            issuer_id, issued_sub, external_sign_in, device_id, own_use, invitation)
+         VALUES (?, ?, ?,?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(session.id)
     .bind(session.profile_id)
@@ -156,6 +157,7 @@ where
     // A removed device fails its foreign key: the session is refused.
     .bind(session.device)
     .bind(session.own_use.map(|own| own.stored()))
+    .bind(session.invitation)
     .execute(executor)
     .await
     .map_err(|e| insert_error("session", e))?;

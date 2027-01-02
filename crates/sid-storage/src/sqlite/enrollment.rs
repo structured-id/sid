@@ -5,9 +5,9 @@ use super::{SqliteBackend, col, dt_col, dt_col_opt, fmt_dt, fmt_dt_opt, insert_e
 use sid_core::{
     Error as SidError, Result as SidResult,
     models::{
-        CredentialId, Invite, InviteAddressee, InviteCreator, InviteDisplay, InviteFilter,
-        InviteId, InviteReceiver, InviteRedemption, MachineUserId, MutationContext, ProfileId,
-        ReceivedInvitation, RegistrationSource, RegistrationSourceType, UtmParams,
+        ApplicationPayload, CredentialId, Invite, InviteAddressee, InviteCreator, InviteDisplay,
+        InviteFilter, InviteId, InviteReceiver, InviteRedemption, MachineUserId, MutationContext,
+        ProfileId, ReceivedInvitation, RegistrationSource, RegistrationSourceType, UtmParams,
     },
 };
 
@@ -31,6 +31,7 @@ macro_rules! invite_status_sql {
                ELSE 'active' END)"
     };
 }
+pub(super) use invite_status_sql;
 
 fn row_to_invite(row: &sqlx::sqlite::SqliteRow) -> SidResult<Invite> {
     let metadata: String = col(row, "metadata")?;
@@ -101,6 +102,71 @@ fn row_to_registration_source(row: &sqlx::sqlite::SqliteRow) -> SidResult<Regist
     })
 }
 
+pub(super) async fn invite_by_id<'e, E>(executor: E, id: InviteId) -> SidResult<Option<Invite>>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+{
+    let row = sqlx::query(concat!(
+        "SELECT ",
+        invite_columns!(),
+        " FROM invites WHERE id = ?"
+    ))
+    .bind(id)
+    .fetch_optional(executor)
+    .await
+    .map_err(|e| SidError::Storage(e.to_string()))?;
+    row.as_ref().map(row_to_invite).transpose()
+}
+
+/// Insert `invite` in `tx` with what its application attached, if anything;
+/// an existing id or code is a `Conflict`.
+pub(super) async fn insert_invite(
+    tx: &mut super::WriteTx,
+    invite: &Invite,
+    payload: Option<&ApplicationPayload>,
+) -> SidResult<()> {
+    let metadata = serde_json::to_string(&invite.metadata)
+        .map_err(|e| SidError::Storage(format!("invite metadata: {e}")))?;
+    let (by_profile, by_machine) = match invite.created_by {
+        InviteCreator::Profile(id) => (Some(id), None),
+        InviteCreator::MachineUser(id) => (None, Some(id)),
+    };
+    sqlx::query(
+        "INSERT INTO invites (id, code, created_by, created_by_machine, created_by_name, metadata, max_uses, use_count, expires_at, active, page_url, application_id, created_at, page_registration, receiver_organization, receiver_site, addressee, addressee_mailbox, display_inviter, display_destination, application_payload) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(invite.id)
+    .bind(&invite.code)
+    .bind(by_profile)
+    .bind(by_machine)
+    .bind(&invite.created_by_name)
+    .bind(metadata)
+    .bind(i64::from(invite.max_uses))
+    .bind(i64::from(invite.use_count))
+    .bind(fmt_dt_opt(invite.expires_at))
+    .bind(invite.active)
+    .bind(invite.page.as_ref().map(|p| p.url.as_str()))
+    .bind(invite.page.as_ref().and_then(|p| p.application()))
+    .bind(fmt_dt(&invite.created_at))
+    .bind(invite.page.as_ref().and_then(|p| p.registration()))
+    .bind(invite.receiver.map(|r| r.columns().0))
+    .bind(invite.receiver.map(|r| r.columns().1))
+    .bind(invite.addressee.as_ref().map(InviteAddressee::kind))
+    .bind(
+        invite
+            .addressee
+            .as_ref()
+            .and_then(InviteAddressee::sealed_mailbox),
+    )
+    .bind(invite.display.as_ref().map(|d| &d.inviter_name))
+    .bind(invite.display.as_ref().map(|d| &d.destination_name))
+    .bind(payload.map(ApplicationPayload::as_bytes))
+    .execute(&mut **tx)
+    .await
+    .map_err(|e| insert_error("invite", e))?;
+    Ok(())
+}
+
 /// Record where a new profile came from, inside its registration.
 pub(super) async fn insert_registration_source(
     tx: &mut super::WriteTx,
@@ -139,59 +205,13 @@ impl SqliteBackend {
         };
         let mut tx = self.begin_write().await?;
         for invite in invites {
-            let metadata = serde_json::to_string(&invite.metadata)
-                .map_err(|e| SidError::Storage(format!("invite metadata: {e}")))?;
-            let (by_profile, by_machine) = match invite.created_by {
-                InviteCreator::Profile(id) => (Some(id), None),
-                InviteCreator::MachineUser(id) => (None, Some(id)),
-            };
-            sqlx::query(
-                "INSERT INTO invites (id, code, created_by, created_by_machine, created_by_name, metadata, max_uses, use_count, expires_at, active, page_url, application_id, created_at, page_registration, receiver_organization, receiver_site, addressee, addressee_mailbox, display_inviter, display_destination) \
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            )
-            .bind(invite.id)
-            .bind(&invite.code)
-            .bind(by_profile)
-            .bind(by_machine)
-            .bind(&invite.created_by_name)
-            .bind(metadata)
-            .bind(i64::from(invite.max_uses))
-            .bind(i64::from(invite.use_count))
-            .bind(fmt_dt_opt(invite.expires_at))
-            .bind(invite.active)
-            .bind(invite.page.as_ref().map(|p| p.url.as_str()))
-            .bind(invite.page.as_ref().and_then(|p| p.application()))
-            .bind(fmt_dt(&invite.created_at))
-            .bind(invite.page.as_ref().and_then(|p| p.registration()))
-            .bind(invite.receiver.map(|r| r.columns().0))
-            .bind(invite.receiver.map(|r| r.columns().1))
-            .bind(invite.addressee.as_ref().map(InviteAddressee::kind))
-            .bind(
-                invite
-                    .addressee
-                    .as_ref()
-                    .and_then(InviteAddressee::sealed_mailbox),
-            )
-            .bind(invite.display.as_ref().map(|d| &d.inviter_name))
-            .bind(invite.display.as_ref().map(|d| &d.destination_name))
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| insert_error("invite", e))?;
+            insert_invite(&mut tx, invite, None).await?;
         }
         Self::commit_mutation(tx, &format!("invite:{}", first.id), audit).await
     }
 
     pub(crate) async fn get_invite_impl(&self, id: InviteId) -> SidResult<Option<Invite>> {
-        let row = sqlx::query(concat!(
-            "SELECT ",
-            invite_columns!(),
-            " FROM invites WHERE id = ?"
-        ))
-        .bind(id)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(|e| SidError::Storage(e.to_string()))?;
-        row.as_ref().map(row_to_invite).transpose()
+        invite_by_id(&self.pool, id).await
     }
 
     pub(crate) async fn get_invite_by_code_impl(&self, code: &str) -> SidResult<Option<Invite>> {

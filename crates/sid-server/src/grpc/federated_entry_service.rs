@@ -342,6 +342,7 @@ impl FederatedEntryServiceImpl {
                                 disclosure: None,
                                 declined: Vec::new(),
                                 held_from: None,
+                                invitation: None,
                             },
                             true,
                         )),
@@ -383,6 +384,7 @@ impl FederatedEntryServiceImpl {
                 disclosure: resolved.disclosure.as_ref(),
                 repeat_only,
                 held_from: resolved.held_from.as_ref(),
+                invitation: resolved.invitation,
             };
             let status = match self
                 .auth
@@ -824,7 +826,9 @@ impl FederatedEntryService for FederatedEntryServiceImpl {
                         max_age: required.max_age,
                         claims: required.claims,
                         use_scope: required.use_scope,
-                        invitation,
+                        // Without one of its own, the page entered for the
+                        // one the application named in its request.
+                        invitation: invitation.or(required.invitation),
                     },
                     Err(status) => {
                         warn!(error = %status, "the continued authorization is not waiting");

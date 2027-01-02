@@ -408,6 +408,7 @@ fn completion(operation: &str) -> sid_server::grpc::auth_service::AdmittedComple
         disclosure: None,
         repeat_only: false,
         held_from: None,
+        invitation: None,
     }
 }
 

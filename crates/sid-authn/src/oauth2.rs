@@ -447,6 +447,7 @@ impl OAuth2Server {
             issuer_site: None,
             invitation_confirmation: None,
             own_use: None,
+            invitation: None,
         };
 
         Ok((raw_code, code))

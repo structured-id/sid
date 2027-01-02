@@ -364,6 +364,9 @@ CREATE TABLE IF NOT EXISTS sessions (
     -- The claims a sign-in to the organization's own application covered, a
     -- bit each; NULL where the user's consent decides.
     own_use           INTEGER CHECK (own_use IS NULL OR (own_use >= 0 AND client_id IS NOT NULL)),
+    -- The invite this sign-in is about; only accepted_invitations says
+    -- whether an application's user accepted it.
+    invitation        BLOB CHECK (length(invitation) = 16),
     CHECK ((elevation_level IS NULL AND elevation_until IS NULL)
         OR (elevation_level IN ('elevated', 'critical') AND elevation_until IS NOT NULL)),
     CHECK ((issuer_id IS NULL AND issued_sub IS NULL)
@@ -779,6 +782,8 @@ CREATE TABLE IF NOT EXISTS authorization_codes (
     external_sign_in TEXT CHECK (external_sign_in IN ('upstream', 'federated')),
     -- As sessions.own_use, for the session the code redeems into.
     own_use         INTEGER CHECK (own_use >= 0),
+    -- The invite redeeming the code accepts, if it is for one.
+    invitation      BLOB CHECK (length(invitation) = 16),
     CHECK ((issuer_site_certificate IS NULL) = (issuer_site_chain IS NULL)),
     CHECK ((elevation_level IS NULL AND elevation_until IS NULL)
         OR (elevation_level IN ('elevated', 'critical') AND elevation_until IS NOT NULL))
@@ -1883,7 +1888,10 @@ CREATE TABLE IF NOT EXISTS authorization_operations (
     held_disclosure         BLOB CHECK (held_disclosure IS NULL OR (length(held_disclosure) = 32 AND site_request IS NOT NULL)),
     -- The invitation that request named, then the request's digest.
     requested_invitation    BLOB CHECK (requested_invitation IS NULL OR (length(requested_invitation) = 48 AND site_request IS NOT NULL)),
-    session_id              BLOB NOT NULL CHECK (length(session_id) = 16) REFERENCES sessions(id) ON DELETE CASCADE,
+    -- The invite of this installation the request named, when it is for the
+    -- Profile signing in.
+    invitation              BLOB CHECK (length(invitation) = 16),
+    session_id             BLOB NOT NULL CHECK (length(session_id) = 16) REFERENCES sessions(id) ON DELETE CASCADE,
     profile_id              BLOB NOT NULL CHECK (length(profile_id) = 16) REFERENCES profiles(id) ON DELETE CASCADE,
     status                  TEXT NOT NULL
                                 CHECK (status IN ('awaiting_consent', 'awaiting_presentation', 'approved', 'presented', 'denied', 'completed', 'expired')),
@@ -1942,6 +1950,9 @@ CREATE TABLE IF NOT EXISTS invites (
     -- Who invites and to what, as the inviting application words it.
     display_inviter    TEXT,
     display_destination TEXT,
+    -- What the application attached for itself, returned only with an
+    -- acceptance; dropped when no acceptance can return it any more.
+    application_payload BLOB CHECK (length(application_payload) <= 4096),
     CONSTRAINT invites_whole_display
         CHECK ((display_inviter IS NULL) = (display_destination IS NULL)),
     CONSTRAINT invites_addressed_mailbox
@@ -1980,6 +1991,17 @@ CREATE TABLE IF NOT EXISTS received_invitations (
 ) STRICT;
 
 CREATE INDEX IF NOT EXISTS idx_received_invitations_invite ON received_invitations (invite_id);
+
+-- The invites Profiles accepted in a completed sign-in to the application
+-- each invite is for.
+CREATE TABLE IF NOT EXISTS accepted_invitations (
+    invite_id   BLOB NOT NULL CHECK (length(invite_id) = 16) REFERENCES invites(id) ON DELETE CASCADE,
+    profile_id  BLOB NOT NULL CHECK (length(profile_id) = 16) REFERENCES profiles(id) ON DELETE CASCADE,
+    accepted_at TEXT NOT NULL,
+    PRIMARY KEY (invite_id, profile_id)
+) STRICT;
+
+CREATE INDEX IF NOT EXISTS idx_accepted_invitations_profile ON accepted_invitations (profile_id);
 
 CREATE TABLE IF NOT EXISTS registration_sources (
     profile_id      BLOB PRIMARY KEY CHECK (length(profile_id) = 16) REFERENCES profiles(id) ON DELETE CASCADE,

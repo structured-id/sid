@@ -2719,6 +2719,54 @@ pub trait StorageBackend:
     /// reactivated by a repeated create.
     async fn create_invites(&self, invites: &[Invite], ctx: MutationContext) -> Result<()>;
 
+    /// Store a new invite as [`Self::create_invites`] does, together with the
+    /// data its application attached for itself, in one commit. No other
+    /// method but [`Self::accepted_invitation`] and the transfer reads it.
+    async fn create_invite_with_payload(
+        &self,
+        invite: &Invite,
+        payload: &sid_core::models::ApplicationPayload,
+        ctx: MutationContext,
+    ) -> Result<()>;
+
+    /// What is recorded of invite `id` for `profile`.
+    async fn invitation_standing(
+        &self,
+        profile: ProfileId,
+        id: InviteId,
+    ) -> Result<sid_core::models::InvitationStanding>;
+
+    /// The acceptance of invite `id` by `profile`, with the data attached to
+    /// the invite, while [`Invite::admits_acceptance`] still gives it back
+    /// under this store's retention of operation results.
+    /// [`GrantStore::redeem_auth_code`] records it, under the same rule.
+    async fn accepted_invitation(
+        &self,
+        profile: ProfileId,
+        id: InviteId,
+    ) -> Result<
+        Option<(
+            sid_core::models::AcceptedInvitation,
+            Option<sid_core::models::ApplicationPayload>,
+        )>,
+    >;
+
+    /// Every acceptance and all attached data, for a transfer.
+    async fn export_invitation_results(&self) -> Result<sid_core::models::InvitationResults>;
+
+    /// Store an exported acceptance as it was recorded; one stored before is
+    /// `false` with nothing written.
+    async fn import_accepted_invitation(
+        &self,
+        accepted: &sid_core::models::AcceptedInvitation,
+        ctx: MutationContext,
+    ) -> Result<bool>;
+
+    /// Drop the acceptances and the attached data of ended invites that
+    /// nothing gives back any more under this store's retention of operation
+    /// results; returns how many invites were cleared of data.
+    async fn purge_invitation_results(&self, now: jiff::Timestamp) -> Result<u64>;
+
     /// Get an invite by ID.
     async fn get_invite(&self, id: InviteId) -> Result<Option<Invite>>;
 

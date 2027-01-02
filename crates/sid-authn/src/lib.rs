@@ -38,6 +38,7 @@ pub mod connector_auth;
 pub mod credential_enrollment;
 pub mod data_export;
 pub mod dcr;
+pub mod delegated_auth;
 pub mod device_auth;
 pub mod device_key_proof;
 pub mod dpop;

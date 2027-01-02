@@ -423,6 +423,7 @@ pub struct SessionRow {
     pub issued_sub: Option<Uuid>,
     pub external_sign_in: Option<String>,
     pub own_use: Option<i32>,
+    pub invitation: Option<sid_core::models::InviteId>,
 }
 
 /// A stored own-use record; one this version cannot read is an error, never
@@ -523,6 +524,7 @@ impl SessionRow {
             issued: issued_subject(self.issuer_id, self.issued_sub)?,
             external_sign_in: external_sign_in(self.external_sign_in.as_deref())?,
             own_use: own_use(self.own_use)?,
+            invitation: self.invitation,
         })
     }
 }
@@ -908,6 +910,7 @@ pub struct AuthCodeRow {
     pub invitation_confirmation: Option<Vec<u8>>,
     pub external_sign_in: Option<String>,
     pub own_use: Option<i32>,
+    pub invitation: Option<sid_core::models::InviteId>,
 }
 
 impl AuthCodeRow {
@@ -935,6 +938,7 @@ impl AuthCodeRow {
             session_id: self.session_id,
             presentation: self.presentation,
             own_use: own_use(self.own_use)?,
+            invitation: self.invitation,
             issuer_site: self
                 .issuer_site_certificate
                 .map(|certificate| {

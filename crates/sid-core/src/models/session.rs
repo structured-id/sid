@@ -422,6 +422,13 @@ pub struct Session<O = ProfileId> {
     /// on only while the organization still operates the application and the
     /// resource; none where the holder's consent decides, for good.
     pub own_use: Option<OwnUse>,
+
+    /// The invite of this installation this sign-in is about. For a
+    /// federated sign-in, the one the authority that was told of it confirmed
+    /// to be for the user signed in. For an application's session, the one
+    /// its authorization named: accepted only where the acceptance is
+    /// recorded ([`super::AcceptedInvitation`]).
+    pub invitation: Option<super::InviteId>,
 }
 
 /// The identity an application session's tokens carried: the issuer that
@@ -463,6 +470,7 @@ impl<O> Session<O> {
             issued: None,
             external_sign_in: None,
             own_use: None,
+            invitation: None,
         }
     }
 }
@@ -503,6 +511,7 @@ impl<O> Session<O> {
             issued: None,
             external_sign_in: None,
             own_use: None,
+            invitation: None,
         }
     }
 }

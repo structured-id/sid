@@ -12,6 +12,7 @@ use sid_core::models::{
 use sid_plugin::storage::StorageBackend;
 use uuid::Uuid;
 
+pub mod accepted_invitation;
 pub mod admin_claim;
 pub mod admitted_disclosure;
 mod all;

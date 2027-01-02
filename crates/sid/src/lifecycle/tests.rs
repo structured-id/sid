@@ -232,6 +232,8 @@ async fn the_ce_maintenance_owes_its_jobs() {
             "enrollment_compaction",
             "operation_upkeep",
             "ceremony_state_expiry",
+            "received_invitation_purge",
+            "invitation_result_purge",
             "relayed_fact_purge",
             "pat_auto_revoke",
             "credential_expiry",

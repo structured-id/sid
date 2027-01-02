@@ -14,6 +14,7 @@ mod migrations;
 mod schema;
 
 // Domain implementation modules
+mod accepted_invitation;
 mod admitted_disclosure;
 mod application;
 mod assignment_set;
@@ -3890,6 +3891,47 @@ impl StorageBackend for SqliteBackend {
         audit: MutationContext,
     ) -> SidResult<()> {
         self.create_invites_impl(invites, audit).await
+    }
+    async fn create_invite_with_payload(
+        &self,
+        invite: &sid_core::models::Invite,
+        payload: &sid_core::models::ApplicationPayload,
+        ctx: MutationContext,
+    ) -> SidResult<()> {
+        self.create_invite_with_payload_impl(invite, payload, ctx)
+            .await
+    }
+    async fn invitation_standing(
+        &self,
+        profile: sid_core::models::ProfileId,
+        id: sid_core::models::InviteId,
+    ) -> SidResult<sid_core::models::InvitationStanding> {
+        self.invitation_standing_impl(profile, id).await
+    }
+    async fn accepted_invitation(
+        &self,
+        profile: sid_core::models::ProfileId,
+        id: sid_core::models::InviteId,
+    ) -> SidResult<
+        Option<(
+            sid_core::models::AcceptedInvitation,
+            Option<sid_core::models::ApplicationPayload>,
+        )>,
+    > {
+        self.accepted_invitation_impl(profile, id).await
+    }
+    async fn export_invitation_results(&self) -> SidResult<sid_core::models::InvitationResults> {
+        self.export_invitation_results_impl().await
+    }
+    async fn import_accepted_invitation(
+        &self,
+        accepted: &sid_core::models::AcceptedInvitation,
+        ctx: MutationContext,
+    ) -> SidResult<bool> {
+        self.import_accepted_invitation_impl(accepted, ctx).await
+    }
+    async fn purge_invitation_results(&self, now: Timestamp) -> SidResult<u64> {
+        self.purge_invitation_results_impl(now).await
     }
     async fn get_invite(
         &self,

@@ -1566,16 +1566,29 @@ pub async fn import(
     }
     // Invites after their creators, their redemptions after the profiles and
     // credentials they name. A redemption leaves the use count as exported.
+    let payloads: std::collections::BTreeMap<_, _> = snapshot
+        .invitation_results
+        .payloads
+        .iter()
+        .map(|(id, payload)| (*id, payload))
+        .collect();
     for invite in &snapshot.invites {
-        result.settings += created(
-            backend
-                .create_invites(
-                    std::slice::from_ref(invite),
-                    audit("import_invite", &invite.id.to_string()),
-                )
-                .await,
-            || async { Ok(backend.get_invite(invite.id).await?.as_ref() == Some(invite)) },
-        )
+        let ctx = audit("import_invite", &invite.id.to_string());
+        let stored = match payloads.get(&invite.id) {
+            Some(payload) => {
+                backend
+                    .create_invite_with_payload(invite, payload, ctx)
+                    .await
+            }
+            None => {
+                backend
+                    .create_invites(std::slice::from_ref(invite), ctx)
+                    .await
+            }
+        };
+        result.settings += created(stored, || async {
+            Ok(backend.get_invite(invite.id).await?.as_ref() == Some(invite))
+        })
         .await?;
     }
     for (invite, redemption) in &snapshot.invite_redemptions {
@@ -1597,6 +1610,21 @@ pub async fn import(
                 audit(
                     "import_received_invitation",
                     &received.invite_id.to_string(),
+                ),
+            )
+            .await?
+        {
+            result.settings += 1;
+        }
+    }
+
+    for accepted in &snapshot.invitation_results.accepted {
+        if backend
+            .import_accepted_invitation(
+                accepted,
+                audit(
+                    "import_accepted_invitation",
+                    &accepted.invite_id.to_string(),
                 ),
             )
             .await?

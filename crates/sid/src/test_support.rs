@@ -176,6 +176,7 @@ pub(crate) fn oauth(
         cache,
         login_policy: Arc::new(fixed_policy()),
         installation_url: "https://sid.example.com".to_string(),
+        keys: keys(),
         storage,
     });
     oauth.set_site_evidence(site_evidence);

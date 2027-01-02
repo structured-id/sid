@@ -8,11 +8,11 @@ use sid_authn::jwt::TokenVerifier;
 use sid_authn::resource_token::ResourceTokenVerifier;
 use sid_authn::revocation_cache::RevocationCache;
 use sid_authn::service_auth::{AuthenticatedService, ServiceCaller};
-use sid_authz::{AuthzCheckRequest, CeAuthzEngine};
-use sid_core::models::{INVITE_CREATE, INVITE_READ, INVITE_REVOKE, ResourceId};
+use sid_authz::{AuthzCheckRequest, AuthzError, CeAuthzEngine};
+use sid_core::models::{ACCEPTANCE_READ, INVITE_CREATE, INVITE_READ, INVITE_REVOKE, ResourceId};
 use sid_infra::authn::caller::authenticate;
 use sid_infra::authn::operation::context;
-use sid_infra::authn::own_token::authenticate_service;
+use sid_infra::authn::own_token::{authenticate_delegated, authenticate_service};
 use sid_infra::grpc_error::refuse::{
     dependency_unavailable, invalid_field, missing_field, not_configured, not_found,
     storage_failure,
@@ -34,6 +34,9 @@ pub(crate) fn refusal(e: EnrollmentError) -> Status {
         EnrollmentError::InvalidField { field, reason } => invalid_field(field, reason),
         EnrollmentError::InviteNotFound(id) => {
             not_found(ErrorReason::InviteNotFound, "Invite", id.to_string())
+        }
+        e @ EnrollmentError::NothingAccepted => {
+            ApiError::new(ErrorReason::InviteNotFound, e.to_string()).into()
         }
         EnrollmentError::NotConfigured(feature) => not_configured(feature),
         EnrollmentError::Site(e) => crate::grpc::federation_site_service::refusal(e),
@@ -207,6 +210,39 @@ impl EnrollmentServiceImpl {
         }
         Inviter::administrator(&self.caller(request).await?).map_err(refusal)
     }
+
+    /// Admit `inviter` to attach data to an invite of the application `req`
+    /// names: a service must hold the creation on that very application,
+    /// which later reads the data as its own. An unknown application is
+    /// refused alike, so the answer names none.
+    async fn acts_for_application(
+        &self,
+        inviter: Inviter,
+        req: &v1::CreateInviteRequest,
+    ) -> Result<(), Status> {
+        let (Inviter::Machine(machine), Some(_), Some(application)) =
+            (inviter, &req.application_payload, &req.application_id)
+        else {
+            return Ok(());
+        };
+        let services = self.invite_services.as_ref().ok_or_else(denied)?;
+        let application: sid_core::models::ApplicationId =
+            super::convert::wire_id(Some(application), "application_id")?;
+        let decision = services
+            .engine
+            .check(&AuthzCheckRequest {
+                subject: format!("machine:{machine}"),
+                action: INVITE_CREATE.to_owned(),
+                resource: format!("application:{application}"),
+                context: Default::default(),
+            })
+            .await;
+        match decision {
+            Ok(decision) if decision.is_allowed() => Ok(()),
+            Ok(_) | Err(AuthzError::InvalidResource(_)) => Err(denied()),
+            Err(e) => Err(dependency_unavailable("invite authorization", e)),
+        }
+    }
 }
 
 #[tonic::async_trait]
@@ -259,8 +295,40 @@ impl v1::enrollment_service_server::EnrollmentService for EnrollmentServiceImpl 
     ) -> Result<Response<v1::Invite>, Status> {
         let inviter = self.inviter(&request, INVITE_CREATE).await?;
         let operation = context(&request)?;
+        self.acts_for_application(inviter, request.get_ref())
+            .await?;
         self.enrollment
             .create_invite(inviter, operation, request.into_inner())
+            .await
+            .map(Response::new)
+            .map_err(refusal)
+    }
+
+    #[tracing::instrument(skip_all, fields(rpc = "get_accepted_invitation"))]
+    async fn get_accepted_invitation(
+        &self,
+        request: Request<()>,
+    ) -> Result<Response<v1::AcceptedInvitation>, Status> {
+        let services = self
+            .invite_services
+            .as_ref()
+            .ok_or_else(|| sid_authn::caller::CallerError::Unauthenticated.into_status())?;
+        let grant = authenticate_delegated(
+            &request,
+            self.storage.as_ref(),
+            &services.tokens,
+            &self.revocation,
+        )
+        .await?;
+        if !grant.may(ACCEPTANCE_READ) {
+            return Err(ApiError::new(
+                ErrorReason::ScopeNotGranted,
+                "the access token does not grant this operation",
+            )
+            .into());
+        }
+        self.enrollment
+            .accepted_invitation(&grant)
             .await
             .map(Response::new)
             .map_err(refusal)

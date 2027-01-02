@@ -2915,6 +2915,46 @@ impl sid_plugin::StorageBackend for MockStorage {
     async fn purge_ended_received_invitations(&self) -> Result<u64> {
         unimplemented!()
     }
+    async fn create_invite_with_payload(
+        &self,
+        _: &sid_core::models::Invite,
+        _: &sid_core::models::ApplicationPayload,
+        _: MutationContext,
+    ) -> Result<()> {
+        unimplemented!()
+    }
+    async fn invitation_standing(
+        &self,
+        _: ProfileId,
+        _: sid_core::models::InviteId,
+    ) -> Result<sid_core::models::InvitationStanding> {
+        unimplemented!()
+    }
+    async fn accepted_invitation(
+        &self,
+        _: ProfileId,
+        _: sid_core::models::InviteId,
+    ) -> Result<
+        Option<(
+            sid_core::models::AcceptedInvitation,
+            Option<sid_core::models::ApplicationPayload>,
+        )>,
+    > {
+        unimplemented!()
+    }
+    async fn export_invitation_results(&self) -> Result<sid_core::models::InvitationResults> {
+        unimplemented!()
+    }
+    async fn import_accepted_invitation(
+        &self,
+        _: &sid_core::models::AcceptedInvitation,
+        _: MutationContext,
+    ) -> Result<bool> {
+        unimplemented!()
+    }
+    async fn purge_invitation_results(&self, _: jiff::Timestamp) -> Result<u64> {
+        unimplemented!()
+    }
     async fn import_invite_redemption(
         &self,
         _: sid_core::models::InviteId,

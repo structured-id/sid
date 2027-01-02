@@ -68,6 +68,7 @@ fn operation_of(row: &sqlx::sqlite::SqliteRow) -> SidResult<AuthorizationOperati
         requested_invitation: col::<Option<Vec<u8>>>(row, "requested_invitation")?
             .map(|stored| sid_core::models::RequestedInvitation::from_stored(&stored))
             .transpose()?,
+        invitation: col(row, "invitation")?,
         session_id: col(row, "session_id")?,
         profile_id: col(row, "profile_id")?,
         status: col::<String>(row, "status")?
@@ -253,8 +254,8 @@ impl AuthorizationOperationStore for SqliteBackend {
                 response_type, state, code_challenge, code_challenge_method, nonce, resource_id,
                 scopes, session_id, profile_id, status, revision, decision,
                 created_at, expires_at, decided_at, acr_values, claim_requests, site_request,
-                held_disclosure, requested_invitation)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                held_disclosure, requested_invitation, invitation)
+             VALUES (?, ?,?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(operation.id)
         .bind(operation.issuer_id)
@@ -290,6 +291,7 @@ impl AuthorizationOperationStore for SqliteBackend {
         )
         .bind(operation.held_disclosure.as_ref().map(<[u8; 32]>::as_slice))
         .bind(operation.requested_invitation.map(|named| named.stored()))
+        .bind(operation.invitation)
         .execute(&mut *tx)
         .await
         .map_err(|e| insert_error("authorization operation", e))?;

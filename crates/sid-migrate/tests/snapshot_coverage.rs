@@ -455,6 +455,8 @@ async fn signed_in(source: &SqliteBackend, installation: &Installation) -> Profi
         )),
         // And what it covers as the organization's own use.
         own_use: Some(sid_core::models::own_use::OwnUse::try_from(1).unwrap()),
+        // And the invite its redemption would accept.
+        invitation: Some(InviteId::generate()),
     };
     source.create_auth_code(&code, ctx()).await.unwrap();
     let session = Session::new(profile.id, None, expires);
@@ -1061,7 +1063,22 @@ async fn activity(source: &SqliteBackend, installation: &Installation, profile: 
         created_at: now,
     };
     source
-        .create_invites(std::slice::from_ref(&invite), ctx())
+        .create_invite_with_payload(
+            &invite,
+            &ApplicationPayload::new(vec![0, 0xff, 7]).unwrap(),
+            ctx(),
+        )
+        .await
+        .unwrap();
+    source
+        .import_accepted_invitation(
+            &AcceptedInvitation {
+                invite_id: invite.id,
+                profile_id: profile.id,
+                accepted_at: now,
+            },
+            ctx(),
+        )
         .await
         .unwrap();
     let invited = Profile::new(Some("invited"));

@@ -63,6 +63,7 @@ fn operation(now: Timestamp) -> AuthorizationOperation {
         site_request: None,
         held_disclosure: None,
         requested_invitation: None,
+        invitation: None,
         session_id: SessionId::generate(),
         profile_id: ProfileId::generate(),
         status: AuthorizationStatus::AwaitingConsent,

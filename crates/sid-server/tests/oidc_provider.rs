@@ -5591,6 +5591,7 @@ async fn own_return_to(
                 disclosure: None,
                 repeat_only: false,
                 held_from: None,
+                invitation: None,
             }),
         )
         .await
@@ -5855,6 +5856,7 @@ async fn an_own_return_owing_its_passkey_completes_at_this_issuer() {
                 disclosure: None,
                 repeat_only: false,
                 held_from: None,
+                invitation: None,
             }),
         )
         .await;

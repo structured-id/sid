@@ -1427,6 +1427,7 @@ async fn an_accepted_return_completes_where_the_local_sign_in_is_closed() {
                 disclosure: None,
                 repeat_only: false,
                 held_from: None,
+                invitation: None,
             }),
         )
         .await

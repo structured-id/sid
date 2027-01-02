@@ -119,9 +119,9 @@ pub use authorization_operation::{
     DecisionOutcome, DecisionStep, InvitationDecision,
 };
 pub use authz::{
-    AUTHZ_ADMINISTER, AUTHZ_CHECK, AdminEnvelope, AdminOperation, AssignmentFence,
+    ACCEPTANCE_READ, AUTHZ_ADMINISTER, AUTHZ_CHECK, AdminEnvelope, AdminOperation, AssignmentFence,
     AssignmentProvenance, AssignmentSet, AssignmentSetChange, AuthorityBasis, AuthzPrincipal,
-    CedarPolicy, CedarPolicyId, EnvelopeError, Group, GroupId, GroupMember,
+    CedarPolicy, CedarPolicyId, ENROLLMENT_API_SCOPES, EnvelopeError, Group, GroupId, GroupMember,
     INSTALLATION_ADMINISTRATOR_ROLE, INSTALLATION_SCOPE, INVITE_ACTIONS, INVITE_CREATE,
     INVITE_ISSUER_ROLE, INVITE_READ, INVITE_REVOKE, PERMISSION_CHECKER_ROLE, PolicyAuthority,
     PolicyEffect, PolicyOperation, PolicyScope, ProfileGrant, ProfileGrantId, RecipientKind, Role,
@@ -193,10 +193,11 @@ pub use event::{
 };
 pub use instance_secret::InstanceSecret;
 pub use invite::{
-    INVITE_CODE_LENGTH, InvitationConfirmation, Invite, InviteAddressee, InviteCreator,
-    InviteDisplay, InviteFilter, InviteId, InviteReceiver, InviteRedemption, InviteStatus,
-    MAX_INVITE_LABEL, PresentedInvite, ReceivedInvitation, RequestedInvitation,
-    generate_invite_code, is_invite_label, normalize_invite_code,
+    AcceptedInvitation, ApplicationPayload, INVITE_CODE_LENGTH, InvitationConfirmation,
+    InvitationResults, InvitationStanding, Invite, InviteAddressee, InviteCreator, InviteDisplay,
+    InviteFilter, InviteId, InviteReceiver, InviteRedemption, InviteStatus,
+    MAX_APPLICATION_PAYLOAD, MAX_INVITE_LABEL, PresentedInvite, ReceivedInvitation,
+    RequestedInvitation, generate_invite_code, is_invite_label, normalize_invite_code,
 };
 pub use ip_reputation::IpReputation;
 pub use login_settings::{

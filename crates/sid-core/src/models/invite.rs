@@ -126,6 +126,68 @@ pub struct ReceivedInvitation {
     pub dismissed: bool,
 }
 
+/// The acceptance of an invite by a Profile in a completed sign-in to the
+/// application it leads to: one record however often that sign-in is
+/// repeated. It spends no use and counts nobody: a registration records its
+/// own use as an [`InviteRedemption`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcceptedInvitation {
+    pub invite_id: InviteId,
+    pub profile_id: ProfileId,
+    pub accepted_at: Timestamp,
+}
+
+/// What a store keeps to answer applications about their invites, as it is
+/// carried to another store.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InvitationResults {
+    pub accepted: Vec<AcceptedInvitation>,
+    pub payloads: Vec<(InviteId, ApplicationPayload)>,
+}
+
+/// What is recorded of an invite for one Profile.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct InvitationStanding {
+    /// It was delivered to the Profile, whether or not taken off its list.
+    pub received: bool,
+    /// When the Profile registered by it.
+    pub redeemed_at: Option<Timestamp>,
+    /// When the Profile first accepted it.
+    pub accepted_at: Option<Timestamp>,
+}
+
+/// The longest data an application attaches to an invite, in bytes.
+pub const MAX_APPLICATION_PAYLOAD: usize = 4096;
+
+/// Data an application attached to an invite for itself, returned to it
+/// unchanged with the acceptance. It is stored beside the invite and is no
+/// part of [`Invite`], so no reading or listing of invites carries it, and
+/// `Debug` does not show it.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ApplicationPayload(Vec<u8>);
+
+impl ApplicationPayload {
+    /// `bytes` as they are, or none when they are too long.
+    pub fn new(bytes: Vec<u8>) -> Option<Self> {
+        (bytes.len() <= MAX_APPLICATION_PAYLOAD).then_some(Self(bytes))
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.0
+    }
+}
+
+impl std::fmt::Debug for ApplicationPayload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ApplicationPayload({} bytes)", self.0.len())
+    }
+}
+
 /// The authority the notice of an invite goes to, fixed before the first
 /// attempt to hand it over: the only one that is told, and the one whose
 /// confirmation of the holder is accepted for the invite.
@@ -481,6 +543,25 @@ impl Invite {
     /// somebody is used by them alone.
     pub fn is_used_by(&self, presented: &PresentedInvite) -> bool {
         self.addressee.as_ref().map(InviteAddressee::kind) == presented.addressee_kind()
+    }
+
+    /// Whether a Profile with `standing` may accept this invite, or recover
+    /// its acceptance, when what was committed after `recoverable_since` is
+    /// still recovered. A usable invite is open to both. One that has ended
+    /// gives back only a recent acceptance, and one used up also admits whom
+    /// its use registered recently. Past that nothing recreates the result.
+    /// Every store applies this one rule.
+    pub fn admits_acceptance(
+        &self,
+        standing: InvitationStanding,
+        recoverable_since: Timestamp,
+    ) -> bool {
+        let recent = |at: Option<Timestamp>| at.is_some_and(|at| at > recoverable_since);
+        match self.status() {
+            InviteStatus::Active => true,
+            InviteStatus::Consumed => recent(standing.accepted_at) || recent(standing.redeemed_at),
+            InviteStatus::Revoked | InviteStatus::Expired => recent(standing.accepted_at),
+        }
     }
 
     /// Revoke this invite (admin action).

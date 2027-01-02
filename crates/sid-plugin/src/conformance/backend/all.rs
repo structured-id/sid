@@ -89,6 +89,13 @@ macro_rules! __storage_conformance {
                 );
             }
 
+            $crate::__storage_scenarios!($setup [$(super::$finish)?],accepted_invitation:
+                test_acceptance_returns_the_attached_data
+                test_concurrent_acceptances_are_one
+                test_ended_acceptances_are_freed
+                test_a_used_up_invite_admits_its_registration
+                test_acceptances_move_and_end_with_their_profile
+            );
             $crate::__storage_scenarios!($setup [$(super::$finish)?],admin_claim:
                 test_last_administrator_cannot_request_closure
                 test_last_administrator_assignment_is_kept

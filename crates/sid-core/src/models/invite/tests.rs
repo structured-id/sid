@@ -96,6 +96,67 @@ fn test_invite_revoke_overrides_expiry() {
     assert_eq!(invite.status(), InviteStatus::Revoked);
 }
 
+/// A usable invite can be accepted; one that ended only gives back what was
+/// committed within the recovery window, and never to somebody new.
+/// Bug prevented: a used-up or revoked invitation accepted again by another
+/// account, or its result recreated by a sign-in long after it ended.
+#[test]
+fn an_ended_invite_gives_back_only_a_recent_acceptance() {
+    let now = Timestamp::now();
+    let hours = jiff::SignedDuration::from_hours;
+    let since = now - hours(24);
+    let (recent, old) = (Some(now - hours(1)), Some(now - hours(25)));
+    let nothing = InvitationStanding::default();
+    let accepted = |accepted_at| InvitationStanding {
+        accepted_at,
+        ..nothing
+    };
+    let registered = |redeemed_at| InvitationStanding {
+        redeemed_at,
+        ..nothing
+    };
+
+    let usable = make_test_invite();
+    assert!(usable.admits_acceptance(nothing, since));
+    assert!(usable.admits_acceptance(accepted(old), since));
+
+    let mut used_up = make_test_invite();
+    used_up.use_count = 1;
+    assert!(used_up.admits_acceptance(registered(recent), since));
+    assert!(used_up.admits_acceptance(accepted(recent), since));
+    assert!(!used_up.admits_acceptance(registered(old), since));
+    assert!(!used_up.admits_acceptance(accepted(old), since));
+    assert!(!used_up.admits_acceptance(nothing, since));
+
+    let mut revoked = make_test_invite();
+    revoked.revoke();
+    let mut expired = make_test_invite();
+    expired.expires_at = Some(now - hours(1));
+    for ended in [revoked, expired] {
+        assert!(ended.admits_acceptance(accepted(recent), since));
+        assert!(!ended.admits_acceptance(accepted(old), since));
+        assert!(!ended.admits_acceptance(registered(recent), since));
+        assert!(!ended.admits_acceptance(nothing, since));
+    }
+}
+
+/// The data of an application is kept as it is up to its limit, and is never
+/// printed.
+#[test]
+fn an_application_payload_is_bounded_and_not_shown() {
+    for bytes in [
+        vec![],
+        vec![0, 0xff, b'\n'],
+        vec![7; MAX_APPLICATION_PAYLOAD],
+    ] {
+        let kept = ApplicationPayload::new(bytes.clone()).expect("within the limit");
+        assert_eq!(kept.as_bytes(), bytes);
+    }
+    assert!(ApplicationPayload::new(vec![7; MAX_APPLICATION_PAYLOAD + 1]).is_none());
+    let shown = format!("{:?}", ApplicationPayload::new(b"event-42".to_vec()));
+    assert!(!shown.contains("event-42") && !shown.contains("101, 118"));
+}
+
 /// An invite is used only by the way its addressee shows it: a code uses one
 /// addressed to nobody, and nothing else uses that one.
 /// Bug prevented: a forwarded link registering somebody the invitation was

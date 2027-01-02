@@ -39,6 +39,7 @@ use tracing::warn;
 
 use crate::rate_limit::{RateLimitStats, RateLimiter};
 
+mod accepted_invitation;
 pub mod authorization;
 pub mod claim_freshness;
 pub mod consent;
@@ -509,11 +510,14 @@ pub struct OAuthParts {
     /// The installation URL (`https://sid.example.com`): the device
     /// verification page is under it.
     pub installation_url: String,
+    /// Opens the address an invite was sent to.
+    pub keys: Arc<dyn sid_keys::KeyManager>,
 }
 
 /// The OAuth endpoints of one installation.
 pub struct OAuth {
     storage: Arc<dyn StorageBackend>,
+    keys: Arc<dyn sid_keys::KeyManager>,
     oauth2: Arc<OAuth2Server>,
     jwt: Option<Arc<JwtService>>,
     issuers: Arc<IssuerRegistry>,
@@ -550,6 +554,7 @@ impl OAuth {
             rate_limiter: RateLimiter::new(parts.cache.clone()),
             rate_limit_stats: Arc::new(RateLimitStats::new(parts.cache)),
             storage: parts.storage,
+            keys: parts.keys,
             oauth2: parts.oauth2,
             jwt: parts.jwt,
             issuers: parts.issuers,

@@ -242,6 +242,23 @@ impl Maintenance {
                 })
             }),
         ));
+        // What invites nobody can use or recover any more still hold: the
+        // acceptances and the applications' data. No read gives them back by
+        // then. Idempotent, so no job lock.
+        jobs.push(Job::shared(
+            "invitation_result_purge",
+            hour,
+            FirstRun::AtStart,
+            with(|s| {
+                Box::pin(async move {
+                    match s.purge_invitation_results(Timestamp::now()).await {
+                        Ok(0) => {}
+                        Ok(n) => info!("Dropped the data of {n} ended invites"),
+                        Err(e) => warn!("invitation result purge failed: {e}"),
+                    }
+                })
+            }),
+        ));
         // Facts every destination accepted. Idempotent, so no job lock. At the
         // start too: an installation released while idle may never run for a
         // whole interval.

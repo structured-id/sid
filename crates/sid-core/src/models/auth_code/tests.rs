@@ -42,6 +42,7 @@ fn make_code(expires_in: Duration, used: bool) -> AuthorizationCode {
         issuer_site: None,
         invitation_confirmation: None,
         own_use: None,
+        invitation: None,
     }
 }
 
@@ -112,6 +113,7 @@ fn test_exchange_valid_code_consumes_self() {
         issuer_site: Some(site()),
         invitation_confirmation: Some(confirmation.clone()),
         own_use: None,
+        invitation: None,
     };
 
     let exchanged = code.exchange().expect("exchange should succeed");
@@ -159,6 +161,7 @@ fn test_exchanged_code_reads_without_a_copy_profile_id() {
         issuer_site: None,
         invitation_confirmation: None,
         own_use: None,
+        invitation: None,
     };
     let exchanged = code.exchange().expect("exchange should succeed");
     assert_eq!(exchanged.client_id(), "test-client");

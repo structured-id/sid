@@ -3040,6 +3040,52 @@ impl StorageBackend for CoordinodeBackend {
         CoordinodeBackend::purge_ended_received_invitations(self).await
     }
 
+    async fn create_invite_with_payload(
+        &self,
+        invite: &Invite,
+        payload: &sid_core::models::ApplicationPayload,
+        ctx: MutationContext,
+    ) -> Result<()> {
+        CoordinodeBackend::create_invite_with_payload(self, invite, payload, ctx).await
+    }
+
+    async fn invitation_standing(
+        &self,
+        profile: ProfileId,
+        id: InviteId,
+    ) -> Result<sid_core::models::InvitationStanding> {
+        CoordinodeBackend::invitation_standing(self, profile, id).await
+    }
+
+    async fn accepted_invitation(
+        &self,
+        profile: ProfileId,
+        id: InviteId,
+    ) -> Result<
+        Option<(
+            sid_core::models::AcceptedInvitation,
+            Option<sid_core::models::ApplicationPayload>,
+        )>,
+    > {
+        CoordinodeBackend::accepted_invitation(self, profile, id).await
+    }
+
+    async fn export_invitation_results(&self) -> Result<sid_core::models::InvitationResults> {
+        CoordinodeBackend::export_invitation_results(self).await
+    }
+
+    async fn import_accepted_invitation(
+        &self,
+        accepted: &sid_core::models::AcceptedInvitation,
+        ctx: MutationContext,
+    ) -> Result<bool> {
+        CoordinodeBackend::import_accepted_invitation(self, accepted, ctx).await
+    }
+
+    async fn purge_invitation_results(&self, now: Timestamp) -> Result<u64> {
+        CoordinodeBackend::purge_invitation_results(self, now).await
+    }
+
     async fn revoke_invite(&self, id: InviteId, ctx: MutationContext) -> Result<()> {
         CoordinodeBackend::revoke_invite(self, id, ctx).await
     }

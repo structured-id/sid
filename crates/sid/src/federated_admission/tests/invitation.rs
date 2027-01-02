@@ -119,13 +119,14 @@ impl Installed {
     }
 
     /// Enter as the holder of `issued` for the invitation `id`, whose
-    /// confirmation is `confirmation`.
+    /// confirmation is `confirmation`: the record, and the invitation the
+    /// session then keeps.
     async fn enter_invited(
         &self,
         issued: &Issued,
         id: InviteId,
         confirmation: &InvitationConfirmation,
-    ) -> Result<Record, Refused> {
+    ) -> Result<(Record, Option<InviteId>), Refused> {
         let presentation = self.present(issued);
         admit(
             self.storage.as_ref(),
@@ -151,7 +152,7 @@ impl Installed {
             SystemTime::now(),
         )
         .await
-        .map(|admitted| admitted.record)
+        .map(|admitted| (admitted.record, admitted.invitation))
     }
 
     async fn uses(&self, invite: InviteId) -> u32 {
@@ -192,15 +193,18 @@ async fn a_confirmed_holder_registers_by_the_invitation_once() {
             }
         };
         let first = i.enter_invited(&holder, invite, &confirmation).await;
-        let first = first.unwrap_or_else(|e| panic!("{route}: {e:?}"));
+        let (first, confirmed) = first.unwrap_or_else(|e| panic!("{route}: {e:?}"));
         assert!(first.created, "{route}");
+        assert_eq!(confirmed, Some(invite), "{route}");
         assert_eq!(i.uses(invite).await, 1, "{route}");
 
-        let again = i
+        // An account that is there already may still accept the invitation.
+        let (again, confirmed) = i
             .enter_invited(&holder, invite, &confirmation)
             .await
             .unwrap();
         assert!(!again.created, "{route}");
+        assert_eq!(confirmed, Some(invite), "{route}");
         assert_eq!(again.profile.id, first.profile.id, "{route}");
         assert_eq!(i.uses(invite).await, 1, "{route}");
     }
@@ -290,7 +294,9 @@ async fn nobody_elses_word_opens_the_invitation() {
 
         i.enrolling(EnrollmentMode::Open).await;
         let entered = i.enter_invited(&holder, invite, &confirmation).await;
-        assert!(entered.unwrap().created, "{whose}");
+        let (record, confirmed) = entered.unwrap();
+        assert!(record.created, "{whose}");
+        assert_eq!(confirmed, None, "{whose}");
         assert_eq!(i.uses(invite).await, 0, "{whose}");
     }
 }
