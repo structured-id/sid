@@ -205,14 +205,7 @@ fn absence(error: NetError) -> Result<PublishedSite, Unread> {
         NetError::Dns(DnsError::DnssecBogus) => return Err(Unread::Bogus),
         NetError::Dns(DnsError::Nsec {
             response, proof, ..
-        }) => match proof {
-            Proof::Bogus => return Err(Unread::Bogus),
-            Proof::Indeterminate => false,
-            Proof::Secure | Proof::Insecure => matches!(
-                response.metadata.response_code,
-                ResponseCode::NXDomain | ResponseCode::NoError
-            ),
-        },
+        }) => denied(response.metadata.response_code, *proof)?,
         NetError::Dns(DnsError::NoRecordsFound(none)) => match none.response_code {
             ResponseCode::NXDomain => true,
             // Name servers without an SOA are a referral, not NODATA.
@@ -225,6 +218,19 @@ fn absence(error: NetError) -> Result<PublishedSite, Unread> {
         Ok(PublishedSite::NoRecord)
     } else {
         Err(Unread::unresolved(error))
+    }
+}
+
+/// Whether a denial with `code` that the validator judged `proof` settles
+/// that there is no record: one proven, or one of a zone proven unsigned.
+fn denied(code: ResponseCode, proof: Proof) -> Result<bool, Unread> {
+    match proof {
+        Proof::Bogus => Err(Unread::Bogus),
+        Proof::Indeterminate => Ok(false),
+        Proof::Secure | Proof::Insecure => Ok(matches!(
+            code,
+            ResponseCode::NXDomain | ResponseCode::NoError
+        )),
     }
 }
 

@@ -221,7 +221,15 @@ async fn an_invitation_for_a_username_appears_in_its_holders_account() {
     assert_eq!(received.application_name, "");
     assert_eq!(Some(&received.open_url), invite.link.as_ref());
     assert!(received.received_at.is_some());
-    assert_eq!(received.expires_at, invite.expires_at);
+    // The deadline the invitation really has: the stored one, which a store
+    // keeps less finely than the answer to the creation states it.
+    let id: InviteId = invite.id.clone().unwrap().try_into().unwrap();
+    let stored = i.storage.get_invite(id).await.unwrap().unwrap();
+    let shown = received.expires_at.expect("an invitation that ends");
+    assert_eq!(
+        jiff::Timestamp::new(shown.seconds, shown.nanos).unwrap(),
+        stored.expires_at.unwrap()
+    );
 
     assert!(i.received(&other).await.is_empty());
     let refused = i.dismiss(&other, &invite).await.unwrap_err();
@@ -232,7 +240,6 @@ async fn an_invitation_for_a_username_appears_in_its_holders_account() {
     i.dismiss(&holder, &invite).await.unwrap();
     i.dismiss(&holder, &invite).await.unwrap();
     assert!(i.received(&holder).await.is_empty());
-    let id: InviteId = invite.id.clone().unwrap().try_into().unwrap();
     let stored = i.storage.get_invite(id).await.unwrap().unwrap();
     assert!(stored.is_usable());
 

@@ -795,26 +795,34 @@ impl Account {
         );
         command
             .execute(&*self.storage, || async {
-                let stored = self
-                    .storage
-                    .get_notification_preferences(profile_id)
-                    .await?;
-                let mut preferences = NotificationPreferences::in_force(profile_id, stored);
-                for category in &chosen {
-                    preferences.choose(category.clone());
+                // Another change saved meanwhile is read again and kept: each
+                // round that saves nothing is one some other change saved in.
+                loop {
+                    let stored = self
+                        .storage
+                        .get_notification_preferences(profile_id)
+                        .await?;
+                    let mut preferences =
+                        NotificationPreferences::in_force(profile_id, stored.clone());
+                    for category in &chosen {
+                        preferences.choose(category.clone());
+                    }
+                    preferences.updated_at = jiff::Timestamp::now();
+                    let view = preferences_to_proto(&preferences);
+                    let ctx = own_ctx(
+                        profile_id,
+                        "notifications.preferences_changed",
+                        profile_id.to_string(),
+                    )
+                    .with_operation(command.completion(view.encode_to_vec()));
+                    if self
+                        .storage
+                        .save_notification_preferences(&preferences, stored.as_ref(), ctx)
+                        .await?
+                    {
+                        return Ok(view);
+                    }
                 }
-                preferences.updated_at = jiff::Timestamp::now();
-                let view = preferences_to_proto(&preferences);
-                let ctx = own_ctx(
-                    profile_id,
-                    "notifications.preferences_changed",
-                    profile_id.to_string(),
-                )
-                .with_operation(command.completion(view.encode_to_vec()));
-                self.storage
-                    .save_notification_preferences(&preferences, ctx)
-                    .await?;
-                Ok(view)
             })
             .await
             .map_err(CommandError::refusal)

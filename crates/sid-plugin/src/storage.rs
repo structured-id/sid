@@ -2917,12 +2917,16 @@ pub trait StorageBackend:
         profile_id: ProfileId,
     ) -> Result<Option<sid_core::models::notification::NotificationPreferences>>;
 
-    /// Save notification preferences for a profile (upsert).
+    /// Save the notification preferences of a profile in place of `replaced`,
+    /// as they were read (`None`: none were stored). `false`, with nothing
+    /// written, where others are stored by now: the caller reads them and
+    /// makes its change to those.
     async fn save_notification_preferences(
         &self,
         preferences: &sid_core::models::notification::NotificationPreferences,
+        replaced: Option<&sid_core::models::notification::NotificationPreferences>,
         ctx: MutationContext,
-    ) -> Result<()>;
+    ) -> Result<bool>;
 
     // === PUSH SUBSCRIPTIONS ===
     //

@@ -1118,7 +1118,7 @@ async fn activity(source: &SqliteBackend, installation: &Installation, profile: 
     consent.grant_scopes(installation.resource.id, &["openid".to_owned()]);
     source.create_consent(&consent, ctx()).await.unwrap();
     source
-        .save_notification_preferences(&NotificationPreferences::defaults(profile.id), ctx())
+        .save_notification_preferences(&NotificationPreferences::defaults(profile.id), None, ctx())
         .await
         .unwrap();
     assert!(

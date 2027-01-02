@@ -2715,7 +2715,10 @@ pub async fn test_scim_outbound_roundtrip(backend: &dyn StorageBackend) {
     );
 }
 
-/// Notification preferences are stored per profile and replaced on save.
+/// Notification preferences are stored per profile and replaced on a save
+/// made over the ones that were read; one made over others writes nothing.
+/// Bug prevented: of two changes read from the same preferences, the later
+/// save undoing the earlier.
 pub async fn test_notification_preferences_roundtrip(backend: &dyn StorageBackend) {
     use sid_core::models::notification::NotificationPreferences;
 
@@ -2732,35 +2735,35 @@ pub async fn test_notification_preferences_roundtrip(backend: &dyn StorageBacken
             .is_none()
     );
 
-    let mut prefs = NotificationPreferences::defaults(profile.id);
-    backend
-        .save_notification_preferences(&prefs, test_audit())
-        .await
-        .unwrap();
-    assert_eq!(
+    let stored = async || {
         backend
             .get_notification_preferences(profile.id)
             .await
             .unwrap()
             .expect("stored")
-            .categories,
-        prefs.categories
-    );
-
-    prefs.categories.retain(|c| c.category.is_mandatory());
-    backend
-        .save_notification_preferences(&prefs, test_audit())
-        .await
-        .unwrap();
-    assert_eq!(
+    };
+    let save = async |prefs: &_, replaced: Option<&_>| {
         backend
-            .get_notification_preferences(profile.id)
+            .save_notification_preferences(prefs, replaced, test_audit())
             .await
             .unwrap()
-            .unwrap()
-            .categories,
-        prefs.categories
-    );
+    };
+
+    let mut prefs = NotificationPreferences::defaults(profile.id);
+    let first = prefs.clone();
+    assert!(save(&prefs, None).await);
+    let read = stored().await;
+    assert_eq!(read.categories, prefs.categories);
+
+    prefs.categories.retain(|c| c.category.is_mandatory());
+    assert!(!save(&prefs, None).await, "others are stored by now");
+    assert_eq!(stored().await, read);
+    assert!(save(&prefs, Some(&read)).await);
+    let changed = stored().await;
+    assert_eq!(changed.categories, prefs.categories);
+
+    assert!(!save(&first, Some(&read)).await, "replaced meanwhile");
+    assert_eq!(stored().await, changed);
 }
 
 pub async fn test_session_delete_by_profile(backend: &dyn StorageBackend) {

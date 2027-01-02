@@ -200,7 +200,7 @@ impl Pushing {
         });
         self.d
             .storage
-            .save_notification_preferences(&preferences, audit())
+            .save_notification_preferences(&preferences, None, audit())
             .await
             .unwrap();
     }

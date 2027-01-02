@@ -53,6 +53,19 @@ fn insert_error(what: &str, e: sqlx::Error) -> SidError {
     }
 }
 
+/// The notification preferences of `profile_id` stored as `categories`.
+fn stored_preferences(
+    profile_id: ProfileId,
+    (categories, updated_at): (serde_json::Value, PgTime),
+) -> SidResult<sid_core::models::notification::NotificationPreferences> {
+    Ok(sid_core::models::notification::NotificationPreferences {
+        profile_id,
+        categories: serde_json::from_value(categories)
+            .map_err(|e| SidError::Storage(format!("notification preferences: {e}")))?,
+        updated_at: updated_at.jiff(),
+    })
+}
+
 /// Insert `entry` into the outbound DLQ within `tx`; an existing id is
 /// `Conflict`.
 async fn insert_dlq_entry(
@@ -11295,40 +11308,23 @@ impl StorageBackend for PostgresBackend {
         &self,
         profile_id: ProfileId,
     ) -> SidResult<Option<sid_core::models::notification::NotificationPreferences>> {
-        let row: Option<(serde_json::Value, PgTime)> = sqlx::query_as(
+        sqlx::query_as(
             "SELECT preferences, updated_at FROM notification_preferences WHERE profile_id = $1",
         )
         .bind(profile_id)
         .fetch_optional(&self.pool)
         .await
-        .map_err(|e| SidError::Storage(format!("Get notification preferences failed: {}", e)))?;
-
-        match row {
-            Some((prefs_json, updated_at)) => {
-                let categories: Vec<sid_core::models::notification::CategoryPreference> =
-                    serde_json::from_value(prefs_json).map_err(|e| {
-                        SidError::Storage(format!(
-                            "Failed to deserialize notification preferences: {}",
-                            e
-                        ))
-                    })?;
-                Ok(Some(
-                    sid_core::models::notification::NotificationPreferences {
-                        profile_id,
-                        categories,
-                        updated_at: updated_at.jiff(),
-                    },
-                ))
-            }
-            None => Ok(None),
-        }
+        .map_err(|e| SidError::Storage(format!("Get notification preferences failed: {}", e)))?
+        .map(|row| stored_preferences(profile_id, row))
+        .transpose()
     }
 
     async fn save_notification_preferences(
         &self,
         preferences: &sid_core::models::notification::NotificationPreferences,
+        replaced: Option<&sid_core::models::notification::NotificationPreferences>,
         audit: MutationContext,
-    ) -> SidResult<()> {
+    ) -> SidResult<bool> {
         let mut tx = self
             .pool
             .begin()
@@ -11341,17 +11337,39 @@ impl StorageBackend for PostgresBackend {
             ))
         })?;
 
-        sqlx::query(
-            "INSERT INTO notification_preferences (profile_id, preferences, updated_at) \
-             VALUES ($1, $2, $3) \
-             ON CONFLICT (profile_id) DO UPDATE SET preferences = $2, updated_at = $3",
+        let held = sqlx::query_as(
+            "SELECT preferences, updated_at FROM notification_preferences WHERE profile_id = $1 \
+             FOR UPDATE",
         )
         .bind(preferences.profile_id)
-        .bind(&prefs_json)
-        .bind(preferences.updated_at.pg())
-        .execute(&mut *tx)
+        .fetch_optional(&mut *tx)
         .await
-        .map_err(|e| SidError::Storage(format!("Save notification preferences failed: {}", e)))?;
+        .map_err(|e| SidError::Storage(format!("Read notification preferences failed: {}", e)))?
+        .map(|row| stored_preferences(preferences.profile_id, row))
+        .transpose()?;
+        if held.as_ref() != replaced {
+            return Ok(false);
+        }
+        // No row to lock: of two first saves the later finds the earlier's.
+        let statement = if held.is_some() {
+            "UPDATE notification_preferences SET preferences = $2, updated_at = $3 \
+             WHERE profile_id = $1"
+        } else {
+            "INSERT INTO notification_preferences (profile_id, preferences, updated_at) \
+             VALUES ($1, $2, $3) ON CONFLICT (profile_id) DO NOTHING"
+        };
+        let saved = sqlx::query(statement)
+            .bind(preferences.profile_id)
+            .bind(&prefs_json)
+            .bind(preferences.updated_at.pg())
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| {
+                SidError::Storage(format!("Save notification preferences failed: {}", e))
+            })?;
+        if saved.rows_affected() == 0 {
+            return Ok(false);
+        }
 
         Self::audit_in_tx(
             &mut tx,
@@ -11362,7 +11380,7 @@ impl StorageBackend for PostgresBackend {
         tx.commit()
             .await
             .map_err(|e| SidError::Storage(e.to_string()))?;
-        Ok(())
+        Ok(true)
     }
 
     // === INTEGRITY VERIFICATION ===

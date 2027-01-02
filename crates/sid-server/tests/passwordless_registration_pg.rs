@@ -400,7 +400,8 @@ async fn passwordless_registration() {
             }
         }
         store_mode(storage.as_ref(), EnrollmentMode::InviteOnly).await;
-        an_ended_invitation_registers_nobody(installation(storage), administrator.id).await;
+        an_ended_invitation_registers_nobody(installation(storage.clone()), administrator.id).await;
+        a_page_that_drops_the_context_spends_no_code(installation(storage), administrator.id).await;
     })
     .await;
 }
@@ -898,6 +899,70 @@ async fn an_ended_invitation_registers_nobody(
         assert_eq!(reason(&refused), "REGISTRATION_RESTRICTED", "{refused:?}");
     }
     assert!(i.holder(&principal).await.is_none());
+}
+
+/// At an application's page on another site than the public URL the browser
+/// keeps no cookie, so the addressee of a mailed invitation is refused there
+/// before a code is mailed, and a code already mailed stays unspent: it still
+/// confirms the address at the installation's own page. Bug prevented: a code
+/// spent for a registration whose next step finds no context.
+async fn a_page_that_drops_the_context_spends_no_code(
+    i: Installation,
+    creator: sid_core::models::ProfileId,
+) {
+    use sid_core::models::{Application, ApplicationId, ApplicationPages, PagePurpose, ProjectId};
+    const ELSEWHERE: &str = "https://shop.example.net";
+    let now = jiff::Timestamp::now();
+    let paths = [(PagePurpose::Invitation, "/invited".to_owned())];
+    let app = Application {
+        id: ApplicationId::generate(),
+        project_id: ProjectId::SYSTEM,
+        name: "Shop".into(),
+        system: None,
+        operated_by_organization: false,
+        pages: Some(ApplicationPages::register(ELSEWHERE, paths, None).unwrap()),
+        revision: 0,
+        created_at: now,
+        updated_at: now,
+    };
+    i.storage
+        .create_application(&app, None, None, AuditEntry::system("test", "pages").into())
+        .await
+        .unwrap();
+    let principal = address("dropped");
+    let invite = mailed_invite(&i, creator, &principal).await;
+    let elsewhere = |mut request: Request<_>| {
+        let origin = ELSEWHERE.parse().unwrap();
+        request.metadata_mut().insert("origin", origin);
+        request
+    };
+    let asked = StartEmailRegistrationRequest {
+        principal: principal.clone(),
+        invite_code: Some(invite.code.clone()),
+        ..Default::default()
+    };
+    let refused = i
+        .auth
+        .start_email_registration(elsewhere(Request::new(asked)))
+        .await
+        .unwrap_err();
+    assert_eq!(reason(&refused), "FEATURE_NOT_CONFIGURED", "{refused:?}");
+
+    let started = i
+        .start_invited(Client::Page, &principal, Some(&invite.code))
+        .await
+        .unwrap();
+    let code = i.mailed_code(&started).await;
+    let mut request = Request::new(VerifyEmailRegistrationRequest {
+        otp_session_id: started.otp_session_id.clone(),
+        code: code.clone(),
+    });
+    request
+        .metadata_mut()
+        .insert("origin", ELSEWHERE.parse().unwrap());
+    let refused = i.auth.verify_email_registration(request).await.unwrap_err();
+    assert_eq!(reason(&refused), "FEATURE_NOT_CONFIGURED", "{refused:?}");
+    i.confirm(Client::Page, &started, &code).await;
 }
 
 /// The context is no session: as a bearer it authenticates no account call,

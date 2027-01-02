@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use parking_lot::Mutex;
-use sid_proto::sid::v1::federation::FindSiteResponse;
+use sid_proto::sid::v1::federation::ResolveServedDomainResponse;
 use sid_proto::sid::v1::federation::site_lookup_service_server::{
     SiteLookupService, SiteLookupServiceServer,
 };
@@ -9,12 +9,13 @@ use tonic::transport::{Certificate, Identity, Server, ServerTlsConfig};
 use tonic::{Request, Response, Status};
 
 use super::*;
+use crate::grpc_error::refuse::dependency_unavailable;
 use crate::grpc_error::{ApiError, ErrorReason};
 
 const DOMAIN: &str = "acme.example";
 
 /// What a host answers every lookup with.
-type Answer = Result<FindSiteResponse, ErrorReason>;
+type Answer = Result<ResolveServedDomainResponse, Status>;
 
 /// The lookup of one host, keeping the domain and authority of each call.
 struct Lookup {
@@ -24,10 +25,10 @@ struct Lookup {
 
 #[tonic::async_trait]
 impl SiteLookupService for Lookup {
-    async fn find_site(
+    async fn resolve_served_domain(
         &self,
-        request: Request<FindSiteRequest>,
-    ) -> Result<Response<FindSiteResponse>, Status> {
+        request: Request<ResolveServedDomainRequest>,
+    ) -> Result<Response<ResolveServedDomainResponse>, Status> {
         let authority = request
             .extensions()
             .get::<http::uri::Authority>()
@@ -36,10 +37,7 @@ impl SiteLookupService for Lookup {
         self.calls
             .lock()
             .push((request.into_inner().domain, authority));
-        self.answer
-            .clone()
-            .map(Response::new)
-            .map_err(|reason| ApiError::new(reason, "refused").into())
+        self.answer.clone().map(Response::new)
     }
 }
 
@@ -127,8 +125,8 @@ where
     }
 }
 
-fn site() -> FindSiteResponse {
-    FindSiteResponse {
+fn site() -> ResolveServedDomainResponse {
+    ResolveServedDomainResponse {
         mount: "https://login.acme.example/i/0123456789abcdef0123456789abcdef".into(),
         certificate: vec![1],
         chain: vec![vec![2]],
@@ -136,7 +134,7 @@ fn site() -> FindSiteResponse {
 }
 
 fn answered() -> DomainSite {
-    let FindSiteResponse {
+    let ResolveServedDomainResponse {
         mount,
         certificate,
         chain,
@@ -146,6 +144,13 @@ fn answered() -> DomainSite {
         certificate,
         chain,
     })
+}
+
+/// A host's decision about a domain, of the type the contract names.
+fn precondition(kind: &str) -> Status {
+    ApiError::new(ErrorReason::InvalidState, "refused")
+        .with_precondition(kind, "FederationSite", "the host decided")
+        .into()
 }
 
 /// Connections trusting the certificates of `hosts`.
@@ -182,10 +187,11 @@ async fn a_host_answers_only_as_the_domain_or_a_proven_name() {
     assert_eq!(found, Ok(answered()));
 }
 
-// A host that does not answer leaves the next one to be asked; one that
-// decided ends the lookup, and no host at all is a failure to repeat, never
-// an absent site. Bug prevented: a backup host overruling the first one's
-// refusal, or an outage read as a domain without a site.
+// A host that does not answer, or cannot decide now, leaves the next one to
+// be asked; one that decided, that it serves no such domain or that no one
+// address can be named, ends the lookup; and no host at all is a failure to
+// repeat, never an absent site. Bug prevented: a backup host overruling the
+// first one's refusal, or an outage read as a decision.
 #[tokio::test]
 async fn the_next_host_is_asked_only_when_one_is_away() {
     let gone = {
@@ -196,23 +202,30 @@ async fn the_next_host_is_asked_only_when_one_is_away() {
             name_proven: false,
         }
     };
-    let refusing = Host::named(DOMAIN, Err(ErrorReason::InvalidState)).await;
+    let undecided = dependency_unavailable("the site's certificate status", "no list");
+    let undecided = Host::named(DOMAIN, Err(undecided)).await;
     let serving = Host::named(DOMAIN, Ok(site())).await;
-    let peers = trusting(&[&refusing, &serving]);
 
-    let found = ask(&peers, DOMAIN, &[gone.clone(), serving.listener(false)]).await;
-    assert_eq!(found, Ok(answered()));
+    let peers = trusting(&[&undecided, &serving]);
+    for first in [gone.clone(), undecided.listener(false)] {
+        let found = ask(&peers, DOMAIN, &[first, serving.listener(false)]).await;
+        assert_eq!(found, Ok(answered()));
+    }
     serving.calls.lock().clear();
 
-    let listeners = [refusing.listener(false), serving.listener(false)];
-    let refused = ask(&peers, DOMAIN, &listeners).await;
-    assert!(
-        matches!(refused, Err(SiteLookupError::Refused(_))),
-        "{refused:?}"
-    );
-    assert!(serving.calls.lock().is_empty());
+    for kind in ["DOMAIN_NOT_SERVED", "DOMAIN_ENTRY_UNDETERMINED"] {
+        let refusing = Host::named(DOMAIN, Err(precondition(kind))).await;
+        let peers = trusting(&[&refusing, &serving]);
+        let listeners = [refusing.listener(false), serving.listener(false)];
+        let refused = ask(&peers, DOMAIN, &listeners).await;
+        assert!(
+            matches!(refused, Err(SiteLookupError::Refused(_))),
+            "{kind}: {refused:?}"
+        );
+        assert!(serving.calls.lock().is_empty(), "{kind}");
+    }
 
-    for listeners in [vec![gone], Vec::new()] {
+    for listeners in [vec![gone], vec![undecided.listener(false)], Vec::new()] {
         let away = ask(&peers, DOMAIN, &listeners).await;
         assert!(
             matches!(away, Err(SiteLookupError::Unavailable(_))),

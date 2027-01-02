@@ -4081,9 +4081,10 @@ impl StorageBackend for SqliteBackend {
     async fn save_notification_preferences(
         &self,
         preferences: &sid_core::models::notification::NotificationPreferences,
+        replaced: Option<&sid_core::models::notification::NotificationPreferences>,
         ctx: MutationContext,
-    ) -> SidResult<()> {
-        self.save_notification_preferences_impl(preferences, ctx)
+    ) -> SidResult<bool> {
+        self.save_notification_preferences_impl(preferences, replaced, ctx)
             .await
     }
     async fn set_push_subscription(

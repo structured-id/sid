@@ -8,7 +8,7 @@ use sid::federation_site::{FederationSite, FederationSiteError};
 use sid_infra::grpc_error::refuse::{dependency_unavailable, internal, invalid_field};
 use sid_infra::grpc_error::{ApiError, ErrorReason};
 use sid_proto::sid::v1::federation::site_lookup_service_server::SiteLookupService;
-use sid_proto::sid::v1::federation::{FindSiteRequest, FindSiteResponse};
+use sid_proto::sid::v1::federation::{ResolveServedDomainRequest, ResolveServedDomainResponse};
 use tonic::{Request, Response, Status};
 
 /// The status a lookup is refused with. The caller is anybody: what this
@@ -72,16 +72,16 @@ impl SiteLookupServiceImpl {
 
 #[tonic::async_trait]
 impl SiteLookupService for SiteLookupServiceImpl {
-    async fn find_site(
+    async fn resolve_served_domain(
         &self,
-        request: Request<FindSiteRequest>,
-    ) -> Result<Response<FindSiteResponse>, Status> {
+        request: Request<ResolveServedDomainRequest>,
+    ) -> Result<Response<ResolveServedDomainResponse>, Status> {
         let domain = request.into_inner().domain;
         if !sid_core::models::is_full_domain(&domain) {
             return Err(invalid_field("domain", "a whole lowercase domain"));
         }
         let entry = self.site.entry_serving(&domain).await.map_err(refusal)?;
-        Ok(Response::new(FindSiteResponse {
+        Ok(Response::new(ResolveServedDomainResponse {
             mount: entry.mount.to_string(),
             certificate: entry.certificate,
             chain: entry.chain,

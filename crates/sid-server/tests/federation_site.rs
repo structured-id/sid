@@ -113,13 +113,14 @@ fn site_id() -> Uuid {
 // account here, or a refusal telling what this installation lacks.
 #[tokio::test]
 async fn anybody_finds_the_site_of_a_served_domain() {
-    use sid_proto::sid::v1::federation::FindSiteRequest;
+    use sid_proto::sid::v1::federation::ResolveServedDomainRequest;
     use sid_proto::sid::v1::federation::site_lookup_service_server::SiteLookupService;
     let i = installed().await;
     let find = |domain: &str| {
-        i.lookup.find_site(Request::new(FindSiteRequest {
-            domain: domain.to_owned(),
-        }))
+        i.lookup
+            .resolve_served_domain(Request::new(ResolveServedDomainRequest {
+                domain: domain.to_owned(),
+            }))
     };
     let early = find("b.sid.example.com").await.unwrap_err();
 

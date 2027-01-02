@@ -131,6 +131,70 @@ fn only_a_denial_is_an_absence() {
     ));
 }
 
+// A signed zone's denial counts only with its proof, one of a zone proven
+// unsigned without any; a denial nobody could check leaves the question open
+// (RFC 4033 §5). Bug prevented: a forged or unchecked "no such record"
+// sending the invitation to another authority.
+#[test]
+fn an_unproven_denial_is_no_absence() {
+    for code in [ResponseCode::NXDomain, ResponseCode::NoError] {
+        for proof in [Proof::Secure, Proof::Insecure] {
+            assert!(matches!(denied(code, proof), Ok(true)), "{code} {proof}");
+        }
+        assert!(matches!(denied(code, Proof::Indeterminate), Ok(false)));
+        assert!(matches!(denied(code, Proof::Bogus), Err(Unread::Bogus)));
+    }
+    assert!(matches!(
+        denied(ResponseCode::ServFail, Proof::Secure),
+        Ok(false)
+    ));
+}
+
+// The host's own name is proven only where the whole way to the record is:
+// an alias of an unsigned zone unproves it, and a failed or impossible check
+// of any part states no host at all. Bug prevented: TLS checked for a name
+// that whoever forged the alias chose.
+#[test]
+fn one_unproven_step_unproves_the_host_name() {
+    let name = record_name("acme.example").unwrap();
+    let behind = |alias: Proof, record: Proof| {
+        let target = Name::from_ascii("_structuredid._tcp.sites.example.").unwrap();
+        let mut cname = Record::from_rdata(
+            name.clone(),
+            60,
+            RData::CNAME(hickory_resolver::proto::rr::rdata::CNAME(target.clone())),
+        );
+        cname.proof = alias;
+        let mut served =
+            Record::from_rdata(target, 60, RData::SRV(srv(0, 0, 443, "login.example.")));
+        served.proof = record;
+        let query = Query::query(name.clone(), RecordType::SRV);
+        read(
+            Ok(Lookup::new_with_max_ttl(query, [cname, served])),
+            Signatures::Checked,
+        )
+    };
+    for (alias, record, expected) in [
+        (Proof::Secure, Proof::Secure, true),
+        (Proof::Insecure, Proof::Secure, false),
+        (Proof::Secure, Proof::Insecure, false),
+    ] {
+        let Ok(PublishedSite::At(listeners)) = behind(alias, record) else {
+            panic!("{alias} {record}: no host");
+        };
+        assert_eq!(listeners[0].name_proven, expected, "{alias} {record}");
+    }
+    for (alias, record) in [(Proof::Bogus, Proof::Secure), (Proof::Secure, Proof::Bogus)] {
+        assert!(matches!(behind(alias, record), Err(Unread::Bogus)));
+    }
+    for (alias, record) in [
+        (Proof::Indeterminate, Proof::Secure),
+        (Proof::Secure, Proof::Indeterminate),
+    ] {
+        assert!(matches!(behind(alias, record), Err(Unread::Failed(_))));
+    }
+}
+
 /// A name server on loopback answering every SRV query with `answer` and
 /// every other one with nothing, all unsigned and with `code`.
 async fn name_server(code: ResponseCode, answer: Option<SRV>) -> SocketAddr {

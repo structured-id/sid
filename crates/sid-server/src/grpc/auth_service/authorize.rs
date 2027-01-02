@@ -462,6 +462,24 @@ impl AuthServiceImpl {
         }
     }
 
+    /// Refuse a registration with a confirmed address at a page whose browser
+    /// drops the cookie its context is held in: the step after the code could
+    /// not present it. Such a page sends the user to the installation's own
+    /// registration page (`PublicUiSettings.passkey_pages`).
+    pub(crate) async fn admit_registration_page(
+        &self,
+        metadata: &MetadataMap,
+    ) -> Result<(), Status> {
+        if self.page_drops_session(metadata).await? {
+            return Err(super::page_refusal(
+                sid::action_pages::PageError::NotRegistered(
+                    sid_core::models::PagePurpose::Registration,
+                ),
+            ));
+        }
+        Ok(())
+    }
+
     /// Who completes a ceremony sent with `metadata`, addressed as
     /// `addressed` names: a native client, this authority's sign-in page, or
     /// another page that may run the issuer's local sign-in

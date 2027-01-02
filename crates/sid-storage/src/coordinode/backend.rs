@@ -3162,9 +3162,10 @@ impl StorageBackend for CoordinodeBackend {
     async fn save_notification_preferences(
         &self,
         preferences: &sid_core::models::notification::NotificationPreferences,
+        replaced: Option<&sid_core::models::notification::NotificationPreferences>,
         ctx: MutationContext,
-    ) -> Result<()> {
-        CoordinodeBackend::save_notification_preferences(self, preferences, ctx).await
+    ) -> Result<bool> {
+        CoordinodeBackend::save_notification_preferences(self, preferences, replaced, ctx).await
     }
 
     // === PUSH SUBSCRIPTIONS ===

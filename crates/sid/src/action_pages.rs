@@ -454,7 +454,10 @@ fn own_page_of(pages: &AccountPages, purpose: PagePurpose) -> Option<Url> {
 
 /// Whether `purpose` is completed by a response that sets the session cookie.
 /// A password reset is not: the sign-in after it is optional, and left out
-/// where the cookie would be dropped ([`ActionPages::drops_session`]).
+/// where the cookie would be dropped ([`ActionPages::drops_session`]). Nor is
+/// a registration, which may sign nobody in; the one confirming an address by
+/// a mailed code holds its context in a cookie, so its start is refused at a
+/// page that would drop that one.
 fn sets_session(purpose: PagePurpose) -> bool {
     match purpose {
         PagePurpose::SignIn | PagePurpose::MagicLink => true,

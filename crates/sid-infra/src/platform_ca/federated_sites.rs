@@ -13,7 +13,7 @@ use sid_plugin::federated_sites::{
     AnsweredSite, DomainSite, FederatedSites, SiteLookupError, Unpublished,
 };
 use sid_plugin::invitation_notice::NoticeError;
-use sid_proto::sid::v1::federation::FindSiteRequest;
+use sid_proto::sid::v1::federation::ResolveServedDomainRequest;
 use sid_proto::sid::v1::federation::site_lookup_service_client::SiteLookupServiceClient;
 
 use super::invitation_notice::hand_over;
@@ -111,7 +111,7 @@ async fn ask_one(
         .map_err(|e| CallFailure::NotSent(e.to_string()))?;
     SiteLookupServiceClient::with_origin(peer.channel(), peer.origin())
         .max_decoding_message_size(MAX_ANSWER)
-        .find_site(FindSiteRequest {
+        .resolve_served_domain(ResolveServedDomainRequest {
             domain: domain.to_owned(),
         })
         .await

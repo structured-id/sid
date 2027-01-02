@@ -759,12 +759,16 @@ pub async fn import(
             Some(held) if held == *preferences => {}
             Some(_) => return Err(target("the target holds other notification preferences")),
             None => {
-                backend
+                let saved = backend
                     .save_notification_preferences(
                         preferences,
+                        None,
                         audit("import_notification_preferences", &subject),
                     )
                     .await?;
+                if !saved {
+                    return Err(target("the target holds other notification preferences"));
+                }
                 result.settings += 1;
             }
         }

@@ -24,7 +24,7 @@ pub async fn test_notification_preferences_round_trip(backend: &dyn StorageBacke
 
     let saved = NotificationPreferences::defaults(profile.id);
     backend
-        .save_notification_preferences(&saved, test_audit())
+        .save_notification_preferences(&saved, None, test_audit())
         .await
         .unwrap();
     let loaded = backend
@@ -51,9 +51,14 @@ pub async fn test_notification_preferences_replace(backend: &dyn StorageBackend)
         .unwrap();
     let saved = NotificationPreferences::defaults(profile.id);
     backend
-        .save_notification_preferences(&saved, test_audit())
+        .save_notification_preferences(&saved, None, test_audit())
         .await
         .unwrap();
+    let saved = backend
+        .get_notification_preferences(profile.id)
+        .await
+        .unwrap()
+        .expect("saved preferences read back");
 
     let mut changed = saved.clone();
     changed
@@ -64,7 +69,7 @@ pub async fn test_notification_preferences_replace(backend: &dyn StorageBackend)
         .enabled = false;
     changed.updated_at = jiff::Timestamp::now();
     backend
-        .save_notification_preferences(&changed, test_audit())
+        .save_notification_preferences(&changed, Some(&saved), test_audit())
         .await
         .unwrap();
 

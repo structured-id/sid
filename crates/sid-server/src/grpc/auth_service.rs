@@ -3086,6 +3086,7 @@ impl AuthService for AuthServiceImpl {
         request: Request<StartEmailRegistrationRequest>,
     ) -> Result<Response<StartEmailRegistrationResponse>, Status> {
         let (metadata, _, req) = request.into_parts();
+        self.admit_registration_page(&metadata).await?;
         let enabled = self.feature_flags.is_registration_enabled().await;
         self.email_registrations
             .start(
@@ -3128,6 +3129,7 @@ impl AuthService for AuthServiceImpl {
         let client = self
             .page_client(request.metadata(), request.extensions().get())
             .await?;
+        self.admit_registration_page(request.metadata()).await?;
         let sign_ins = self.sign_ins_of(&request);
         let enabled = self.feature_flags.is_registration_enabled().await;
         let req = request.into_inner();

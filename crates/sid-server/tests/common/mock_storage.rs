@@ -8004,9 +8004,10 @@ impl StorageBackend for MockStorage {
     async fn save_notification_preferences(
         &self,
         _: &sid_core::models::notification::NotificationPreferences,
+        _: Option<&sid_core::models::notification::NotificationPreferences>,
         _: MutationContext,
-    ) -> SidResult<()> {
-        Ok(())
+    ) -> SidResult<bool> {
+        unimplemented!("preferences are exercised by the storage conformance suite")
     }
     async fn set_push_subscription(
         &self,

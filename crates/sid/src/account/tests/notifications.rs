@@ -120,6 +120,37 @@ async fn a_change_touches_only_the_categories_it_names() {
     assert!(of("security_alerts").enabled && of("security_alerts").mandatory);
 }
 
+// Changes of different categories made at once all stay. Bug prevented: two
+// tabs reading the same preferences, the later save restoring what the other
+// had just switched off.
+#[tokio::test]
+async fn concurrent_changes_of_different_categories_all_stay() {
+    let storage: Arc<dyn StorageBackend> = storage().await;
+    let account = account(storage.clone());
+    let caller = member(stored_profile(storage.as_ref(), "kim").await);
+    let names = ["login_notifications", "session_reminders", "invitations"];
+    for round in 0..5 {
+        let enabled = round % 2 == 1;
+        let change = async |i: usize| {
+            let key = format!("0192f3a4-7c1e-4b2a-9d4e-3f5a6b7c8e{round}{i}");
+            let operation = operation(storage.as_ref(), &key).await;
+            let request = v1a::UpdateNotificationPreferencesRequest {
+                categories: vec![choice(names[i], enabled, &["email"])],
+            };
+            account
+                .update_notification_preferences(&caller, operation, request)
+                .await
+                .unwrap();
+        };
+        tokio::join!(change(0), change(1), change(2));
+        let now = account.notification_preferences(&caller).await.unwrap();
+        for name in names {
+            let held = now.categories.iter().find(|c| c.category == name).unwrap();
+            assert_eq!(held.enabled, enabled, "round {round}: {name}");
+        }
+    }
+}
+
 // A choice that names nothing known, one category twice, or no channel for
 // security alerts is refused and changes nothing. Bug prevented: a misspelt
 // channel silently dropped, leaving the user without notifications.
