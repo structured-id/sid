@@ -1121,6 +1121,9 @@ async fn activity(source: &SqliteBackend, installation: &Installation, profile: 
         .save_notification_preferences(&NotificationPreferences::defaults(profile.id), None, ctx())
         .await
         .unwrap();
+    // Its sign-out is to end the subscription at the target too.
+    let browser = Session::new(profile.id, None, now + Duration::from_hours(1));
+    source.create_session(&browser, ctx()).await.unwrap();
     assert!(
         source
             .set_push_subscription(
@@ -1129,7 +1132,7 @@ async fn activity(source: &SqliteBackend, installation: &Installation, profile: 
                         "https://push.sid.example.com/browser",
                     ),
                     profile_id: profile.id,
-                    session_id: None,
+                    session_id: Some(browser.id),
                     sealed: b"sealed subscription".to_vec(),
                     set_at: now,
                 },

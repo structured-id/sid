@@ -41,7 +41,7 @@ pub struct PushSubscription {
     pub profile_id: ProfileId,
     /// The session that set it last, whose sign-out or revocation ends it;
     /// the session's expiry does not. `None` for one carried over from
-    /// another store, where that session is not.
+    /// another store after that session ran out.
     pub session_id: Option<SessionId>,
     /// The endpoint and the keys messages are encrypted to, sealed.
     pub sealed: Vec<u8>,

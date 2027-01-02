@@ -3,7 +3,9 @@
 
 use std::collections::{HashMap, HashSet};
 
-use sid_core::models::{AuditEntry, MutationContext, OperationKey, OperationResourceBinding};
+use sid_core::models::{
+    AuditEntry, MutationContext, OperationKey, OperationResourceBinding, PushSubscription,
+};
 use sid_crypto::CryptoPrimitives;
 use sid_plugin::SnapshotRules;
 use sid_plugin::storage::StorageBackend;
@@ -29,6 +31,38 @@ fn invalid(what: impl Into<String>) -> SnapshotError {
 
 fn ensure(holds: bool, what: &str) -> Result<()> {
     if holds { Ok(()) } else { Err(invalid(what)) }
+}
+
+/// Keep `subscription` in the target; `false` when it is not added. One the
+/// target holds already, set there since or by an earlier import, stays. The
+/// session it names may end before this write: one that ran out leaves its
+/// browser subscribed, one signed out takes the browser with it.
+pub(super) async fn restore_push_subscription(
+    backend: &dyn StorageBackend,
+    subscription: &PushSubscription,
+    audit: impl Fn() -> MutationContext,
+) -> Result<bool> {
+    let held = backend
+        .list_push_subscriptions(subscription.profile_id)
+        .await?;
+    if held.iter().any(|s| s.endpoint == subscription.endpoint) {
+        return Ok(false);
+    }
+    if backend.set_push_subscription(subscription, audit()).await? {
+        return Ok(true);
+    }
+    // Refused for its session: the row of one that ran out is still there.
+    let Some(session) = subscription.session_id else {
+        return Ok(false);
+    };
+    if backend.get_session(session).await?.is_none() {
+        return Ok(false);
+    }
+    let kept = PushSubscription {
+        session_id: None,
+        ..subscription.clone()
+    };
+    Ok(backend.set_push_subscription(&kept, audit()).await?)
 }
 
 /// Check the snapshot as a whole before anything uses it: its format, its
@@ -773,24 +807,6 @@ pub async fn import(
             }
         }
     }
-    for subscription in &snapshot.push_subscriptions {
-        let profile = subscription.profile_id;
-        // One the target holds already, set there since or by an earlier
-        // import, stays.
-        let held = backend.list_push_subscriptions(profile).await?;
-        if held.iter().any(|s| s.endpoint == subscription.endpoint) {
-            continue;
-        }
-        if backend
-            .set_push_subscription(
-                subscription,
-                audit("import_push_subscription", &profile.to_string()),
-            )
-            .await?
-        {
-            result.settings += 1;
-        }
-    }
     for (profile, source) in &snapshot.registration_sources {
         if backend
             .import_registration_source(
@@ -1020,6 +1036,13 @@ pub async fn import(
     }
 
     info!(count = snapshot.sessions.len(), "importing sessions...");
+    let now = jiff::Timestamp::now();
+    let live: HashSet<_> = snapshot
+        .sessions
+        .iter()
+        .filter(|s| s.expires_at > now)
+        .map(|s| s.id)
+        .collect();
     // An application session after the IdP session it was authenticated by.
     for session in references_first(
         &snapshot.sessions,
@@ -1034,6 +1057,19 @@ pub async fn import(
             || async { Ok(backend.get_session(session.id).await?.as_ref() == Some(session)) },
         )
         .await?;
+    }
+    // After the sessions whose sign-out ends them. One set by a session that
+    // had run out by now names none.
+    for subscription in &snapshot.push_subscriptions {
+        let restored = PushSubscription {
+            session_id: subscription.session_id.filter(|id| live.contains(id)),
+            ..subscription.clone()
+        };
+        let profile = subscription.profile_id.to_string();
+        let audit = || audit("import_push_subscription", &profile);
+        if restore_push_subscription(backend, &restored, audit).await? {
+            result.settings += 1;
+        }
     }
 
     // Service bindings: the pairwise `sub` of every client.
