@@ -171,6 +171,10 @@ pub enum FederationSiteError {
     /// No certified entry of this installation serves the domain.
     #[error("{0} is not served here")]
     NotServed(String),
+    /// The domain is this installation's, and no one certified entry can be
+    /// named for it: its address lapsed, or several could be meant.
+    #[error("no one certified entry can be named for {0}")]
+    EntryUndetermined(String),
     /// The installation holds no enrollment yet.
     #[error("this installation is not enrolled as a site")]
     NotEnrolled,
@@ -331,11 +335,25 @@ pub struct FederationSite {
 
 /// Which of the certified `mounts` serves `domain`: exactly the one it is
 /// `bound` to, or, unbound, the only one there is, at exactly that host.
-fn entry_for(domain: &str, bound: Option<&str>, mounts: &[Mount]) -> Option<Mount> {
+/// Any other unbound domain is not served; a lapsed binding, or a host that
+/// is one of several entries', names none.
+fn entry_for(
+    domain: &str,
+    bound: Option<&str>,
+    mounts: &[Mount],
+) -> Result<Mount, FederationSiteError> {
+    let undetermined = || FederationSiteError::EntryUndetermined(domain.to_owned());
     match (bound, mounts) {
-        (Some(bound), _) => mounts.iter().find(|m| m.as_str() == bound).cloned(),
-        (None, [only]) if only.host() == domain => Some(only.clone()),
-        (None, _) => None,
+        (Some(bound), _) => mounts
+            .iter()
+            .find(|m| m.as_str() == bound)
+            .cloned()
+            .ok_or_else(undetermined),
+        (None, mounts) if !mounts.iter().any(|m| m.host() == domain) => {
+            Err(FederationSiteError::NotServed(domain.to_owned()))
+        }
+        (None, [only]) => Ok(only.clone()),
+        (None, _) => Err(undetermined()),
     }
 }
 
@@ -458,8 +476,8 @@ impl FederationSite {
         let mounts = &accepted.participant.mounts;
         let mount = if self.shared.is_some() {
             match mounts.as_slice() {
-                [only] => Some(only.clone()),
-                _ => None,
+                [only] => only.clone(),
+                _ => return Err(FederationSiteError::EntryUndetermined(domain.to_owned())),
             }
         } else {
             let bound = self
@@ -469,9 +487,8 @@ impl FederationSite {
                 .into_iter()
                 .flat_map(|settings| settings.served_domains)
                 .find(|served| served.domain == domain);
-            entry_for(domain, bound.as_ref().map(|b| b.mount.as_str()), mounts)
-        }
-        .ok_or_else(not_served)?;
+            entry_for(domain, bound.as_ref().map(|b| b.mount.as_str()), mounts)?
+        };
         Ok(CertifiedEntry {
             mount,
             certificate: held.certificate,

@@ -128,14 +128,23 @@ async fn a_lapsed_binding_is_not_replaced_by_another_entry() {
             .await
             .unwrap()
     );
-    not_served(&i, ENTRY_HOST).await;
-    not_served(&i, "example.com").await;
+    for domain in [ENTRY_HOST, "example.com"] {
+        let answer = i.site.entry_serving(domain).await;
+        assert!(undetermined(&answer), "{domain}: {answer:?}");
+    }
+    not_served(&i, "example.org").await;
+}
+
+/// Whether the domain was refused as held here without one entry to name.
+fn undetermined<T>(answer: &Result<T, FederationSiteError>) -> bool {
+    matches!(answer, Err(FederationSiteError::EntryUndetermined(_)))
 }
 
 // A certificate may list several entries, two of them on one host included.
 // Their hosts then decide nothing: a domain is answered only where it is
-// bound. Bug prevented: an ambiguous domain answered with whichever entry
-// came first.
+// bound, and a host of theirs is refused as held here, never as somebody
+// else's. Bug prevented: an ambiguous domain answered with whichever entry
+// came first, or left to another installation of the same host.
 #[test]
 fn several_entries_answer_only_for_bound_domains() {
     let [first, second] = ["1", "2"].map(|digit| {
@@ -143,17 +152,23 @@ fn several_entries_answer_only_for_bound_domains() {
         Mount::parse(&format!("https://{ENTRY_HOST}/i/{handle}")).unwrap()
     });
     let mounts = [first.clone(), second.clone()];
-    assert_eq!(entry_for(ENTRY_HOST, None, &mounts), None);
+    assert!(undetermined(&entry_for(ENTRY_HOST, None, &mounts)));
+    let other = entry_for("example.com", None, &mounts);
+    assert!(matches!(other, Err(FederationSiteError::NotServed(_))));
     for mount in &mounts {
         assert_eq!(
-            entry_for("example.com", Some(mount.as_str()), &mounts).as_ref(),
-            Some(mount)
+            &entry_for("example.com", Some(mount.as_str()), &mounts).unwrap(),
+            mount
         );
     }
     // The one that is left does not replace the one a domain was bound to.
     let left = &mounts[1..];
-    assert_eq!(entry_for(ENTRY_HOST, Some(first.as_str()), left), None);
-    assert_eq!(entry_for(ENTRY_HOST, None, left), Some(second));
+    assert!(undetermined(&entry_for(
+        ENTRY_HOST,
+        Some(first.as_str()),
+        left
+    )));
+    assert_eq!(entry_for(ENTRY_HOST, None, left).unwrap(), second);
 }
 
 // Only whole lowercase domains are bound, each once, and only to an address

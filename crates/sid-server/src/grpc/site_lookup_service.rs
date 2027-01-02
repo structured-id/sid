@@ -12,7 +12,7 @@ use sid_proto::sid::v1::federation::{FindSiteRequest, FindSiteResponse};
 use tonic::{Request, Response, Status};
 
 /// The status a lookup is refused with. The caller is anybody: what this
-/// installation lacks is in its log, and every domain it does not serve is
+/// installation lacks is in its log, and every domain that is not its own is
 /// refused alike.
 fn refusal(e: FederationSiteError) -> Status {
     if e.undecided() {
@@ -20,6 +20,7 @@ fn refusal(e: FederationSiteError) -> Status {
     }
     match e {
         FederationSiteError::Key(cause) => internal("site key", cause),
+        FederationSiteError::EntryUndetermined(_) => entry_undetermined(),
         e => {
             tracing::debug!(error = %e, "site lookup refused");
             not_served()
@@ -38,6 +39,22 @@ pub fn not_served() -> Status {
         "DOMAIN_NOT_SERVED",
         "FederationSite",
         "no certified address of this host serves the domain",
+    )
+    .into()
+}
+
+/// The refusal of a domain this installation holds without one certified
+/// address to name: unlike [`not_served`], it leaves the domain to nobody
+/// else on the host.
+pub(super) fn entry_undetermined() -> Status {
+    ApiError::new(
+        ErrorReason::InvalidState,
+        "the domain's address cannot be determined",
+    )
+    .with_precondition(
+        "DOMAIN_ENTRY_UNDETERMINED",
+        "FederationSite",
+        "bind the domain to one certified address of the site",
     )
     .into()
 }
