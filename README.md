@@ -360,6 +360,11 @@ buf curl --protocol grpc --schema proto -d '{}' \
 Report a vulnerability privately, as [SECURITY.md](SECURITY.md) describes,
 not in a public issue.
 
+## Funding
+
+[Donate to Structured World](https://sw.foundation/donate?repo=structured-id%2Fsid)
+to support open source development.
+
 ## License
 
 AGPL-3.0-only, see [LICENSE](LICENSE). Copyright 2026 Dmitry Prudnikov, see [NOTICE](NOTICE). Each crate's `Cargo.toml` names its license: `sid-crypto` and `sid-keys` are Apache-2.0 primitives and carry their own license file.
