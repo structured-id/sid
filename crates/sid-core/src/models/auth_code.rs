@@ -8,6 +8,7 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
+use super::invite::InvitationConfirmation;
 use super::own_use::OwnUse;
 use super::site_enrollment::SiteEnrollment;
 use super::{GrantAuthentication, ProfileId, ResourceId, SessionId};
@@ -93,6 +94,11 @@ pub struct AuthorizationCode<O = ProfileId> {
     #[serde(default)]
     pub issuer_site: Option<SiteEnrollment>,
 
+    /// The confirmation that the invitation the client's signed request
+    /// named was delivered to this holder, returned beside the proof.
+    #[serde(default)]
+    pub invitation_confirmation: Option<InvitationConfirmation>,
+
     /// What the session this code redeems into may read as own use of the
     /// organization's application; none where the holder's consent decides.
     pub own_use: Option<OwnUse>,
@@ -171,6 +177,12 @@ impl<O> ExchangedCode<O> {
     /// The issuing installation's enrollment received with that proof.
     pub fn issuer_site(&self) -> Option<&SiteEnrollment> {
         self.inner.issuer_site.as_ref()
+    }
+
+    /// The confirmation of the invitation the client's request named, if one
+    /// was made.
+    pub fn invitation_confirmation(&self) -> Option<&InvitationConfirmation> {
+        self.inner.invitation_confirmation.as_ref()
     }
 
     /// SHA-256 hash of the code (for storage marking).

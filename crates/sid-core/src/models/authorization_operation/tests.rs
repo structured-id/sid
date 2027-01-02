@@ -62,6 +62,7 @@ fn operation(now: Timestamp) -> AuthorizationOperation {
         claim_requests: vec![],
         site_request: None,
         held_disclosure: None,
+        requested_invitation: None,
         session_id: SessionId::generate(),
         profile_id: ProfileId::generate(),
         status: AuthorizationStatus::AwaitingConsent,

@@ -1206,30 +1206,14 @@ async fn a_source_answers_only_a_question_its_client_may_ask() {
     );
 }
 
-// At the source of a direct entry, a site's signed request is what the
-// holder reviews, requires and presents, on both outcomes of an
-// authorization. Without a prior consent the request is held for review
-// with exactly the signed claims (a scope adds none); an approval of the
-// required given name continues into a code whose proof discloses it; the
-// next request is answered at once from that consent with the same
-// disclosure. A holder who refuses the required claim gets access_denied
-// and no Binding is allocated for the site. Bug prevented: the
-// continuation losing the site's request and refusing every approved
-// entry, a required claim refused before the holder could decide, or a
-// Binding made for an entry the holder refused.
-#[tokio::test]
-async fn a_direct_entry_follows_the_holders_decision_on_its_sites_request() {
-    use sid_core::models::consent::{ClaimRequest, ClaimType};
-    use sid_core::models::{AuthorizationStatus, Profile, Session};
-    let i = installed().await;
-    let certificate = i
-        .certificate(i.organization.into_uuid(), &[i.mount.as_str()])
-        .await;
-    i.site.hold(&i.admin, certificate, vec![]).await.unwrap();
+/// The source's issuer serving the organization of `i`'s enrolled site, a
+/// foreign recipient to an installation of another organization, and the
+/// site's client there, registered with the resource its codes are for.
+pub(super) async fn registered_client(
+    i: &Installed,
+) -> (sid_core::models::OidcIssuer, sid_core::models::OAuth2Client) {
     let mount = Mount::parse(&i.mount).unwrap();
     let admission = i.site.admission(&i.admin, &mount).await.unwrap();
-    // The source's issuer serving the site's organization, at an
-    // installation of another organization: a foreign recipient.
     let issuer = sid_authn::issuer::ensure_local_issuer(
         i.storage.as_ref(),
         keys().as_ref(),
@@ -1238,7 +1222,6 @@ async fn a_direct_entry_follows_the_holders_decision_on_its_sites_request() {
     )
     .await
     .unwrap();
-    // The site's client, registered with the resource its codes are for.
     i.storage
         .ensure_system_project(AuditEntry::system("test", "project").into())
         .await
@@ -1302,6 +1285,30 @@ async fn a_direct_entry_follows_the_holders_decision_on_its_sites_request() {
         )
         .await
         .ok();
+    (issuer, client)
+}
+
+// At the source of a direct entry, a site's signed request is what the
+// holder reviews, requires and presents, on both outcomes of an
+// authorization. Without a prior consent the request is held for review
+// with exactly the signed claims (a scope adds none); an approval of the
+// required given name continues into a code whose proof discloses it; the
+// next request is answered at once from that consent with the same
+// disclosure. A holder who refuses the required claim gets access_denied
+// and no Binding is allocated for the site. Bug prevented: the
+// continuation losing the site's request and refusing every approved
+// entry, a required claim refused before the holder could decide, or a
+// Binding made for an entry the holder refused.
+#[tokio::test]
+async fn a_direct_entry_follows_the_holders_decision_on_its_sites_request() {
+    use sid_core::models::consent::{ClaimRequest, ClaimType};
+    use sid_core::models::{AuthorizationStatus, Profile, Session};
+    let i = installed().await;
+    let certificate = i
+        .certificate(i.organization.into_uuid(), &[i.mount.as_str()])
+        .await;
+    i.site.hold(&i.admin, certificate, vec![]).await.unwrap();
+    let (issuer, client) = registered_client(&i).await;
     let presented = Arc::new(RecordedPresentations::new(i.storage.clone()));
     let oauth = crate::test_support::oauth(
         i.storage.clone(),
@@ -2178,10 +2185,11 @@ async fn a_direct_entry_follows_the_holders_decision_on_its_sites_request() {
     // claim and presented only that; the replacement commits one revision
     // on, and X's next entry presents the given name of that revision.
     // Y is its own application of the organization.
+    let app = i.storage.get_application(client.application_id).await;
     let app_y = sid_core::models::Application {
         id: sid_core::models::ApplicationId::generate(),
         name: "Site B, Y".into(),
-        ..app.clone()
+        ..app.unwrap().unwrap()
     };
     let mut y = client.clone();
     y.client_id = format!("{}-y", client.client_id);
@@ -2199,9 +2207,9 @@ async fn a_direct_entry_follows_the_holders_decision_on_its_sites_request() {
         .set_resource_access(
             &sid_core::models::ResourceAccess {
                 client_id: y.client_id.clone(),
-                resource_id: resource.id,
+                resource_id: client.default_resource.unwrap(),
                 scopes: vec![],
-                created_at: now,
+                created_at: jiff::Timestamp::now(),
             },
             AuditEntry::system("test", "access y").into(),
         )
@@ -3433,6 +3441,7 @@ async fn a_withdrawn_site_states_nothing() {
     }
 }
 
+mod confirmed_invitation;
 mod invitation;
 mod publication;
 mod served_domains;

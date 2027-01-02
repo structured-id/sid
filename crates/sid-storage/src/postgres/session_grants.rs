@@ -32,9 +32,9 @@ pub(super) async fn insert_auth_code(tx: &mut Tx<'_>, code: &AuthorizationCode) 
             scopes, code_challenge, nonce, expires_at, created_at, used, resource_id,
             authenticated_at, amr, assurance_level, elevation_level, elevation_until,
             authorizing_session_id, session_id, presentation, issuer_site_certificate,
-            issuer_site_chain, external_sign_in, own_use)
+            issuer_site_chain, external_sign_in, own_use, invitation_confirmation)
         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18,
-            $19, $20, $21, $22, $23)",
+            $19, $20, $21, $22, $23, $24)",
     )
     .bind(&code.code_hash)
     .bind(code.profile_id)
@@ -59,6 +59,12 @@ pub(super) async fn insert_auth_code(tx: &mut Tx<'_>, code: &AuthorizationCode) 
     .bind(code.issuer_site.as_ref().map(|s| s.chain_bytes()))
     .bind(code.authentication.external_sign_in.map(|e| e.as_str()))
     .bind(code.own_use.map(|own| own.stored()))
+    .bind(
+        code.invitation_confirmation
+            .as_ref()
+            .map(|c| c.stored())
+            .transpose()?,
+    )
     .execute(&mut **tx)
     .await
     .map_err(|e| match &e {

@@ -80,6 +80,9 @@ pub struct IdTokenAccount {
     /// The enrollment of the installation that issued that presentation's
     /// passport, received with it.
     pub issuer_site: Option<sid_core::models::SiteEnrollment>,
+    /// The confirmation of the invitation the client's request named, made
+    /// for the same sign-in.
+    pub invitation_confirmation: Option<serde_json::Value>,
 }
 
 impl IdTokenAccount {
@@ -87,6 +90,7 @@ impl IdTokenAccount {
         IdTokenSource {
             presentation: self.presentation.as_ref(),
             issuer_site: self.issuer_site.as_ref(),
+            invitation_confirmation: self.invitation_confirmation.as_ref(),
         }
     }
 }
@@ -465,6 +469,9 @@ pub async fn redeem_code<H: GrantHost>(
             )))
         })?);
         id_token.issuer_site = exchanged.issuer_site().cloned();
+        id_token.invitation_confirmation = exchanged
+            .invitation_confirmation()
+            .and_then(sid_core::models::InvitationConfirmation::claim);
     }
     // The session keeps who its tokens name the user as, for the logout it
     // owes this client when it ends.

@@ -773,6 +773,9 @@ CREATE TABLE IF NOT EXISTS authorization_codes (
     -- enrollment's chain is stored.
     issuer_site_certificate BLOB,
     issuer_site_chain BLOB,
+    -- The confirmation of the invitation the client's request named: the
+    -- claim's JSON.
+    invitation_confirmation BLOB,
     external_sign_in TEXT CHECK (external_sign_in IN ('upstream', 'federated')),
     -- As sessions.own_use, for the session the code redeems into.
     own_use         INTEGER CHECK (own_use >= 0),
@@ -1878,6 +1881,8 @@ CREATE TABLE IF NOT EXISTS authorization_operations (
     claim_requests          TEXT NOT NULL,
     site_request            TEXT,
     held_disclosure         BLOB CHECK (held_disclosure IS NULL OR (length(held_disclosure) = 32 AND site_request IS NOT NULL)),
+    -- The invitation that request named, then the request's digest.
+    requested_invitation    BLOB CHECK (requested_invitation IS NULL OR (length(requested_invitation) = 48 AND site_request IS NOT NULL)),
     session_id              BLOB NOT NULL CHECK (length(session_id) = 16) REFERENCES sessions(id) ON DELETE CASCADE,
     profile_id              BLOB NOT NULL CHECK (length(profile_id) = 16) REFERENCES profiles(id) ON DELETE CASCADE,
     status                  TEXT NOT NULL

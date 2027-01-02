@@ -84,6 +84,11 @@ fn operation_of(row: &sqlx::postgres::PgRow) -> SidResult<AuthorizationOperation
             .map_err(|_| {
                 SidError::Storage("an operation's held condition is not 32 bytes".into())
             })?,
+        requested_invitation: row
+            .try_get::<Option<Vec<u8>>, _>("requested_invitation")
+            .map_err(column("requested_invitation"))?
+            .map(|stored| sid_core::models::RequestedInvitation::from_stored(&stored))
+            .transpose()?,
         session_id: row.try_get("session_id").map_err(column("session_id"))?,
         profile_id: row.try_get("profile_id").map_err(column("profile_id"))?,
         status: status.parse().map_err(SidError::Storage)?,
@@ -353,9 +358,9 @@ impl AuthorizationOperationStore for PostgresBackend {
                 response_type, state, code_challenge, code_challenge_method, nonce, resource_id,
                 scopes, session_id, profile_id, status, revision, decision,
                 created_at, expires_at, decided_at, acr_values, claim_requests, site_request,
-                held_disclosure)
+                held_disclosure, requested_invitation)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17,
-                $18, $19, $20, $21, $22, $23)",
+                $18, $19, $20, $21, $22, $23, $24)",
         )
         .bind(operation.id)
         .bind(operation.issuer_id)
@@ -390,6 +395,7 @@ impl AuthorizationOperationStore for PostgresBackend {
                 .map_err(|e| SidError::Validation(format!("operation site request: {e}")))?,
         )
         .bind(operation.held_disclosure.as_ref().map(<[u8; 32]>::as_slice))
+        .bind(operation.requested_invitation.map(|named| named.stored()))
         .execute(&mut *tx)
         .await
         .map_err(|e| insert_error("authorization operation", e))?;

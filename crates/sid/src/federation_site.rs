@@ -27,7 +27,7 @@ use sid_core::Error as SidError;
 use sid_core::models::{
     AdmissionPublication, AuditEntry, ComparisonReason, InstanceSecret, InviteReceiver,
     IssuerAuthority, LoginSettings, MutationContext, OrgId, PendingComparison, PlatformAdmissions,
-    SiteEnrollment,
+    ProfileId, SiteEnrollment,
 };
 use sid_core::models::{ClaimedWork, NewWork, SITE_ADMISSION_PUBLICATION_KIND, WorkKind};
 use sid_fed::admission::{Admission, sealed};
@@ -246,6 +246,44 @@ pub struct CertifiedEntry {
     pub certificate: Vec<u8>,
     /// The certificates above it (DER), its issuer first.
     pub chain: Vec<Vec<u8>>,
+}
+
+/// The invitations other installations' sites sent to the accounts here, with
+/// the site that states which of them it delivered to whom.
+pub struct DeliveredInvitations {
+    noticed: Arc<dyn crate::account::NoticedInvitations>,
+    site: FederationSite,
+}
+
+impl DeliveredInvitations {
+    pub fn new(noticed: Arc<dyn crate::account::NoticedInvitations>, site: FederationSite) -> Self {
+        Self { noticed, site }
+    }
+
+    /// The site's confirmation, for the signed request of `organization`'s
+    /// `site`, that the invitation it `requested` was delivered to `holder`,
+    /// who presents `binding` there; none when it was not.
+    pub async fn confirmation(
+        &self,
+        (organization, site): (uuid::Uuid, uuid::Uuid),
+        requested: &sid_core::models::RequestedInvitation,
+        holder: ProfileId,
+        binding: uuid::Uuid,
+    ) -> Result<Option<sid_core::models::InvitationConfirmation>, FederationSiteError> {
+        let from = crate::account::InvitingSite {
+            organization,
+            site,
+            invitation: requested.invitation,
+        };
+        if !self.noticed.delivered_to(&from, holder).await? {
+            return Ok(None);
+        }
+        let signed = self
+            .site
+            .invitation_confirmation(requested, binding)
+            .await?;
+        Ok(Some(sid_core::models::InvitationConfirmation::Site(signed)))
+    }
 }
 
 /// The site of one installation.
@@ -765,6 +803,41 @@ impl FederationSite {
         };
         let key = self.key().await?;
         sealed(RECEIPT, &receipt.payload(), |input| {
+            Ok::<_, FederationSiteError>(key.sign(input))
+        })
+    }
+
+    /// The site's signed statement that it delivered the invitation
+    /// `requested` names to the holder of `binding`, for exactly the signed
+    /// request that named it. Whether it was delivered is the caller's to
+    /// establish ([`DeliveredInvitations`]).
+    async fn invitation_confirmation(
+        &self,
+        requested: &sid_core::models::RequestedInvitation,
+        binding: uuid::Uuid,
+    ) -> Result<Vec<u8>, FederationSiteError> {
+        use sid_fed::invitation_notice::{CONFIRMATION, Confirmation};
+        use sid_fed::site_statement::sealed;
+        let now = SystemTime::now();
+        let held = self
+            .storage
+            .site_enrollment()
+            .await?
+            .ok_or(FederationSiteError::NotEnrolled)?;
+        let accepted = self.accept(&held.certificate, &held.chain, now).await?;
+        let mount = accepted
+            .participant
+            .mounts
+            .first()
+            .ok_or(FederationSiteError::NotEnrolled)?;
+        let confirmation = Confirmation {
+            by: stated_by(held, &accepted, mount, now)?,
+            invitation: requested.invitation,
+            binding,
+            request: requested.request,
+        };
+        let key = self.key().await?;
+        sealed(CONFIRMATION, &confirmation.payload(), |input| {
             Ok::<_, FederationSiteError>(key.sign(input))
         })
     }

@@ -38,6 +38,14 @@ impl NoticedInvitations for Kept {
         kept.retain(|noticed| holder != self.0 || noticed.id != id);
         Ok(kept.len() < before)
     }
+
+    async fn delivered_to(
+        &self,
+        _: &crate::account::InvitingSite,
+        _: ProfileId,
+    ) -> sid_core::Result<bool> {
+        unreachable!("the list confirms nothing")
+    }
 }
 
 /// An invitation of this installation on `holder`'s list since `at`.

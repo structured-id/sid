@@ -449,6 +449,10 @@ async fn signed_in(source: &SqliteBackend, installation: &Installation) -> Profi
             certificate: vec![0x30, 0x00],
             chain: vec![vec![0x30, 0x01, 0x05]],
         }),
+        // And that site's statement of the invitation it delivered.
+        invitation_confirmation: Some(sid_core::models::InvitationConfirmation::Site(
+            br#"{"payload":"e30","signatures":[]}"#.to_vec(),
+        )),
         // And what it covers as the organization's own use.
         own_use: Some(sid_core::models::own_use::OwnUse::try_from(1).unwrap()),
     };

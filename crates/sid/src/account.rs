@@ -175,6 +175,20 @@ pub trait NoticedInvitations: Send + Sync {
         id: InviteId,
         ctx: MutationContext,
     ) -> sid_core::Result<bool>;
+
+    /// Whether the invitation `from` names was delivered here to `holder`,
+    /// while it has not ended and the name or address it was sent to is the
+    /// holder's. One the holder dismissed stays delivered: taking it off the
+    /// list withdraws nothing.
+    async fn delivered_to(&self, from: &InvitingSite, holder: ProfileId) -> sid_core::Result<bool>;
+}
+
+/// An invitation by its own reference at the site that sent it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InvitingSite {
+    pub organization: uuid::Uuid,
+    pub site: uuid::Uuid,
+    pub invitation: uuid::Uuid,
 }
 
 /// One row of the caller's list, by where it comes from.

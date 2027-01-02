@@ -79,6 +79,9 @@ pub(super) fn row_to_auth_code(row: &sqlx::sqlite::SqliteRow) -> SidResult<Autho
                     .ok_or_else(|| SidError::Storage("column issuer_site: malformed".into()))
             })
             .transpose()?,
+        invitation_confirmation: col::<Option<Vec<u8>>>(row, "invitation_confirmation")?
+            .map(|stored| sid_core::models::InvitationConfirmation::from_stored(&stored))
+            .transpose()?,
     })
 }
 
@@ -142,8 +145,9 @@ pub(super) async fn insert_auth_code(
     sqlx::query(
         "INSERT INTO authorization_codes (code_hash, profile_id, client_id, redirect_uri, scopes, code_challenge, nonce, expires_at, created_at, used, resource_id,
             authenticated_at, amr, assurance_level, elevation_level, elevation_until, authorizing_session_id, session_id,
-            presentation, issuer_site_certificate, issuer_site_chain, external_sign_in, own_use)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+            presentation, issuer_site_certificate, issuer_site_chain, external_sign_in, own_use,
+            invitation_confirmation)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
     )
     .bind(&code.code_hash).bind(code.profile_id)
     .bind(&code.client_id)
@@ -167,6 +171,12 @@ pub(super) async fn insert_auth_code(
     .bind(code.issuer_site.as_ref().map(|s| s.chain_bytes()))
     .bind(code.authentication.external_sign_in.map(|e| e.as_str()))
     .bind(code.own_use.map(|own| own.stored()))
+    .bind(
+        code.invitation_confirmation
+            .as_ref()
+            .map(|c| c.stored())
+            .transpose()?,
+    )
     .execute(&mut **tx)
     .await
     .map_err(|e| match &e {

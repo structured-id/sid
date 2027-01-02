@@ -23,7 +23,7 @@ use sid_core::models::session::AuthLevel;
 use sid_core::models::{
     AuditEntry, AuthorizationOperation, AuthorizationOperationId, AuthorizationStatus, ClaimLevel,
     ClaimRequest, CompletionOutcome, MutationContext, OAuth2Client, OidcIssuer, OrgId, ProfileId,
-    Session, SessionId, SiteId,
+    RequestedInvitation, Session, SessionId, SiteId,
 };
 use sid_proto::sid::v1::{
     OAuth2AuthorizeRequest, OAuth2AuthorizeResponse, SignInContext, SignInEntry,
@@ -366,7 +366,7 @@ pub fn site_disclosure_request(
 
 /// The admission `client` was registered on as a federation site; none for
 /// any other client or one whose admission cannot be read.
-fn site_admission(client: &OAuth2Client) -> Option<sid_fed::admission::Admission> {
+pub(super) fn site_admission(client: &OAuth2Client) -> Option<sid_fed::admission::Admission> {
     sid_fed::admission::Admission::registered(client.participant_admission.as_deref()?)
 }
 
@@ -418,6 +418,13 @@ pub struct SignInRequirements {
     pub use_scope: Option<[u8; 32]>,
 }
 
+/// What an operation keeps of the site's request it verified.
+struct KeptSiteRequest<'a> {
+    claims: &'a [ClaimRequest],
+    held_disclosure: Option<[u8; 32]>,
+    invitation: Option<RequestedInvitation>,
+}
+
 /// A request admitted for a session: the policy fence its code commits
 /// under, the validated request and its target.
 struct Admitted {
@@ -432,6 +439,8 @@ struct Admitted {
     /// The condition naming the answer the site already holds, as that
     /// signed request offered it; none when it offered none.
     held_disclosure: Option<[u8; 32]>,
+    /// The invitation that signed request named; none when it named none.
+    requested_invitation: Option<RequestedInvitation>,
     /// The last second that signed request speaks for, as the site signed
     /// it; none for any other client and for a continued operation, whose
     /// expiry already ends with it.
@@ -808,6 +817,7 @@ impl OAuth {
             claim_requests,
             site_request: admitted.site_request.clone(),
             held_disclosure: admitted.held_disclosure,
+            requested_invitation: admitted.requested_invitation,
             session_id: session.id,
             profile_id: session.profile_id,
             status,
@@ -1056,7 +1066,7 @@ impl OAuth {
     /// `request` admitted for `session`: the client's and the request's
     /// assurance judged against the session, the request validated and its
     /// target resolved. `kept` is the site's request an operation already
-    /// verified when its review began, with the condition it offered: its
+    /// verified when its review began, with what else it named: its
     /// continuation decides on exactly that one, while the site's admission
     /// is judged again with the client.
     async fn admit(
@@ -1065,7 +1075,7 @@ impl OAuth {
         issuer: &OidcIssuer,
         session: &Session,
         request: OAuth2AuthorizeRequest,
-        kept: Option<(&[ClaimRequest], Option<[u8; 32]>)>,
+        kept: Option<KeptSiteRequest<'_>>,
     ) -> Result<Admitted, AuthorizationError> {
         let profile_id = session.profile_id;
         // Every authorization is judged, over an existing session too: the
@@ -1118,10 +1128,13 @@ impl OAuth {
         // request: verified now, or as its operation verified it before the
         // review. Whether the holder meets what it requires is decided once
         // the holder decided, before any Binding exists (see `issue`).
-        let (site_request, held_disclosure, site_not_after) = match kept {
-            Some((kept, held)) if client.participant_admission.is_some() => {
-                (Some(kept.to_vec()), held, None)
-            }
+        let (site_request, held_disclosure, requested_invitation, site_not_after) = match kept {
+            Some(kept) if client.participant_admission.is_some() => (
+                Some(kept.claims.to_vec()),
+                kept.held_disclosure,
+                kept.invitation,
+                None,
+            ),
             _ => match site_disclosure_request(
                 issuer,
                 client,
@@ -1131,9 +1144,13 @@ impl OAuth {
                 Some(signed) => (
                     Some(signed.claims.iter().map(ClaimRequest::from).collect()),
                     signed.held_disclosure,
+                    signed.invitation.map(|invitation| RequestedInvitation {
+                        invitation,
+                        request: signed.digest(),
+                    }),
                     Some(signed.not_after),
                 ),
-                None => (None, None, None),
+                None => (None, None, None, None),
             },
         };
         // A verification is presented only as the source's signed statement:
@@ -1163,6 +1180,7 @@ impl OAuth {
             target,
             site_request,
             held_disclosure,
+            requested_invitation,
             site_not_after,
             verifiable,
         })
@@ -1195,6 +1213,7 @@ impl OAuth {
             fence,
             validated,
             target,
+            requested_invitation,
             ..
         } = admitted;
         let (raw_code, mut auth_code) = self
@@ -1232,6 +1251,13 @@ impl OAuth {
                 tracing::warn!(error = %e, "the site's enrollment is not read");
                 None
             });
+            if let Some(requested) = &requested_invitation {
+                // Boxed: few entries name an invitation, and every
+                // authorization would carry the state of confirming one.
+                auth_code.invitation_confirmation =
+                    Box::pin(self.invitation_confirmation((client, issuer), profile_id, requested))
+                        .await;
+            }
         }
         let mut ctx = MutationContext::from(AuditEntry::user(
             profile_id.to_string(),
@@ -1475,7 +1501,11 @@ impl OAuth {
                         operation
                             .site_request
                             .as_deref()
-                            .map(|kept| (kept, operation.held_disclosure)),
+                            .map(|claims| KeptSiteRequest {
+                                claims,
+                                held_disclosure: operation.held_disclosure,
+                                invitation: operation.requested_invitation,
+                            }),
                     )
                     .await?;
                 // The fields the holder reviewed are released as decided. A

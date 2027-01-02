@@ -534,6 +534,9 @@ pub struct OAuth {
     /// again at each use; none in an installation that verifies no
     /// federation evidence, which then serves no such client.
     site_evidence: Option<Arc<dyn sid_fed::recipient::PresentedIdentities>>,
+    /// Confirms the invitations other installations sent to the accounts
+    /// here; none in an installation that takes no notices of them.
+    delivered: Option<crate::federation_site::DeliveredInvitations>,
 }
 
 impl OAuth {
@@ -556,7 +559,59 @@ impl OAuth {
             installation_url: parts.installation_url,
             presentations: None,
             site_evidence: None,
+            delivered: None,
         }
+    }
+
+    /// Confirm the invitations `delivered` here to the sites that name them
+    /// in their requests from now on.
+    pub fn set_delivered_invitations(
+        &mut self,
+        delivered: crate::federation_site::DeliveredInvitations,
+    ) {
+        self.delivered = Some(delivered);
+    }
+
+    /// The confirmation that the invitation the signed request of `client`'s
+    /// site named was delivered to `profile_id`, for the Binding `issuer`
+    /// gives that recipient; none when it was not. One that cannot be made
+    /// now is none too: the sign-in itself asks nothing of it, and the
+    /// recipient admits by the invitation only with it.
+    pub(crate) async fn invitation_confirmation(
+        &self,
+        (client, issuer): (&OAuth2Client, &OidcIssuer),
+        profile_id: ProfileId,
+        requested: &sid_core::models::RequestedInvitation,
+    ) -> Option<sid_core::models::InvitationConfirmation> {
+        let delivered = self.delivered.as_ref()?;
+        let admission = authorization::site_admission(client)?;
+        let made = async {
+            let profile = self
+                .storage
+                .get_profile(profile_id)
+                .await
+                .map_err(|e| e.to_string())?
+                .ok_or("the account is gone")?;
+            let subject = self
+                .subject_for(issuer, &profile, client)
+                .await
+                .map_err(|e| e.to_string())?;
+            let binding =
+                sid_core::models::BindingId::parse(&subject).map_err(|e| e.to_string())?;
+            delivered
+                .confirmation(
+                    (admission.recipient_org, admission.site),
+                    requested,
+                    profile_id,
+                    binding.into_uuid(),
+                )
+                .await
+                .map_err(|e| e.to_string())
+        };
+        made.await.unwrap_or_else(|e: String| {
+            warn!(client_id = %client.client_id, error = %e, "an invitation is not confirmed");
+            None
+        })
     }
 
     /// Verify the admissions federation sites' clients were registered on

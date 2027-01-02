@@ -247,6 +247,7 @@ impl GrantHost for ProfileGrant<'_> {
             id_token: Some(IdTokenAccount {
                 presentation: None,
                 issuer_site: None,
+                invitation_confirmation: None,
             }),
             custom_claims,
         })

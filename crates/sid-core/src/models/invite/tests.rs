@@ -209,6 +209,35 @@ fn a_confirmation_keeps_its_form_in_a_token() {
     assert_eq!(InvitationConfirmation::Site(b"text".to_vec()).claim(), None);
 }
 
+// What one sign-in keeps of an invitation reads back from its one column, and
+// a column of another shape is a storage failure. Bug prevented: a truncated
+// digest confirmed for a request nobody signed.
+#[test]
+fn a_kept_invitation_reads_back_from_its_column() {
+    let requested = RequestedInvitation {
+        invitation: InviteId::generate().into_uuid(),
+        request: [7; 32],
+    };
+    let stored = requested.stored();
+    assert_eq!(stored.len(), 48);
+    assert_eq!(
+        RequestedInvitation::from_stored(&stored).unwrap(),
+        requested
+    );
+    for other in [&stored[..47], &stored[..16], &[]] {
+        assert!(RequestedInvitation::from_stored(other).is_err());
+    }
+    assert!(RequestedInvitation::from_stored(&[stored.as_slice(), &[0]].concat()).is_err());
+
+    let confirmation = InvitationConfirmation::Site(br#"{"payload":"e30"}"#.to_vec());
+    let stored = confirmation.stored().unwrap();
+    assert_eq!(
+        InvitationConfirmation::from_stored(&stored).unwrap(),
+        confirmation
+    );
+    assert!(InvitationConfirmation::from_stored(b"1").is_err());
+}
+
 #[test]
 fn test_invite_serde_roundtrip() {
     let invite = make_test_invite();

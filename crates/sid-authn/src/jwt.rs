@@ -471,6 +471,15 @@ pub struct IdTokenClaims {
         skip_serializing_if = "Option::is_none"
     )]
     pub binding_issuer_site: Option<Vec<String>>,
+    /// The confirmation that the invitation the recipient's signed request
+    /// named was delivered to this holder
+    /// ([`sid_core::models::InvitationConfirmation`]).
+    #[serde(
+        rename = "https://structured.id/claims/invitation-confirmation",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub invitation_confirmation: Option<serde_json::Value>,
 }
 
 /// Back-channel logout token claims (OpenID Connect Back-Channel Logout 1.0).
@@ -974,6 +983,10 @@ impl TokenIssuance {
             preferred_username: None,
             binding_presentation: source.presentation.cloned(),
             binding_issuer_site,
+            invitation_confirmation: source
+                .invitation_confirmation
+                .filter(|_| source.presentation.is_some())
+                .cloned(),
         };
 
         signer.sign_claims_as(recipient.algorithm, None, &claims)

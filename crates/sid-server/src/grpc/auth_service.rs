@@ -1095,6 +1095,16 @@ impl AuthServiceImpl {
         self
     }
 
+    /// Confirm the invitations `delivered` here to the sites that name them
+    /// in their sign-in requests.
+    pub fn with_delivered_invitations(
+        mut self,
+        delivered: sid::federation_site::DeliveredInvitations,
+    ) -> Self {
+        self.oauth.set_delivered_invitations(delivered);
+        self
+    }
+
     /// The magic-link service, or FEATURE_NOT_CONFIGURED when the instance has
     /// not enabled magic links. The answer does not depend on the address asked
     /// about.

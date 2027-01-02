@@ -72,6 +72,11 @@ async fn awaiting_for(
         site_request: Some(vec![ClaimRequest::optional("phone", ClaimType::Data)]),
         // The answer the site holds, as its request named it.
         held_disclosure: Some([5; 32]),
+        // The invitation it named, with the digest that request had.
+        requested_invitation: Some(sid_core::models::RequestedInvitation {
+            invitation: Uuid::now_v7(),
+            request: [6; 32],
+        }),
         session_id: session.id,
         profile_id: profile.id,
         status: AuthorizationStatus::AwaitingConsent,
@@ -142,6 +147,7 @@ fn code(operation: &AuthorizationOperation, session: &Session) -> AuthorizationC
         session_id: None,
         presentation: None,
         issuer_site: None,
+        invitation_confirmation: None,
         own_use: None,
     }
 }
@@ -170,6 +176,7 @@ pub async fn test_authorization_operation_roundtrip(backend: &dyn StorageBackend
     assert_eq!(stored.claim_requests, operation.claim_requests);
     assert_eq!(stored.site_request, operation.site_request);
     assert_eq!(stored.held_disclosure, operation.held_disclosure);
+    assert_eq!(stored.requested_invitation, operation.requested_invitation);
     assert_eq!(stored.session_id, operation.session_id);
     assert_eq!(stored.profile_id, operation.profile_id);
     assert_eq!(stored.status, AuthorizationStatus::AwaitingConsent);

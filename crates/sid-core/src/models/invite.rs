@@ -290,6 +290,51 @@ impl InvitationConfirmation {
             _ => None,
         }
     }
+
+    /// The confirmation as one stored column: the claim's JSON.
+    pub fn stored(&self) -> crate::Result<Vec<u8>> {
+        self.claim()
+            .and_then(|claim| serde_json::to_vec(&claim).ok())
+            .ok_or_else(|| crate::Error::Validation("an unreadable invitation confirmation".into()))
+    }
+
+    /// The confirmation a stored column holds.
+    pub fn from_stored(stored: &[u8]) -> crate::Result<Self> {
+        serde_json::from_slice(stored)
+            .ok()
+            .and_then(|claim| Self::from_claim(&claim))
+            .ok_or_else(|| crate::Error::Storage("an unreadable invitation confirmation".into()))
+    }
+}
+
+/// The invitation another installation's site named in the request it signed
+/// for one sign-in here, with the digest of that request: what a confirmation
+/// of it is made for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RequestedInvitation {
+    /// The inviting installation's own reference.
+    pub invitation: Uuid,
+    pub request: [u8; 32],
+}
+
+impl RequestedInvitation {
+    /// Both as one stored column.
+    pub fn stored(&self) -> Vec<u8> {
+        [self.invitation.as_bytes().as_slice(), &self.request].concat()
+    }
+
+    /// The pair a stored column holds.
+    pub fn from_stored(stored: &[u8]) -> crate::Result<Self> {
+        stored
+            .split_first_chunk::<16>()
+            .and_then(|(invitation, request)| {
+                Some(Self {
+                    invitation: Uuid::from_bytes(*invitation),
+                    request: request.try_into().ok()?,
+                })
+            })
+            .ok_or_else(|| crate::Error::Storage("an unreadable requested invitation".into()))
+    }
 }
 
 /// The longest label an invited user is shown, in bytes of UTF-8.

@@ -98,14 +98,25 @@ impl Drop for OwnedTasks {
 /// The installation's federation site over `c`, entered where its host
 /// serves it: one construction for every part of the composition.
 pub fn federation_site(c: &CeComponents) -> sid::federation_site::FederationSite {
-    let site = sid::federation_site::FederationSite::new(
-        c.storage.clone(),
-        c.key_manager.clone(),
-        c.identities.clone(),
-        c.organization.id,
-    );
-    match c.shared_entry.clone() {
-        Some(origin) => site.served_on(origin),
+    entered_at(
+        sid::federation_site::FederationSite::new(
+            c.storage.clone(),
+            c.key_manager.clone(),
+            c.identities.clone(),
+            c.organization.id,
+        ),
+        c.shared_entry.as_ref(),
+    )
+}
+
+/// `site` where its host serves it: on the shared host `shared`, or at its
+/// issuers' own URLs.
+fn entered_at(
+    site: sid::federation_site::FederationSite,
+    shared: Option<&url::Origin>,
+) -> sid::federation_site::FederationSite {
+    match shared {
+        Some(origin) => site.served_on(origin.clone()),
         None => site,
     }
 }
@@ -1811,6 +1822,21 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
         auth_svc
     };
     let auth_svc = auth_svc.with_site_evidence(identities.clone());
+    let auth_svc = match host.noticed_invitations.clone() {
+        Some(noticed) => {
+            let site = sid::federation_site::FederationSite::new(
+                storage.clone(),
+                key_manager.clone(),
+                identities.clone(),
+                organization.id,
+            );
+            auth_svc.with_delivered_invitations(sid::federation_site::DeliveredInvitations::new(
+                noticed,
+                entered_at(site, host.shared_entry.as_ref()),
+            ))
+        }
+        None => auth_svc,
+    };
     let auth_svc = match &ceremony_page {
         Some(page) => auth_svc.with_sign_in_page(page),
         None => auth_svc,

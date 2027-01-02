@@ -583,6 +583,7 @@ async fn the_id_token_alone_carries_the_binding_presentation() {
         "payload": "eyJ0eXBlIjoiU0lEQmluZGluZ1ByZXNlbnRhdGlvbiJ9",
         "signatures": [{ "protected": "eyJhbGciOiJFUzI1NiJ9", "signature": "c2ln" }],
     });
+    let confirmation = serde_json::json!({ "payload": "e30", "signatures": [] });
 
     let (response, _) = server
         .issue_tokens(
@@ -602,6 +603,7 @@ async fn the_id_token_alone_carries_the_binding_presentation() {
                     certificate: vec![0x30, 0x00],
                     chain: vec![vec![0x30, 0x01, 0x05]],
                 }),
+                invitation_confirmation: Some(&confirmation),
             }),
         )
         .unwrap();
@@ -616,7 +618,12 @@ async fn the_id_token_alone_carries_the_binding_presentation() {
         id_token[crate::federated_entry::ISSUER_SITE_CLAIM],
         serde_json::json!(["MAA=", "MAEF"])
     );
+    // And the confirmation of the invitation the recipient named, where the
+    // recipient reads it.
+    let confirmed = sid_core::models::claim_mapping::INVITATION_CONFIRMATION_CLAIM;
+    assert_eq!(id_token[confirmed], confirmation);
     let access_token = payload(&response.access_token);
+    assert!(access_token.get(confirmed).is_none());
     assert!(
         access_token
             .get(crate::federated_entry::PRESENTATION_CLAIM)

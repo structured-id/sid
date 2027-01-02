@@ -905,6 +905,7 @@ pub struct AuthCodeRow {
     pub presentation: Option<Vec<u8>>,
     pub issuer_site_certificate: Option<Vec<u8>>,
     pub issuer_site_chain: Option<Vec<u8>>,
+    pub invitation_confirmation: Option<Vec<u8>>,
     pub external_sign_in: Option<String>,
     pub own_use: Option<i32>,
 }
@@ -941,6 +942,10 @@ impl AuthCodeRow {
                     sid_core::models::SiteEnrollment::from_stored(certificate, &chain)
                         .ok_or_else(|| SidError::Storage("column issuer_site: malformed".into()))
                 })
+                .transpose()?,
+            invitation_confirmation: self
+                .invitation_confirmation
+                .map(|stored| sid_core::models::InvitationConfirmation::from_stored(&stored))
                 .transpose()?,
         })
     }

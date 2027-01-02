@@ -215,6 +215,9 @@ pub struct AuthorizationOperation {
     /// condition is derived in is the request itself and the admission its
     /// client was registered on.
     pub held_disclosure: Option<[u8; 32]>,
+    /// The invitation the site's signed request named; none when it named
+    /// none.
+    pub requested_invitation: Option<super::RequestedInvitation>,
     /// The IdP session that authenticated the review; only it reads and
     /// decides the operation.
     pub session_id: SessionId,
