@@ -785,14 +785,16 @@ impl FederationSite {
         Ok(platform.issue(&signed).await?)
     }
 
-    /// The site's signed notice of `invite` for whom `to` names, whom the
-    /// installation it is handed to reaches; `application` is the one the
+    /// The site's signed notice of `invite` for whom `to` names, to be taken
+    /// by the site entered at `receiver` alone, or by the platform when there
+    /// is none; `application` is the one the
     /// invite leads to. They are shown the site's name, or its host
     /// while it has none. The holder returns through the site's first
     /// certified entry, whichever issuer the application belongs to.
     pub async fn invitation_notice(
         &self,
         invite: &sid_core::models::Invite,
+        receiver: Option<&Mount>,
         to: sid_fed::invitation_notice::Invited,
         application: Option<&str>,
     ) -> Result<Vec<u8>, FederationSiteError> {
@@ -822,6 +824,7 @@ impl FederationSite {
         let notice = Notice {
             by: stated_by(held, &accepted, mount, now)?,
             invitation: invite.id.into_uuid(),
+            receiver: receiver.cloned(),
             to,
             inviter: name.as_deref().and_then(shown_name).unwrap_or(host),
             application: application.and_then(shown_name),

@@ -171,6 +171,7 @@ async fn the_platform_is_told_of_an_invitation_for_a_global_name() {
     };
     assert_eq!(notice.invitation, invite.into_uuid());
     assert_eq!(notice.to, Invited::Username("kim".into()));
+    assert_eq!(notice.receiver, None);
     assert_eq!(notice.by.site, site_id());
     assert_eq!(notice.by.mount.as_str(), n.site.mount);
     assert_eq!(notice.inviter, "b.sid.example.com");

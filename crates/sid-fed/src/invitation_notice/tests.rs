@@ -90,6 +90,7 @@ fn notice() -> Notice {
     Notice {
         by: inviter(),
         invitation: id(1),
+        receiver: Some(receiver().mount),
         to: Invited::Username("alice#acme.example.com".into()),
         inviter: "Recipes".into(),
         application: Some("Cookbook".into()),
@@ -213,6 +214,7 @@ async fn a_notice_is_its_sites_own() {
 #[test]
 fn a_notice_has_one_spelling_and_plain_names() {
     let bare = Notice {
+        receiver: None,
         application: None,
         display: None,
         ends_at: None,
@@ -223,7 +225,20 @@ fn a_notice_has_one_spelling_and_plain_names() {
         ..notice()
     };
     for stated in [notice(), bare.clone(), mailed.clone()] {
+        // Whom it is for can be told from the signed form before the
+        // signature is checked.
+        let jws = signed(NOTICE, &stated.payload(), OTHER_SITE_KEY);
+        assert_eq!(Notice::named_receiver(&jws), Ok(stated.receiver.clone()));
         assert_eq!(Notice::read(&stated.payload()), Ok(stated));
+    }
+    // A receiver is one exact entry, never another address.
+    for address in ["", "http://a.sid.example.com", "a.sid.example.com"] {
+        let mut elsewhere: Value = serde_json::from_slice(&notice().payload()).unwrap();
+        elsewhere["receiver"] = json!(address);
+        assert_eq!(
+            Notice::read(&serde_json::to_vec(&elsewhere).unwrap()),
+            Err(SiteStatementError::Statement("for no entry of a site"))
+        );
     }
     // Which of two addressees is meant, or that there is none, is nobody's
     // to guess.

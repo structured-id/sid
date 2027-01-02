@@ -35,7 +35,8 @@ use sha2::{Digest, Sha256};
 use sid_core::models::InviteDisplay;
 use uuid::Uuid;
 
-use crate::participant::Participant;
+use crate::participant::{Mount, Participant};
+use crate::presentation::Envelope;
 use crate::site_statement::{
     Kind, SiteStatementError, StatedBy, digest, identifier, payload, read, second, seconds,
 };
@@ -100,6 +101,10 @@ pub struct Notice {
     /// The invitation at that site: one invitation is one delivery, however
     /// often its notice is sent. No secret.
     pub invitation: Uuid,
+    /// The entry of the site the inviter chose to deliver it; none for the
+    /// platform. The platform and an installation entered at the root of its
+    /// host are called at one address, and no other site may take it.
+    pub receiver: Option<Mount>,
     pub to: Invited,
     /// The inviting site, as it names itself to the holder.
     pub inviter: String,
@@ -172,6 +177,9 @@ impl Notice {
         if let Some(ends_at) = self.ends_at {
             own.push(("ends_at", json!(ends_at)));
         }
+        if let Some(receiver) = &self.receiver {
+            own.push(("receiver", json!(receiver.as_str())));
+        }
         payload(NOTICE, &self.by, own)
     }
 
@@ -182,7 +190,14 @@ impl Notice {
             NOTICE,
             bytes,
             &["invitation", "inviter"],
-            &["application", "display", "email", "ends_at", "username"],
+            &[
+                "application",
+                "display",
+                "email",
+                "ends_at",
+                "receiver",
+                "username",
+            ],
         )?;
         let to = match (own.get("username"), own.get("email")) {
             (Some(name), None) => Invited::Username(shown(name, MAX_INVITED)?),
@@ -196,6 +211,15 @@ impl Notice {
         let notice = Self {
             by,
             invitation: identifier(&own["invitation"])?,
+            receiver: own
+                .get("receiver")
+                .map(|entry| {
+                    entry
+                        .as_str()
+                        .and_then(Mount::parse)
+                        .ok_or(SiteStatementError::Statement("for no entry of a site"))
+                })
+                .transpose()?,
             to,
             inviter: shown(&own["inviter"], MAX_SHOWN_NAME)?,
             application: own
@@ -207,6 +231,13 @@ impl Notice {
         };
         let written = notice.payload();
         spelled(notice, &written, bytes)
+    }
+
+    /// The receiver the signed notice `jws` names, before anything of it is
+    /// verified: where to hand it on, and nothing more.
+    pub fn named_receiver(jws: &[u8]) -> Result<Option<Mount>, SiteStatementError> {
+        let envelope = Envelope::parse_typed(jws, NOTICE.typ)?;
+        Ok(Self::read(&envelope.payload)?.receiver)
     }
 
     /// The notice is its site's own in its time ([`StatedBy::within`]), and

@@ -188,6 +188,8 @@ async fn a_name_of_a_domain_goes_to_the_site_serving_it() {
     let [notice] = &n.read(sites.handed()).await[..] else {
         panic!("one notice is handed over");
     };
+    // Signed for that entry alone: another site at its host cannot take it.
+    assert_eq!(notice.receiver, Mount::parse(MOUNT));
     assert_eq!(notice.to, Invited::Username("kim#acme.example".into()));
     assert_eq!(notice.invitation, invite.into_uuid());
     assert_eq!(receiver(&n, invite).await, Some(serving()));
@@ -300,6 +302,13 @@ async fn an_address_goes_to_its_domains_authority() {
         let [notice] = &told[..] else {
             panic!("one notice is handed over");
         };
+        // The platform and a site can share one address: the notice says
+        // which of them was chosen.
+        let chosen = match keeps {
+            InviteReceiver::Platform => None,
+            InviteReceiver::Site { .. } => Mount::parse(MOUNT),
+        };
+        assert_eq!(notice.receiver, chosen);
         assert_eq!(notice.to, Invited::Email("Kim@acme.example".into()));
         assert_eq!(receiver(&n, invite).await, Some(keeps));
         assert!(n.delivering.sent().is_empty());

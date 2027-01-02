@@ -78,6 +78,14 @@ impl Route {
             Self::Site(receiver, _) => *receiver,
         }
     }
+
+    /// The entry the notice is for; the platform is named by none.
+    fn entry(&self) -> Option<&Mount> {
+        match self {
+            Self::Platform => None,
+            Self::Site(_, mount) => Some(mount),
+        }
+    }
 }
 
 /// What notices invitations: the installation's federation site, the
@@ -141,7 +149,10 @@ impl InvitationNotices {
             Some((domain, unpublished)) => self.route(domain, unpublished).await?,
         };
         self.keep(storage, invite, route.receiver()).await?;
-        let notice = self.site.invitation_notice(invite, to, application).await?;
+        let notice = self
+            .site
+            .invitation_notice(invite, route.entry(), to, application)
+            .await?;
         match route {
             // The platform answers no receipt: it is known by its address,
             // so there is no site to tell apart.
