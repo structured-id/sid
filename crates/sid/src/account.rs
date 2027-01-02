@@ -176,11 +176,63 @@ pub trait NoticedInvitations: Send + Sync {
         ctx: MutationContext,
     ) -> sid_core::Result<bool>;
 
-    /// Whether the invitation `from` names was delivered here to `holder`,
+    /// The invitation `from` names, when it was delivered here to `holder`,
     /// while it has not ended and the name or address it was sent to is the
     /// holder's. One the holder dismissed stays delivered: taking it off the
     /// list withdraws nothing.
-    async fn delivered_to(&self, from: &InvitingSite, holder: ProfileId) -> sid_core::Result<bool>;
+    async fn delivered_to(
+        &self,
+        from: &InvitingSite,
+        holder: ProfileId,
+    ) -> sid_core::Result<Option<DeliveredInvitation>>;
+}
+
+/// An invitation delivered to an account here, with what it was sent to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeliveredInvitation {
+    pub shown: NoticedInvitation,
+    pub sent_to: SentTo,
+}
+
+/// What an invitation was sent to, as the account here holds it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SentTo {
+    Username(String),
+    Email(String),
+}
+
+impl SentTo {
+    /// The claim that discloses it (OIDC Core 1.0 §5.1).
+    pub fn claim(&self) -> &'static str {
+        match self {
+            Self::Username(_) => "preferred_username",
+            Self::Email(_) => "email",
+        }
+    }
+
+    /// The name or address itself.
+    pub fn value(&self) -> &str {
+        let (Self::Username(value) | Self::Email(value)) = self;
+        value
+    }
+
+    /// Whether `disclosed`, a value of [`Self::claim`], is it: the same
+    /// mailbox, not another address that reaches the same account.
+    pub fn is(&self, disclosed: &str) -> bool {
+        use sid_authn::normalize::{LoginPrincipalType, normalize_principal};
+        match self {
+            Self::Email(mailbox) => mailbox.eq_ignore_ascii_case(disclosed),
+            Self::Username(name) => {
+                match (normalize_principal(name), normalize_principal(disclosed)) {
+                    (Ok(name), Ok(disclosed)) => {
+                        disclosed.principal_type == LoginPrincipalType::Username
+                            && name.normalized == disclosed.normalized
+                    }
+                    _ => false,
+                }
+            }
+        }
+    }
 }
 
 /// An invitation by its own reference at the site that sent it.
@@ -212,7 +264,8 @@ impl Listed {
     }
 }
 
-fn display_to_proto(
+/// The labels an inviting application gave, as the wire carries them.
+pub fn display_to_proto(
     labels: sid_core::models::InviteDisplay,
 ) -> sid_proto::sid::v1::common::InviteDisplay {
     sid_proto::sid::v1::common::InviteDisplay {

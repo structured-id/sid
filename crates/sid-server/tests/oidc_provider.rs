@@ -2472,6 +2472,7 @@ fn approval() -> sid_core::models::AuthorizationDecision {
         absent: vec![],
         presented: vec![],
         attested: vec![],
+        invitation: sid_core::models::InvitationDecision::NotDelivered,
     }
 }
 
@@ -2755,6 +2756,7 @@ async fn the_consent_service_records_the_reviewed_decision() {
         choices: vec![],
         presented: vec![],
         attested: vec![],
+        link_invitation: false,
     };
     let state = service
         .submit_consent(from_sign_in_page(&browser, approve.clone()))
@@ -3097,6 +3099,7 @@ impl ConsentCalls<'_> {
                     choices: vec![],
                     presented: vec![],
                     attested: vec![],
+                    link_invitation: false,
                 },
             )
             .await
@@ -3389,6 +3392,7 @@ async fn a_refused_claim_is_not_asked_again_but_a_new_one_is() {
                 choices: choices_sharing(&review, &[]),
                 presented: vec![],
                 attested: vec![],
+                link_invitation: false,
             },
         ))
         .await
@@ -3464,6 +3468,7 @@ async fn an_absent_value_is_not_recorded_as_a_refusal() {
                 choices: choices_sharing(&review, &[]),
                 presented: vec![],
                 attested: vec![],
+                link_invitation: false,
             },
         ))
         .await
@@ -3542,6 +3547,7 @@ async fn a_lost_reply_retry_answers_the_recorded_approval() {
         choices: choices_sharing(&review, &["given_name"]),
         presented: vec![],
         attested: vec![],
+        link_invitation: false,
     };
     service
         .submit_consent(from_sign_in_page(&browser, approve.clone()))
@@ -3640,6 +3646,7 @@ async fn a_value_changed_after_the_review_makes_the_decision_stale() {
         choices: choices_sharing(r, &["given_name"]),
         presented: vec![],
         attested: vec![],
+        link_invitation: false,
     };
     let stale = service
         .submit_consent(from_sign_in_page(&browser, submit(&shown)))
@@ -3908,6 +3915,7 @@ async fn an_approval_grants_the_disclosure_the_review_showed() {
                 }],
                 presented: vec![],
                 attested: vec![],
+                link_invitation: false,
             },
         ))
         .await
@@ -3984,6 +3992,7 @@ async fn a_refusal_of_a_verified_value_does_not_refuse_the_bare_one() {
                 }],
                 presented: vec![],
                 attested: vec![],
+                link_invitation: false,
             },
         ))
         .await
@@ -4236,6 +4245,7 @@ async fn the_consent_service_refuses_what_the_review_did_not_authorize() {
         choices: vec![],
         presented: vec![],
         attested: vec![],
+        link_invitation: false,
     };
     let reason = |status: tonic::Status| {
         status
@@ -4271,6 +4281,18 @@ async fn the_consent_service_refuses_what_the_review_did_not_authorize() {
         .await
         .unwrap_err();
     assert_eq!(unoffered.code(), tonic::Code::InvalidArgument);
+
+    // The review asked about no invitation: none is accepted by it.
+    assert_eq!(review.invitation, None);
+    let mut unasked = submission(review.csrf_token.clone(), 0);
+    unasked.link_invitation = true;
+    let unasked = service
+        .submit_consent(from_sign_in_page(&browser, unasked))
+        .await
+        .unwrap_err();
+    assert_eq!(unasked.code(), tonic::Code::InvalidArgument);
+    let named = unasked.get_details_bad_request().unwrap();
+    assert_eq!(named.field_violations[0].field, "link_invitation");
 
     let mut foreign = from_sign_in_page(&browser, submission(review.csrf_token.clone(), 0));
     foreign
@@ -4375,6 +4397,7 @@ async fn a_delayed_approval_never_restores_a_disconnected_consent() {
                 choices: vec![],
                 presented: vec![],
                 attested: vec![],
+                link_invitation: false,
             },
         ))
         .await;
@@ -4453,6 +4476,7 @@ async fn an_attestation_the_installation_cannot_deliver_is_never_approved() {
                 choices: choices_sharing(&review, &["passport_verified"]),
                 presented: vec![],
                 attested: vec![],
+                link_invitation: false,
             },
         ))
         .await
@@ -6764,6 +6788,7 @@ async fn a_consent_decided_on_one_replica_issues_one_code_across_both() {
                 choices: vec![],
                 presented: vec![],
                 attested: vec![],
+                link_invitation: false,
             },
             &cookie,
             &b.issuer,

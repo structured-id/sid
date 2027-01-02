@@ -94,6 +94,7 @@ fn approve() -> AuthorizationDecision {
         absent: Vec::new(),
         presented: Vec::new(),
         attested: Vec::new(),
+        invitation: InvitationDecision::NotDelivered,
     }
 }
 

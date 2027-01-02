@@ -12,8 +12,8 @@ use sid_core::models::consent::{
 use sid_core::models::session::AuthLevel;
 use sid_core::models::{
     AuthorizationCode, AuthorizationDecision, AuthorizationOperation, AuthorizationOperationId,
-    AuthorizationStatus, ClaimChoice, ClaimSharing, CompletionOutcome, DecisionOutcome, Session,
-    SessionId,
+    AuthorizationStatus, ClaimChoice, ClaimSharing, CompletionOutcome, DecisionOutcome,
+    InvitationDecision, Session, SessionId,
 };
 use sid_plugin::storage::StorageBackend;
 use uuid::Uuid;
@@ -99,6 +99,8 @@ fn approve() -> AuthorizationDecision {
         absent: Vec::new(),
         presented: Vec::new(),
         attested: Vec::new(),
+        // Read back as decided: the code is issued from the stored decision.
+        invitation: InvitationDecision::Accepted,
         choices: vec![
             ClaimChoice {
                 name: "email".into(),
@@ -506,6 +508,7 @@ pub async fn test_an_admitted_identitys_decision_reads_its_kept_disclosure(
         absent: Vec::new(),
         presented: Vec::new(),
         attested: Vec::new(),
+        invitation: InvitationDecision::NotDelivered,
         choices: vec![
             ClaimChoice {
                 name: "email".into(),

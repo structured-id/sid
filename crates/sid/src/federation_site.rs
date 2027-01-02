@@ -260,22 +260,35 @@ impl DeliveredInvitations {
         Self { noticed, site }
     }
 
-    /// The site's confirmation, for the signed request of `organization`'s
-    /// `site`, that the invitation it `requested` was delivered to `holder`,
-    /// who presents `binding` there; none when it was not.
-    pub async fn confirmation(
+    /// The invitation `organization`'s `site` `requested`, when it was
+    /// delivered to `holder`.
+    pub async fn invitation(
         &self,
         (organization, site): (uuid::Uuid, uuid::Uuid),
         requested: &sid_core::models::RequestedInvitation,
         holder: ProfileId,
-        binding: uuid::Uuid,
-    ) -> Result<Option<sid_core::models::InvitationConfirmation>, FederationSiteError> {
+    ) -> Result<Option<crate::account::DeliveredInvitation>, SidError> {
         let from = crate::account::InvitingSite {
             organization,
             site,
             invitation: requested.invitation,
         };
-        if !self.noticed.delivered_to(&from, holder).await? {
+        self.noticed.delivered_to(&from, holder).await
+    }
+
+    /// The site's confirmation, for the signed request of the site `from`
+    /// (its organization and itself), that the invitation it `requested` was
+    /// delivered to `holder`, who presents `binding` there; none when it was
+    /// not. Whether the holder lets that site know is the caller's to
+    /// establish.
+    pub async fn confirmation(
+        &self,
+        from: (uuid::Uuid, uuid::Uuid),
+        requested: &sid_core::models::RequestedInvitation,
+        holder: ProfileId,
+        binding: uuid::Uuid,
+    ) -> Result<Option<sid_core::models::InvitationConfirmation>, FederationSiteError> {
+        if self.invitation(from, requested, holder).await?.is_none() {
             return Ok(None);
         }
         let signed = self

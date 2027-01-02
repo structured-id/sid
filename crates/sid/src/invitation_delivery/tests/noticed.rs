@@ -43,7 +43,7 @@ impl NoticedInvitations for Kept {
         &self,
         _: &crate::account::InvitingSite,
         _: ProfileId,
-    ) -> sid_core::Result<bool> {
+    ) -> sid_core::Result<Option<crate::account::DeliveredInvitation>> {
         unreachable!("the list confirms nothing")
     }
 }

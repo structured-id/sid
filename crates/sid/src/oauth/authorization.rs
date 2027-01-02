@@ -31,6 +31,7 @@ use sid_proto::sid::v1::{
 };
 use tracing::info;
 
+use super::invitation_link::InvitationLink;
 use super::{OAuth, OAuthError};
 use crate::sign_in::SignIn;
 
@@ -439,7 +440,9 @@ struct Admitted {
     /// The condition naming the answer the site already holds, as that
     /// signed request offered it; none when it offered none.
     held_disclosure: Option<[u8; 32]>,
-    /// The invitation that signed request named; none when it named none.
+    /// The invitation that signed request named, to be confirmed to the site
+    /// unless the holder declines it; none when it named none, or none
+    /// delivered to this account.
     requested_invitation: Option<RequestedInvitation>,
     /// The last second that signed request speaks for, as the site signed
     /// it; none for any other client and for a continued operation, whose
@@ -693,7 +696,21 @@ impl OAuth {
         consent_asked: bool,
     ) -> Result<Authorized, AuthorizationError> {
         let acr_values = request.acr_values.clone();
-        let admitted = self.admit(client, issuer, session, request, None).await?;
+        let no_page = Prompt::parse(request.prompt.as_deref())?.none();
+        let mut admitted = self.admit(client, issuer, session, request, None).await?;
+        let mut link_owed = false;
+        if let Some(requested) = admitted.requested_invitation {
+            let link = self
+                .invitation_link((client, issuer), session.profile_id, &requested)
+                .await;
+            link_owed = matches!(link, InvitationLink::Owed(_));
+            // Not asked where no page may be shown: an error there would tell
+            // the site of the question. The entry goes on as an ordinary one.
+            if link == InvitationLink::NotDelivered || link_owed && no_page {
+                admitted.requested_invitation = None;
+                link_owed = false;
+            }
+        }
         // `prompt=consent` asks for the holder's decision, which the
         // organization's own use does not replace.
         let own = if consent_asked {
@@ -709,11 +726,11 @@ impl OAuth {
                     .await?
             }
         };
-        if consent_asked || standing.claims_owed || standing.client_owed {
+        if consent_asked || standing.claims_owed || standing.client_owed || link_owed {
             // Where the recipient's approved disclosure answers the request,
-            // only the client's admission is asked: no claim is reviewed and
-            // that disclosure stays as it is. `prompt=consent` asks for the
-            // whole decision again.
+            // only the client's admission or the invitation is asked: no
+            // claim is reviewed and that disclosure stays as it is.
+            // `prompt=consent` asks for the whole decision again.
             let claim_requests = if consent_asked || standing.claims_owed {
                 admitted.review_requests(client, super::consent::held_grants(held.as_ref()))
             } else {
@@ -1504,7 +1521,14 @@ impl OAuth {
                             .map(|claims| KeptSiteRequest {
                                 claims,
                                 held_disclosure: operation.held_disclosure,
-                                invitation: operation.requested_invitation,
+                                // As decided: what was declined, or never
+                                // asked while it was owed, is not confirmed.
+                                invitation: operation.requested_invitation.filter(|_| {
+                                    operation
+                                        .decision
+                                        .as_ref()
+                                        .is_some_and(|decided| decided.confirms_invitation())
+                                }),
                             }),
                     )
                     .await?;

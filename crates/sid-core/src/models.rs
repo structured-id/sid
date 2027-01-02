@@ -116,7 +116,7 @@ pub use auth_flow::{
 pub use authorization_operation::{
     AUTHORIZATION_OPERATION_LIFETIME_SECS, AuthorizationDecision, AuthorizationOperation,
     AuthorizationOperationId, AuthorizationStatus, ClaimChoice, ClaimSharing, CompletionOutcome,
-    DecisionOutcome, DecisionStep,
+    DecisionOutcome, DecisionStep, InvitationDecision,
 };
 pub use authz::{
     AUTHZ_ADMINISTER, AUTHZ_CHECK, AdminEnvelope, AdminOperation, AssignmentFence,

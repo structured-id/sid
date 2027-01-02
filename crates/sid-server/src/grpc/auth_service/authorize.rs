@@ -68,6 +68,9 @@ pub(crate) fn consent_refusal(e: sid::oauth::consent::ConsentError) -> Status {
             format!("claim {claim}: not a choice the review offered"),
         ),
         E::Presentation(what) => sid_infra::grpc_error::refuse::invalid_field("presented", what),
+        e @ E::NoInvitation => {
+            sid_infra::grpc_error::refuse::invalid_field("link_invitation", e.to_string())
+        }
         E::NotThisStep => Status::failed_precondition(
             "the authorization operation does not await what was submitted",
         ),

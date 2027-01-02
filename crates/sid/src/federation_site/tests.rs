@@ -542,6 +542,7 @@ fn approve(choices: Vec<(&str, ClaimSharing)>) -> crate::oauth::consent::Submitt
             .collect(),
         presented: Vec::new(),
         attested: Vec::new(),
+        link_invitation: false,
     }
 }
 
@@ -558,6 +559,7 @@ fn client_opened(
             choices,
             presented,
             attested,
+            link_invitation,
         } if presented.is_empty() && attested.is_empty() => {
             let chosen = |name: &str| {
                 choices
@@ -582,6 +584,7 @@ fn client_opened(
                 choices,
                 presented,
                 attested,
+                link_invitation,
             }
         }
         other => other,
@@ -1422,12 +1425,13 @@ async fn a_direct_entry_follows_the_holders_decision_on_its_sites_request() {
     // The holder's decision on the review page, as the consent page makes
     // it: reviewed, then submitted with the review's CSRF value. An approval
     // presents the shared values the review opened for the site, as the
-    // page checks and sends them.
+    // page checks and sends them. Boxed: this test makes many decisions, and
+    // its own frame would hold each of them.
     let decide = |operation: sid_core::models::AuthorizationOperationId,
                   session: Session,
                   decision: crate::oauth::consent::SubmittedDecision| {
         let (oauth, sign_in, issuer) = (&oauth, &sign_in, &issuer);
-        async move {
+        Box::pin(async move {
             let review = oauth
                 .review_consent(
                     sign_in,
@@ -1454,7 +1458,7 @@ async fn a_direct_entry_follows_the_holders_decision_on_its_sites_request() {
                 )
                 .await
                 .map(|_| ())
-        }
+        })
     };
     let owed = |authorized: crate::oauth::authorization::Authorized| match authorized {
         crate::oauth::authorization::Authorized::ConsentOwed(operation) => *operation,
@@ -2153,6 +2157,7 @@ async fn a_direct_entry_follows_the_holders_decision_on_its_sites_request() {
             choices,
             presented: Vec::new(),
             attested: Vec::new(),
+            link_invitation: false,
         },
     )
     .await
@@ -2821,6 +2826,7 @@ async fn a_direct_entry_follows_the_holders_decision_on_its_sites_request() {
                         .cloned()
                         .collect(),
                     attested: vec![substituted],
+                    link_invitation: false,
                 },
             },
         )
@@ -2849,6 +2855,7 @@ async fn a_direct_entry_follows_the_holders_decision_on_its_sites_request() {
                         choices,
                         presented: Vec::new(),
                         attested: Vec::new(),
+                        link_invitation: false,
                     },
                 ),
             },
