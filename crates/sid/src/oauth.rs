@@ -49,6 +49,7 @@ mod invitation_link;
 mod own_application;
 pub mod provider;
 pub use grants::{ACCESS_TOKEN_TYPE, DEVICE_CODE_GRANT};
+pub use invitation_link::{InvitationLink, LinkedRecipient};
 
 /// Why an OAuth endpoint refused or failed a request. Each refusal names the
 /// RFC 6749 §5.2 (or RFC 8628 §3.5, RFC 9449 §7.1) error the host answers
