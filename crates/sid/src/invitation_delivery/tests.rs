@@ -17,6 +17,7 @@ use sid_proto::sid::v1::admin as v1;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+mod noticed;
 mod platform;
 mod push;
 mod site;
@@ -38,6 +39,10 @@ impl InvitationMailer for Sent {
             mail.link.expose_secret().to_owned(),
         ));
         Ok(Some("message-1".into()))
+    }
+
+    async fn send(&self, _: &str, _: &RenderedMessage) -> Result<Option<String>, MailError> {
+        unreachable!("this installation's own invitations are rendered by the mailer")
     }
 }
 

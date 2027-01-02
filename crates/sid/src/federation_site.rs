@@ -270,6 +270,31 @@ fn entry_for(domain: &str, bound: Option<&str>, mounts: &[Mount]) -> Option<Moun
     }
 }
 
+/// Who states something at `now` under the certificate `held`, `accepted`
+/// then, as the site entered at `mount`: no longer than the certificate and
+/// its path stand.
+fn stated_by(
+    held: SiteEnrollment,
+    accepted: &AcceptedParticipant,
+    mount: &Mount,
+    now: SystemTime,
+) -> Result<sid_fed::site_statement::StatedBy, FederationSiteError> {
+    let not_after = (now + NOTICE_VALIDITY)
+        .min(accepted.until)
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .ok()
+        .and_then(|elapsed| i64::try_from(elapsed.as_secs()).ok())
+        .ok_or_else(|| FederationSiteError::Key("a time outside the epoch".into()))?;
+    Ok(sid_fed::site_statement::StatedBy {
+        organization: accepted.participant.organization.into_uuid(),
+        site: accepted.participant.site.into_uuid(),
+        mount: mount.clone(),
+        not_after,
+        certificate: held.certificate,
+        chain: held.chain,
+    })
+}
+
 impl FederationSite {
     pub fn new(
         storage: Arc<dyn StorageBackend>,
@@ -677,7 +702,7 @@ impl FederationSite {
         application: Option<&str>,
     ) -> Result<Vec<u8>, FederationSiteError> {
         use sid_fed::invitation_notice::{NOTICE, Notice};
-        use sid_fed::site_statement::{StatedBy, sealed};
+        use sid_fed::site_statement::sealed;
         let now = SystemTime::now();
         let held = self
             .storage
@@ -699,21 +724,8 @@ impl FederationSite {
             .ok()
             .and_then(|url| url.host_str().map(str::to_owned))
             .unwrap_or_else(|| mount.to_string());
-        let not_after = (now + NOTICE_VALIDITY)
-            .min(accepted.until)
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .ok()
-            .and_then(|elapsed| i64::try_from(elapsed.as_secs()).ok())
-            .ok_or_else(|| FederationSiteError::Key("a time outside the epoch".into()))?;
         let notice = Notice {
-            by: StatedBy {
-                organization: accepted.participant.organization.into_uuid(),
-                site: accepted.participant.site.into_uuid(),
-                mount: mount.clone(),
-                not_after,
-                certificate: held.certificate,
-                chain: held.chain,
-            },
+            by: stated_by(held, &accepted, mount, now)?,
             invitation: invite.id.into_uuid(),
             to,
             inviter: name.as_deref().and_then(shown_name).unwrap_or(host),
@@ -723,6 +735,36 @@ impl FederationSite {
         };
         let key = self.key().await?;
         sealed(NOTICE, &notice.payload(), |input| {
+            Ok::<_, FederationSiteError>(key.sign(input))
+        })
+    }
+
+    /// The site's signed receipt that it took the signed notice `sent` at its
+    /// entry `mount`. It is the same whomever the notice names, known here or
+    /// not.
+    pub async fn invitation_receipt(
+        &self,
+        sent: &[u8],
+        mount: &Mount,
+    ) -> Result<Vec<u8>, FederationSiteError> {
+        use sid_fed::invitation_notice::{RECEIPT, Receipt, statement_digest};
+        use sid_fed::site_statement::sealed;
+        let now = SystemTime::now();
+        let held = self
+            .storage
+            .site_enrollment()
+            .await?
+            .ok_or(FederationSiteError::NotEnrolled)?;
+        let accepted = self.accept(&held.certificate, &held.chain, now).await?;
+        if !accepted.participant.admits(mount) {
+            return Err(FederationSiteError::NotAnEntry(mount.to_string()));
+        }
+        let receipt = Receipt {
+            by: stated_by(held, &accepted, mount, now)?,
+            notice: statement_digest(sent),
+        };
+        let key = self.key().await?;
+        sealed(RECEIPT, &receipt.payload(), |input| {
             Ok::<_, FederationSiteError>(key.sign(input))
         })
     }

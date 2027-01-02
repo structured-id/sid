@@ -108,7 +108,7 @@ pub async fn to_mailbox(
 /// The Profile that signs in with exactly `mailbox`: an address it confirmed,
 /// primary or not. One a sign-in merely equates with it (dots, `+tag`) may be
 /// another mailbox and names nobody here.
-pub(crate) async fn mailbox_holder(
+pub async fn mailbox_holder(
     storage: &dyn StorageBackend,
     mailbox: &str,
 ) -> sid_core::Result<Option<ProfileId>> {
@@ -194,6 +194,24 @@ pub struct InvitationMail {
 pub trait InvitationMailer: Send + Sync {
     /// Render `mail` and send it; the provider's message id, if it gave one.
     async fn invite(&self, mail: &InvitationMail) -> Result<Option<String>, MailError>;
+
+    /// Send `message`, already rendered, to `mailbox`; the provider's message
+    /// id, if it gave one.
+    async fn send(
+        &self,
+        mailbox: &str,
+        message: &RenderedMessage,
+    ) -> Result<Option<String>, MailError>;
+}
+
+/// How the work of a mail ends by what came of sending it.
+fn mailed(sent: Result<Option<String>, MailError>) -> WorkOutcome {
+    match sent {
+        Ok(message_id) => WorkOutcome::Done(message_id),
+        Err(MailError::Unavailable(e)) => WorkOutcome::Retry(e),
+        Err(e @ MailError::Render(_)) => WorkOutcome::Permanent(e.to_string()),
+        Err(MailError::Delivery(e)) => outcome_of(e),
+    }
 }
 
 /// How the work ends when its destination cannot be opened: for good when it
@@ -227,7 +245,8 @@ pub struct InvitationDelivery {
 }
 
 /// What is left to do for a holder's invitation once it is listed and pushed.
-enum Told {
+#[derive(Debug, PartialEq, Eq)]
+pub enum Told {
     /// A browser was told: the push service's message id, if it gave one.
     Pushed(Option<String>),
     /// None was, and the holder takes invitations by mail.
@@ -378,42 +397,29 @@ impl InvitationDelivery {
         }
     }
 
-    /// List `invite` to `profile` and tell its browsers, as the holder's
-    /// preferences allow. A push whose outcome is unknown is tried again, not
-    /// doubled by another channel. The attempt that lists it and dies before
-    /// its outcome is stored is repeated: the listing stays one.
-    async fn tell_holder(
+    /// Tell the browsers of `holder` of an invitation already on its list,
+    /// whichever installation it came from, as the holder's preferences
+    /// allow; `message` is rendered only when it is pushed. A push whose
+    /// outcome is unknown is tried again, not doubled by another channel.
+    pub async fn tell(
         &self,
-        invite: &Invite,
-        profile: ProfileId,
-        link: &url::Url,
+        holder: ProfileId,
+        message: impl Future<Output = Result<RenderedMessage, WorkOutcome>> + Send,
     ) -> Result<Told, WorkOutcome> {
         let retry = |what: &str, e: sid_core::Error| WorkOutcome::Retry(format!("{what}: {e}"));
-        let received = ReceivedInvitation {
-            invite_id: invite.id,
-            profile_id: profile,
-            received_at: Timestamp::now(),
-            dismissed: false,
-        };
-        let ctx = AuditEntry::system("invite.received", invite.id.to_string());
-        self.storage
-            .receive_invitation(&received, ctx.into())
-            .await
-            .map_err(|e| retry("store the received invitation", e))?;
         let stored = self
             .storage
-            .get_notification_preferences(profile)
+            .get_notification_preferences(holder)
             .await
             .map_err(|e| retry("read the holder's preferences", e))?;
-        let preferences = NotificationPreferences::in_force(profile, stored);
+        let preferences = NotificationPreferences::in_force(holder, stored);
         let allows =
             |channel| preferences.should_deliver(&NotificationCategory::Invitations, channel);
         if let Some(push) = &self.push
             && allows(NotificationChannel::WebPush)
         {
-            let message = self.pushed_message(invite, link).await?;
             match push
-                .send(profile, &message)
+                .send(holder, &message.await?)
                 .await
                 .map_err(|e| retry("push the invitation", e))?
             {
@@ -427,6 +433,35 @@ impl InvitationDelivery {
         } else {
             Told::Listed
         })
+    }
+
+    /// Mail `message` to `mailbox` on this installation's provider: how the
+    /// work that owed it ends.
+    pub async fn mail(&self, mailbox: &str, message: &RenderedMessage) -> WorkOutcome {
+        mailed(self.mailer.send(mailbox, message).await)
+    }
+
+    /// List `invite` to `profile` and tell its browsers ([`Self::tell`]). The
+    /// attempt that lists it and dies before its outcome is stored is
+    /// repeated: the listing stays one.
+    async fn tell_holder(
+        &self,
+        invite: &Invite,
+        profile: ProfileId,
+        link: &url::Url,
+    ) -> Result<Told, WorkOutcome> {
+        let received = ReceivedInvitation {
+            invite_id: invite.id,
+            profile_id: profile,
+            received_at: Timestamp::now(),
+            dismissed: false,
+        };
+        let ctx = AuditEntry::system("invite.received", invite.id.to_string());
+        self.storage
+            .receive_invitation(&received, ctx.into())
+            .await
+            .map_err(|e| WorkOutcome::Retry(format!("store the received invitation: {e}")))?;
+        self.tell(profile, self.pushed_message(invite, link)).await
     }
 
     /// The name this installation goes by.
@@ -595,12 +630,7 @@ impl InvitationDelivery {
             display: invite.display,
             link: SecretString::from(link.to_string()),
         };
-        Ok(match self.mailer.invite(&mail).await {
-            Ok(message_id) => WorkOutcome::Done(message_id),
-            Err(MailError::Unavailable(e)) => WorkOutcome::Retry(e),
-            Err(e @ MailError::Render(_)) => WorkOutcome::Permanent(e.to_string()),
-            Err(MailError::Delivery(e)) => outcome_of(e),
-        })
+        Ok(mailed(self.mailer.invite(&mail).await))
     }
 }
 

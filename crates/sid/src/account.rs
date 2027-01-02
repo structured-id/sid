@@ -137,6 +137,76 @@ fn confirmation_target(profile_id: ProfileId, email: &ProfileEmail) -> String {
     format!("contact:{profile_id}:{}:{}", email.id.0, email.email)
 }
 
+/// An invitation another installation sent to an account here, as the account
+/// is shown it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NoticedInvitation {
+    /// What names it in this installation; its inviter's own reference is
+    /// part of `open_url` only.
+    pub id: InviteId,
+    /// The inviting installation, as it names itself.
+    pub site_name: String,
+    pub application_name: Option<String>,
+    /// The address at the inviting installation that opens it.
+    pub open_url: String,
+    /// Who invites and to what, in the application's own words.
+    pub display: Option<sid_core::models::InviteDisplay>,
+    pub received_at: jiff::Timestamp,
+    pub expires_at: Option<jiff::Timestamp>,
+}
+
+/// The invitations other installations sent to the accounts here, kept by a
+/// host that takes their notices.
+#[async_trait::async_trait]
+pub trait NoticedInvitations: Send + Sync {
+    /// The newest `limit` of `holder`'s invitations that have not ended and
+    /// were not dismissed, in one total order: time, then id, newest first.
+    async fn newest(
+        &self,
+        holder: ProfileId,
+        limit: u64,
+    ) -> sid_core::Result<Vec<NoticedInvitation>>;
+
+    /// Take `id` off `holder`'s list; `false` when it was never sent to it.
+    /// One dismissed before is `true` with nothing written.
+    async fn dismiss(
+        &self,
+        holder: ProfileId,
+        id: InviteId,
+        ctx: MutationContext,
+    ) -> sid_core::Result<bool>;
+}
+
+/// One row of the caller's list, by where it comes from.
+enum Listed {
+    Own(
+        Box<(
+            sid_core::models::ReceivedInvitation,
+            sid_core::models::Invite,
+        )>,
+    ),
+    Noticed(NoticedInvitation),
+}
+
+impl Listed {
+    /// Its place in the list: time, then id.
+    fn place(&self) -> (jiff::Timestamp, InviteId) {
+        match self {
+            Self::Own(own) => (own.0.received_at, own.0.invite_id),
+            Self::Noticed(noticed) => (noticed.received_at, noticed.id),
+        }
+    }
+}
+
+fn display_to_proto(
+    labels: sid_core::models::InviteDisplay,
+) -> sid_proto::sid::v1::common::InviteDisplay {
+    sid_proto::sid::v1::common::InviteDisplay {
+        inviter_name: labels.inviter_name,
+        destination_name: labels.destination_name,
+    }
+}
+
 /// The self-service account of one installation.
 pub struct Account {
     storage: Arc<dyn StorageBackend>,
@@ -152,6 +222,8 @@ pub struct Account {
     /// What reaches the account's browsers; `None` where the installation
     /// sends no Web Push.
     push: Option<Arc<AccountPush>>,
+    /// The invitations of other installations; `None` where none are taken.
+    noticed: Option<Arc<dyn NoticedInvitations>>,
 }
 
 impl Account {
@@ -167,7 +239,19 @@ impl Account {
                 &sid_core::models::SecurityPolicy::ce_default(),
             )),
             push: None,
+            noticed: None,
         }
+    }
+
+    /// The same account, listing the invitations of other installations
+    /// `noticed` keeps beside its own.
+    #[must_use]
+    pub fn with_noticed_invitations(
+        mut self,
+        noticed: Option<Arc<dyn NoticedInvitations>>,
+    ) -> Self {
+        self.noticed = noticed;
+        self
     }
 
     /// The same account, its browsers subscribing to `push`.
@@ -471,6 +555,48 @@ impl Account {
         Ok(())
     }
 
+    /// A page of the invitations delivered to `holder`, this installation's
+    /// and others', newest first. Both sources share one order, so the rows
+    /// before a page's end are among the newest of each.
+    async fn listed_invitations(
+        &self,
+        holder: ProfileId,
+        offset: u64,
+        limit: u64,
+    ) -> Result<Vec<Listed>, AccountError> {
+        let own = |listed: Vec<_>| listed.into_iter().map(|row| Listed::Own(Box::new(row)));
+        let Some(noticed) = &self.noticed else {
+            let page = self
+                .storage
+                .list_received_invitations(holder, offset, limit)
+                .await?;
+            return Ok(own(page).collect());
+        };
+        let end = offset
+            .checked_add(limit)
+            .filter(|end| i64::try_from(*end).is_ok())
+            .ok_or_else(|| AccountError::InvalidField {
+                field: "page_token",
+                reason: "past the end of any list".into(),
+            })?;
+        let mut rows: Vec<Listed> = noticed
+            .newest(holder, end)
+            .await?
+            .into_iter()
+            .map(Listed::Noticed)
+            .collect();
+        rows.extend(own(self
+            .storage
+            .list_received_invitations(holder, 0, end)
+            .await?));
+        rows.sort_by_key(|row| std::cmp::Reverse(row.place()));
+        Ok(rows
+            .into_iter()
+            .skip(usize::try_from(offset).unwrap_or(usize::MAX))
+            .take(usize::try_from(limit).unwrap_or(usize::MAX))
+            .collect())
+    }
+
     /// The invitations delivered to the caller that it can still accept,
     /// newest first. One whose page no longer receives it is left out of its
     /// page of the listing.
@@ -482,8 +608,7 @@ impl Account {
         let offset = page_offset(&req.page_token)?;
         let limit = page_limit(req.page_size);
         let page = self
-            .storage
-            .list_received_invitations(caller.profile_id, offset, limit)
+            .listed_invitations(caller.profile_id, offset, limit)
             .await?;
         let next_page_token = next_page(offset, limit, page.len());
         if page.is_empty() {
@@ -497,7 +622,22 @@ impl Account {
             .unwrap_or_default();
         let mut names: HashMap<_, String> = HashMap::new();
         let mut invitations = Vec::with_capacity(page.len());
-        for (received, invite) in page {
+        for row in page {
+            let (received, invite) = match row {
+                Listed::Own(own) => *own,
+                Listed::Noticed(noticed) => {
+                    invitations.push(v1a::ReceivedInvitation {
+                        invite_id: Some(noticed.id.into()),
+                        site_name: noticed.site_name,
+                        application_name: noticed.application_name.unwrap_or_default(),
+                        open_url: noticed.open_url,
+                        received_at: Some(to_timestamp(noticed.received_at)),
+                        expires_at: noticed.expires_at.map(to_timestamp),
+                        display: noticed.display.map(display_to_proto),
+                    });
+                    continue;
+                }
+            };
             let link = match &self.pages {
                 Some(pages) => pages.invite_link(&invite).await?,
                 None => None,
@@ -522,12 +662,7 @@ impl Account {
                 open_url: link.into(),
                 received_at: Some(to_timestamp(received.received_at)),
                 expires_at: invite.expires_at.map(to_timestamp),
-                display: invite
-                    .display
-                    .map(|labels| sid_proto::sid::v1::common::InviteDisplay {
-                        inviter_name: labels.inviter_name,
-                        destination_name: labels.destination_name,
-                    }),
+                display: invite.display.map(display_to_proto),
             });
         }
         Ok(v1a::ListReceivedInvitationsResponse {
@@ -544,16 +679,20 @@ impl Account {
         req: v1a::DismissReceivedInvitationRequest,
     ) -> Result<(), AccountError> {
         let id: InviteId = wire_id(req.invite_id.as_ref(), "invite_id")?;
-        let ctx = own_ctx(caller.profile_id, "invite.dismissed", id.to_string());
+        let ctx = || own_ctx(caller.profile_id, "invite.dismissed", id.to_string());
         if self
             .storage
-            .dismiss_received_invitation(caller.profile_id, id, ctx)
+            .dismiss_received_invitation(caller.profile_id, id, ctx())
             .await?
         {
-            Ok(())
-        } else {
-            Err(AccountError::InvitationNotFound(id))
+            return Ok(());
         }
+        if let Some(noticed) = &self.noticed
+            && noticed.dismiss(caller.profile_id, id, ctx()).await?
+        {
+            return Ok(());
+        }
+        Err(AccountError::InvitationNotFound(id))
     }
 
     // ── Notifications ──

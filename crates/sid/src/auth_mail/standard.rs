@@ -53,7 +53,7 @@ impl StandardMail {
     }
 
     /// Send `message` to `mailbox`; the provider's message id, if any.
-    async fn send(
+    async fn send_to(
         &self,
         mailbox: &str,
         message: &RenderedMessage,
@@ -78,7 +78,7 @@ impl StandardMail {
 #[async_trait]
 impl AuthMailDelivery for StandardMail {
     async fn deliver(&self, mail: &OwedMail) -> Result<Option<String>, MailError> {
-        self.send(&mail.destination, &render(mail)).await
+        self.send_to(&mail.destination, &render(mail)).await
     }
 }
 
@@ -94,7 +94,15 @@ impl InvitationMailer for StandardMail {
             event_type: event_types::INVITATION_OWED.to_owned(),
             opens: None,
         };
-        self.send(&mail.mailbox, &message).await
+        self.send_to(&mail.mailbox, &message).await
+    }
+
+    async fn send(
+        &self,
+        mailbox: &str,
+        message: &RenderedMessage,
+    ) -> Result<Option<String>, MailError> {
+        self.send_to(mailbox, message).await
     }
 }
 

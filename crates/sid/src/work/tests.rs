@@ -22,6 +22,14 @@ impl crate::invitation_delivery::InvitationMailer for Unused {
     ) -> Result<Option<String>, MailError> {
         unreachable!("assembling the work sends no mail")
     }
+
+    async fn send(
+        &self,
+        _: &str,
+        _: &sid_plugin::notification::RenderedMessage,
+    ) -> Result<Option<String>, MailError> {
+        unreachable!("assembling the work sends no mail")
+    }
 }
 
 /// The TLS provider the logout client is built with, selected as a host

@@ -63,6 +63,7 @@ pub mod migration;
 #[cfg(feature = "keyed")]
 pub mod native_session;
 pub mod normalize;
+pub mod noticed_invitation;
 pub mod oauth2;
 pub mod opaque;
 pub mod opaque_zkpp;

@@ -97,6 +97,17 @@ impl AccountServiceImpl {
         self
     }
 
+    /// The invitations other installations sent to the accounts here, where
+    /// the host takes them.
+    #[must_use]
+    pub fn with_noticed_invitations(
+        mut self,
+        noticed: Option<Arc<dyn sid::account::NoticedInvitations>>,
+    ) -> Self {
+        self.account = self.account.with_noticed_invitations(noticed);
+        self
+    }
+
     /// Read the login requirements from `source`, the host's policy, as the
     /// installation's sign-ins do.
     pub fn with_login_policy(

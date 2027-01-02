@@ -39,6 +39,14 @@ impl InvitationMailer for NoMail {
     async fn invite(&self, _: &InvitationMail) -> Result<Option<String>, MailError> {
         panic!("an installation without a provider mails nothing")
     }
+
+    async fn send(
+        &self,
+        _: &str,
+        _: &sid_plugin::notification::RenderedMessage,
+    ) -> Result<Option<String>, MailError> {
+        panic!("an installation without a provider mails nothing")
+    }
 }
 
 struct Installation {

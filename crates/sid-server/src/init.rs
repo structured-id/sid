@@ -820,6 +820,10 @@ pub struct CeHost {
     /// Makes the proofs of this installation's own Profiles for sign-ins at
     /// other organizations; none issues the Binding subject without a proof.
     pub own_presentations: Option<Arc<dyn sid::oauth::OwnPresentations>>,
+    /// The invitations other installations sent to the accounts here, which
+    /// the host takes and their holders see beside this installation's own;
+    /// none for a host that takes no notices.
+    pub noticed_invitations: Option<Arc<dyn sid::account::NoticedInvitations>>,
     /// Whether this composition delivers an account cabinet client.
     pub account_client: AccountClient,
     /// The account settings the host itself provides; none reads them from
@@ -2047,7 +2051,8 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
         revocation_cache.clone(),
     )
     .with_action_pages(action_pages.clone())
-    .with_push(account_push);
+    .with_push(account_push)
+    .with_noticed_invitations(host.noticed_invitations);
     // A contact change is authorized at the assurance the sign-ins judge.
     let account_svc = Arc::new(match host.login_policy.clone() {
         Some(source) => account_svc.with_login_policy(source),
