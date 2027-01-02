@@ -158,8 +158,10 @@ pub const INVITE_REVOKE: &str = "enrollment.invite.revoke";
 /// Every invite action.
 pub const INVITE_ACTIONS: [&str; 3] = [INVITE_CREATE, INVITE_READ, INVITE_REVOKE];
 
-/// Whether `action` is an invite action: held by a machine user only, on
-/// one protected resource, since only such a caller can exercise it.
+/// Whether `action` is an invite action: held by a machine user only, since
+/// only such a caller can exercise it. Held on the enrollment API it manages
+/// invites; held on an application it acts for that application, whose users'
+/// acceptances then return the inviter's own data to it.
 pub fn is_invite_action(action: &str) -> bool {
     INVITE_ACTIONS.contains(&action)
 }
@@ -259,6 +261,10 @@ const PERMISSION_CHECKER_ROLE_ID: RoleId = RoleId::builtin(NonZeroU8::new(3).unw
 /// Scope prefix of an assignment on one protected resource; the resource
 /// fixes its issuer.
 const OAUTH_RESOURCE_SCOPE: &str = "oauth_resource:";
+
+/// Scope prefix of an assignment on one application: it counts there only,
+/// never for the application's project or another application of it.
+const APPLICATION_SCOPE: &str = "application:";
 
 // ── Group ─────────────────────────────────────────────────────────────
 
@@ -604,6 +610,29 @@ impl RoleAssignment {
             .as_deref()?
             .strip_prefix(OAUTH_RESOURCE_SCOPE)
             .and_then(|id| super::ResourceId::parse(id).ok())
+    }
+
+    /// Scope this assignment to one application.
+    pub fn on_application(mut self, application: super::ApplicationId) -> Self {
+        self.scope = Some(format!("{APPLICATION_SCOPE}{application}"));
+        self
+    }
+
+    /// The application this assignment is scoped to, if any.
+    pub fn application_scope(&self) -> Option<super::ApplicationId> {
+        self.scope
+            .as_deref()?
+            .strip_prefix(APPLICATION_SCOPE)
+            .and_then(|id| super::ApplicationId::parse(id).ok())
+    }
+
+    /// Whether this assignment counts on one protected resource or one
+    /// application only, and so brings its role nowhere else. A scope of
+    /// either kind naming no valid one counts nowhere, not everywhere.
+    pub fn on_one_target(&self) -> bool {
+        self.scope.as_deref().is_some_and(|scope| {
+            scope.starts_with(OAUTH_RESOURCE_SCOPE) || scope.starts_with(APPLICATION_SCOPE)
+        })
     }
 
     /// Set expiry for this role assignment (builder pattern).

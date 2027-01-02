@@ -22,10 +22,11 @@ use sid_authz::cedar::{CedarEffect, CedarError, CedarService, PolicyEffectError}
 use sid_core::Error as SidError;
 use sid_core::models::audit::ActorType;
 use sid_core::models::{
-    AUTHZ_CHECK, ActorFence, AssignmentSet, AuditEntry, AuthzPrincipal, CedarPolicy, CedarPolicyId,
-    ConnectorState, Group, GroupId, GroupMember, MachineUserId, MutationContext, OperationContext,
-    PolicyEffect, PolicyOperation, PolicyScope, ProjectId, ProvisioningConnectorId, ResourceId,
-    ResourceState, Role, RoleAssignment, RoleAssignmentPrincipal, TOKEN_INTROSPECT,
+    AUTHZ_CHECK, ActorFence, ApplicationId, AssignmentSet, AuditEntry, AuthzPrincipal, CedarPolicy,
+    CedarPolicyId, ConnectorState, Group, GroupId, GroupMember, MachineUserId, MutationContext,
+    OperationContext, PolicyEffect, PolicyOperation, PolicyScope, ProjectId,
+    ProvisioningConnectorId, ResourceId, ResourceState, Role, RoleAssignment,
+    RoleAssignmentPrincipal, TOKEN_INTROSPECT,
 };
 use sid_plugin::storage::StorageBackend;
 use sid_proto::keyed::authz::authz_service as keyed;
@@ -170,7 +171,9 @@ impl AssignmentRule {
                 "token inspection and permission queries are assigned on one protected resource"
             }
             Self::InvitePrincipal => "invite actions are assigned to a machine user",
-            Self::InviteResource => "invite actions are assigned on one protected resource",
+            Self::InviteResource => {
+                "invite actions are assigned on one protected resource or one application"
+            }
             Self::ConnectorResource => {
                 "a provisioning connector's role is assigned on one protected resource"
             }
@@ -187,7 +190,11 @@ impl AssignmentRule {
             ),
             Self::ServicePrincipal => ("principal", "not a service identity"),
             Self::InvitePrincipal => ("principal", "not a machine user"),
-            Self::ServiceResource | Self::InviteResource | Self::ConnectorResource => {
+            Self::InviteResource => (
+                "scope",
+                "expected oauth_resource:<resource_id> or application:<application_id>",
+            ),
+            Self::ServiceResource | Self::ConnectorResource => {
                 ("scope", "expected oauth_resource:<resource_id>")
             }
         }
@@ -236,6 +243,9 @@ pub enum AuthorizationError {
     ResourceNotFound(ResourceId),
     #[error("protected resource {0} is retired")]
     ResourceRetired(ResourceId),
+    /// The application an assignment is held on does not exist.
+    #[error("application {0} not found")]
+    ApplicationNotFound(ApplicationId),
     #[error("provisioning connector {0} not found")]
     ConnectorNotFound(ProvisioningConnectorId),
     #[error("provisioning connector {0} is retired")]
@@ -1060,9 +1070,9 @@ impl Authorization {
         self.check_live_resource(resource).await
     }
 
-    /// A role granting invite actions goes only to a machine user, on one
-    /// existing, not retired protected resource: the invite RPCs admit no
-    /// other caller.
+    /// A role granting invite actions goes only to a machine user, since the
+    /// invite RPCs admit no other caller: on one existing, not retired
+    /// protected resource, or on one existing application it acts for.
     async fn check_invite_assignment(
         &self,
         assignment: &RoleAssignment,
@@ -1074,6 +1084,12 @@ impl Authorization {
             return Err(AuthorizationError::Assignment(
                 AssignmentRule::InvitePrincipal,
             ));
+        }
+        if let Some(application) = assignment.application_scope() {
+            return match self.storage.get_application(application).await? {
+                Some(_) => Ok(()),
+                None => Err(AuthorizationError::ApplicationNotFound(application)),
+            };
         }
         let resource = assignment
             .resource_scope()

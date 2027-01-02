@@ -124,6 +124,11 @@ pub(crate) fn refusal(e: AuthorizationError) -> Status {
             "assign on a live resource",
         )
         .into(),
+        E::ApplicationNotFound(id) => not_found(
+            ErrorReason::ApplicationNotFound,
+            "Application",
+            id.to_string(),
+        ),
         E::ConnectorNotFound(id) => not_found(
             ErrorReason::ProvisioningConnectorNotFound,
             "ProvisioningConnector",

@@ -111,6 +111,11 @@ fn test_refusals_keep_their_status() {
             "RESOURCE_NOT_FOUND",
         ),
         (
+            E::ApplicationNotFound(sid_core::models::ApplicationId::generate()),
+            Code::NotFound,
+            "APPLICATION_NOT_FOUND",
+        ),
+        (
             E::ConnectorNotFound(connector),
             Code::NotFound,
             "PROVISIONING_CONNECTOR_NOT_FOUND",
