@@ -48,6 +48,31 @@ fn test_rules_are_read_from_the_schema() {
     }
 }
 
+/// The account integration manages push to the browser as it manages the
+/// preferences that push follows; a machine acting as the user does not.
+/// Bug prevented: account pages that offer a preference for push and are
+/// refused when the user turns push on.
+#[test]
+fn the_account_integration_manages_push() {
+    let rules = ce_rules();
+    for (method, scope) in [
+        ("GetPushStatus", "account.read"),
+        ("SetPushSubscription", "account.write"),
+        ("RemovePushSubscription", "account.write"),
+    ] {
+        let rule = rules
+            .rule(&format!("/sid.v1.account.AccountService/{method}"))
+            .expect("declared");
+        assert!(rule.admits(CredentialKind::OwnSession), "{method}");
+        assert!(rule.admits(CredentialKind::AccountApi), "{method}");
+        assert!(!rule.admits(CredentialKind::Impersonation), "{method}");
+        let AccessRule::Protected { scopes, .. } = rule else {
+            panic!("protected");
+        };
+        assert_eq!(scopes.as_ref(), [scope], "{method}");
+    }
+}
+
 /// Every method of every service of the schema has a rule, and a service
 /// outside it is not declared.
 #[test]
