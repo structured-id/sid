@@ -68,7 +68,10 @@ struct Pushing {
 }
 
 async fn pushing() -> Pushing {
-    let mut d = delivering().await;
+    pushing_from(delivering().await)
+}
+
+fn pushing_from(mut d: Delivering) -> Pushing {
     let service = Arc::new(PushService::default());
     let push = Arc::new(AccountPush::new(d.storage.clone(), keys(), service.clone()));
     d.handler = d.handler.with_push(Some(push.clone()));
@@ -306,6 +309,29 @@ async fn a_push_taken_without_a_name_ends_the_delivery() {
     assert_eq!(outcome, WorkOutcome::Done(None));
     assert_eq!(p.pushed().len(), 1);
     assert!(p.d.sent().is_empty());
+}
+
+// One browser took the push while another is gone and cannot be forgotten just
+// now: the delivery has still ended. Bug prevented: the failed clean-up read as
+// a failed delivery, which pushed the invitation again at every retry.
+#[tokio::test]
+async fn a_taken_push_ends_the_delivery_though_a_gone_browser_stays() {
+    let backend = storage().await;
+    let issuer = base_issuer(backend.as_ref()).await;
+    let p = pushing_from(delivering_over(backend.clone(), issuer.recipient_org).await);
+    let holder = p.addressed(Address::Primary).await;
+    p.subscribe(holder, "gone").await;
+    p.subscribe(holder, "taken").await;
+    sqlx::query(
+        "CREATE TRIGGER kept BEFORE DELETE ON push_subscriptions \
+         BEGIN SELECT RAISE(ABORT, 'the store is busy'); END",
+    )
+    .execute(backend.pool())
+    .await
+    .unwrap();
+    let outcome = p.d.handler.handle(&p.d.owed().await).await;
+    assert_eq!(outcome, WorkOutcome::Done(Some("push-1".into())));
+    assert_eq!(p.subscriptions(holder).await, 2);
 }
 
 // The holder's choice of channels holds: mail only skips the browser, and

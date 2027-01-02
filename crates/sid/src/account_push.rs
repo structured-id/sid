@@ -112,9 +112,15 @@ impl AccountPush {
         .map_err(|e| SidError::Unavailable(format!("open a push subscription: {e}")))?;
         for endpoint in outcome.gone {
             let audit = AuditEntry::system("push.subscription_gone", holder.to_string());
-            self.storage
+            // What the push services answered stands: a browser left in the
+            // list is found gone again by the next message.
+            if let Err(e) = self
+                .storage
                 .remove_push_subscription(holder, endpoint, audit.into())
-                .await?;
+                .await
+            {
+                tracing::warn!(error = %e, "a gone push subscription was not dropped");
+            }
         }
         Ok(outcome.pushed)
     }
