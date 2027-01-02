@@ -316,7 +316,7 @@ impl NotificationChannel for SmtpChannel {
         );
 
         Ok(DeliveryReceipt {
-            message_id,
+            message_id: Some(message_id),
             channel: "email".into(),
             timestamp: Timestamp::now(),
             provider: format!("smtp:{}", self.config.host),

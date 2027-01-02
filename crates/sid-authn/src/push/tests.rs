@@ -23,8 +23,8 @@ impl NotificationChannel for Answering {
     ) -> Result<DeliveryReceipt, DeliveryError> {
         let subscription = recipient.web_push.as_ref().unwrap();
         match subscription.endpoint.rsplit('/').next().unwrap() {
-            "taken" => Ok(DeliveryReceipt {
-                message_id: "m1".into(),
+            answer @ ("taken" | "unnamed") => Ok(DeliveryReceipt {
+                message_id: (answer == "taken").then(|| "m1".into()),
                 channel: "web_push".into(),
                 timestamp: jiff::Timestamp::now(),
                 provider: "test".into(),
@@ -67,11 +67,13 @@ async fn what_the_browsers_answer_settles_the_notice() {
         event_type: "test".into(),
         opens: None,
     };
-    let accepted = || Pushed::Accepted("m1".into());
+    let accepted = || Pushed::Accepted(Some("m1".into()));
     let unknown = || Pushed::Unknown("the answer was lost".into());
     for (answers, pushed, gone) in [
         (vec![], Pushed::NotAccepted, vec![]),
         (vec!["taken"], accepted(), vec![]),
+        // Taken without a name: settled all the same.
+        (vec!["lost", "unnamed"], Pushed::Accepted(None), vec![]),
         (
             vec!["gone", "lost", "busy", "taken"],
             accepted(),

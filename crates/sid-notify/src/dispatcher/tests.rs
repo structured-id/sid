@@ -25,7 +25,7 @@ impl NotificationChannel for TestChannel {
             return Err(DeliveryError::Failed("test failure".into()));
         }
         Ok(DeliveryReceipt {
-            message_id: "m-1".into(),
+            message_id: Some("m-1".into()),
             channel: self.id.into(),
             timestamp: Timestamp::now(),
             provider: "test".into(),

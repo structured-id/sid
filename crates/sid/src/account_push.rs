@@ -6,8 +6,8 @@
 use std::sync::Arc;
 
 use jiff::Timestamp;
-use sid_authn::push::{Pushed, push};
-use sid_authn::sealed_secret::{self, SealedSecretError};
+use sid_authn::push::{Pushed, push_sealed, seal};
+use sid_authn::sealed_secret::SealedSecretError;
 use sid_core::Error as SidError;
 use sid_core::models::{AuditEntry, ProfileId, PushEndpointDigest, PushSubscription, SessionId};
 use sid_keys::KeyManager;
@@ -74,14 +74,11 @@ impl AccountPush {
         self.channel
             .check(subscription)
             .map_err(SubscribeError::Unusable)?;
-        let plain =
-            serde_json::to_vec(subscription).map_err(|e| SidError::Internal(e.to_string()))?;
         let kept = PushSubscription {
             endpoint: PushEndpointDigest::of(&subscription.endpoint),
             profile_id: holder,
             session_id: Some(session),
-            sealed: sealed_secret::seal(self.keys.as_ref(), &sealing_context(holder), &plain)
-                .await?,
+            sealed: seal(self.keys.as_ref(), &sealing_context(holder), subscription).await?,
             set_at: Timestamp::now(),
         };
         let audit = AuditEntry::user(holder.to_string(), "push.subscribed", session.to_string());
@@ -103,25 +100,16 @@ impl AccountPush {
         holder: ProfileId,
         message: &RenderedMessage,
     ) -> Result<Pushed, SidError> {
-        let mut subscriptions = Vec::new();
-        for kept in self.storage.list_push_subscriptions(holder).await? {
-            match sealed_secret::open(self.keys.as_ref(), &sealing_context(holder), &kept.sealed)
-                .await
-            {
-                Ok(opened) => match serde_json::from_slice(&opened.secret) {
-                    Ok(subscription) => subscriptions.push((kept.endpoint, subscription)),
-                    Err(_) => tracing::error!(%holder, "a push subscription is not readable"),
-                },
-                // The key may answer later: nothing says the browser is gone.
-                Err(SealedSecretError::KeyManager(e)) => {
-                    return Err(SidError::Unavailable(format!(
-                        "open a push subscription: {e}"
-                    )));
-                }
-                Err(e) => tracing::error!(%holder, error = %e, "a push subscription does not open"),
-            }
-        }
-        let outcome = push(&self.channel, subscriptions, message).await;
+        let kept = self.storage.list_push_subscriptions(holder).await?;
+        let outcome = push_sealed(
+            &self.channel,
+            self.keys.as_ref(),
+            &sealing_context(holder),
+            kept.into_iter().map(|kept| (kept.endpoint, kept.sealed)),
+            message,
+        )
+        .await
+        .map_err(|e| SidError::Unavailable(format!("open a push subscription: {e}")))?;
         for endpoint in outcome.gone {
             let audit = AuditEntry::system("push.subscription_gone", holder.to_string());
             self.storage

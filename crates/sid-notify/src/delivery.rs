@@ -470,10 +470,13 @@ impl WorkHandler for DeliverHandler {
             .deliver_to_channel(&job.channel, &job.recipient, &message)
             .await
         {
-            Ok(receipt) => WorkOutcome::Done(Some(format!(
-                "{}:{}:{}",
-                receipt.provider, receipt.channel, receipt.message_id
-            ))),
+            Ok(receipt) => {
+                let taken = format!("{}:{}", receipt.provider, receipt.channel);
+                WorkOutcome::Done(Some(match receipt.message_id {
+                    Some(id) => format!("{taken}:{id}"),
+                    None => taken,
+                }))
+            }
             Err(e) => outcome_of(&e),
         }
     }

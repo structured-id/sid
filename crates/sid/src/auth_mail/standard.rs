@@ -52,8 +52,12 @@ impl StandardMail {
         Self::new(Arc::new(HostChannel(channel)))
     }
 
-    /// Send `message` to `mailbox`; the provider's message id.
-    async fn send(&self, mailbox: &str, message: &RenderedMessage) -> Result<String, MailError> {
+    /// Send `message` to `mailbox`; the provider's message id, if any.
+    async fn send(
+        &self,
+        mailbox: &str,
+        message: &RenderedMessage,
+    ) -> Result<Option<String>, MailError> {
         let channel = self
             .transport
             .channel()
@@ -73,14 +77,14 @@ impl StandardMail {
 
 #[async_trait]
 impl AuthMailDelivery for StandardMail {
-    async fn deliver(&self, mail: &OwedMail) -> Result<String, MailError> {
+    async fn deliver(&self, mail: &OwedMail) -> Result<Option<String>, MailError> {
         self.send(&mail.destination, &render(mail)).await
     }
 }
 
 #[async_trait]
 impl InvitationMailer for StandardMail {
-    async fn invite(&self, mail: &InvitationMail) -> Result<String, MailError> {
+    async fn invite(&self, mail: &InvitationMail) -> Result<Option<String>, MailError> {
         let (subject, body, body_text) = standard_text(mail);
         let message = RenderedMessage {
             subject: Some(subject),

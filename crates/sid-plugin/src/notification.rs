@@ -115,8 +115,9 @@ pub enum NotificationPriority {
 /// Receipt from a successful delivery attempt.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeliveryReceipt {
-    /// Provider-assigned message ID.
-    pub message_id: String,
+    /// What the provider calls the message. `None`: it took the message and
+    /// named it nothing, which is no reason to send it again.
+    pub message_id: Option<String>,
 
     /// Channel that delivered the message.
     pub channel: String,

@@ -36,7 +36,7 @@ struct NoMail;
 
 #[async_trait::async_trait]
 impl InvitationMailer for NoMail {
-    async fn invite(&self, _: &InvitationMail) -> Result<String, MailError> {
+    async fn invite(&self, _: &InvitationMail) -> Result<Option<String>, MailError> {
         panic!("an installation without a provider mails nothing")
     }
 }

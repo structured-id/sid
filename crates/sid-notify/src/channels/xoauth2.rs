@@ -478,7 +478,7 @@ impl NotificationChannel for XOAuth2SmtpChannel {
         );
 
         Ok(DeliveryReceipt {
-            message_id,
+            message_id: Some(message_id),
             channel: "email".into(),
             timestamp: Timestamp::now(),
             provider: format!("smtp-xoauth2:{}", self.config.host),

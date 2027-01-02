@@ -324,17 +324,20 @@ fn payload(message: &RenderedMessage) -> Result<Vec<u8>, DeliveryError> {
 }
 
 /// Maps the push service's answer onto the delivery outcome (RFC 8030 §5,
-/// RFC 8292 §4.2): `201 Created` with the message's `Location` is the
-/// provider's receipt; another success names no accepted message, so the
-/// outcome is unknown. A gone subscription (404, 410) is no recipient any
-/// more; a refused message or token is permanent; rate limiting and server
-/// errors are worth a retry.
-fn classify_status(status: StatusCode, location: Option<&str>) -> Result<String, DeliveryError> {
-    // An empty Location names no message; a relative reference does.
-    if status == StatusCode::CREATED
-        && let Some(location) = location.filter(|l| !l.is_empty())
-    {
-        Ok(location.to_owned())
+/// RFC 8292 §4.2): `201 Created` says the service took the message, which its
+/// `Location` names; another success does not say so, and the outcome is
+/// unknown. A gone subscription (404, 410) is no recipient any more; a
+/// refused message or token is permanent; rate limiting and server errors are
+/// worth a retry.
+fn classify_status(
+    status: StatusCode,
+    location: Option<&str>,
+) -> Result<Option<String>, DeliveryError> {
+    if status == StatusCode::CREATED {
+        // RFC 8030 §5 requires the service to name the message. One that does
+        // not has taken it all the same: sending again would show it twice.
+        // An empty Location names nothing; a relative reference does.
+        Ok(location.filter(|l| !l.is_empty()).map(str::to_owned))
     } else if status == StatusCode::NOT_FOUND || status == StatusCode::GONE {
         // An expired subscription answers 404 (RFC 8030 §7.3), a removed one
         // 410 at the services browsers use.
@@ -343,7 +346,7 @@ fn classify_status(status: StatusCode, location: Option<&str>) -> Result<String,
         )))
     } else if status.is_success() {
         Err(DeliveryError::Ambiguous(format!(
-            "push service answered {status} without a message receipt"
+            "push service answered {status}, which does not say it took the message"
         )))
     } else if status == StatusCode::TOO_MANY_REQUESTS {
         Err(DeliveryError::RateLimited)

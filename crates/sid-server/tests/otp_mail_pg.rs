@@ -50,7 +50,7 @@ impl NotificationChannel for Recorded {
             message.clone(),
         ));
         Ok(DeliveryReceipt {
-            message_id: uuid::Uuid::now_v7().to_string(),
+            message_id: Some(uuid::Uuid::now_v7().to_string()),
             channel: "email".into(),
             timestamp: jiff::Timestamp::now(),
             provider: "recorded".into(),

@@ -22,14 +22,14 @@ impl Recorded {
 
 #[async_trait]
 impl AuthMailDelivery for Recorded {
-    async fn deliver(&self, mail: &OwedMail) -> Result<String, MailError> {
+    async fn deliver(&self, mail: &OwedMail) -> Result<Option<String>, MailError> {
         self.sent.lock().unwrap().push((
             mail.message,
             mail.destination.clone(),
             mail.secret.expose_secret().to_owned(),
             mail.expires_minutes,
         ));
-        Ok(uuid::Uuid::now_v7().to_string())
+        Ok(Some(uuid::Uuid::now_v7().to_string()))
     }
 }
 

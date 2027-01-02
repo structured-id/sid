@@ -9,7 +9,7 @@ struct Unused;
 
 #[async_trait::async_trait]
 impl AuthMailDelivery for Unused {
-    async fn deliver(&self, _: &OwedMail) -> Result<String, MailError> {
+    async fn deliver(&self, _: &OwedMail) -> Result<Option<String>, MailError> {
         unreachable!("assembling the work sends no mail")
     }
 }
@@ -19,7 +19,7 @@ impl crate::invitation_delivery::InvitationMailer for Unused {
     async fn invite(
         &self,
         _: &crate::invitation_delivery::InvitationMail,
-    ) -> Result<String, MailError> {
+    ) -> Result<Option<String>, MailError> {
         unreachable!("assembling the work sends no mail")
     }
 }

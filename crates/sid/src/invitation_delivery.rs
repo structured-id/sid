@@ -192,8 +192,8 @@ pub struct InvitationMail {
 /// The sending composition's rendering and sending of an invitation.
 #[async_trait]
 pub trait InvitationMailer: Send + Sync {
-    /// Render `mail` and send it; the provider's message id.
-    async fn invite(&self, mail: &InvitationMail) -> Result<String, MailError>;
+    /// Render `mail` and send it; the provider's message id, if it gave one.
+    async fn invite(&self, mail: &InvitationMail) -> Result<Option<String>, MailError>;
 }
 
 /// How the work ends when its destination cannot be opened: for good when it
@@ -228,8 +228,8 @@ pub struct InvitationDelivery {
 
 /// What is left to do for a holder's invitation once it is listed and pushed.
 enum Told {
-    /// A browser was told: the push service's message id.
-    Pushed(String),
+    /// A browser was told: the push service's message id, if it gave one.
+    Pushed(Option<String>),
     /// None was, and the holder takes invitations by mail.
     ByMail,
     /// None was, and the holder takes none by mail: it waits in the list.
@@ -477,7 +477,7 @@ impl InvitationDelivery {
     ) -> Result<WorkOutcome, WorkOutcome> {
         self.require_holder(profile, &username).await?;
         let by_mail = match self.tell_holder(invite, profile, link).await? {
-            Told::Pushed(id) => return Ok(WorkOutcome::Done(Some(id))),
+            Told::Pushed(id) => return Ok(WorkOutcome::Done(id)),
             Told::ByMail => mail,
             Told::Listed => false,
         };
@@ -542,7 +542,7 @@ impl InvitationDelivery {
             Destination::MailboxHolder { profile } => {
                 self.held_mailbox(&invite, profile).await?;
                 let follow_up = match self.tell_holder(&invite, profile, &link).await? {
-                    Told::Pushed(id) => return Ok(WorkOutcome::Done(Some(id))),
+                    Told::Pushed(id) => return Ok(WorkOutcome::Done(id)),
                     Told::Listed => Vec::new(),
                     Told::ByMail => {
                         let destination = Destination::MailboxHolderMail { profile };
@@ -596,7 +596,7 @@ impl InvitationDelivery {
             link: SecretString::from(link.to_string()),
         };
         Ok(match self.mailer.invite(&mail).await {
-            Ok(message_id) => WorkOutcome::Done(Some(message_id)),
+            Ok(message_id) => WorkOutcome::Done(message_id),
             Err(MailError::Unavailable(e)) => WorkOutcome::Retry(e),
             Err(e @ MailError::Render(_)) => WorkOutcome::Permanent(e.to_string()),
             Err(MailError::Delivery(e)) => outcome_of(e),

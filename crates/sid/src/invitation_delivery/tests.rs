@@ -28,7 +28,7 @@ struct Sent(Mutex<Vec<(String, Option<String>, String)>>, AtomicBool);
 
 #[async_trait]
 impl InvitationMailer for Sent {
-    async fn invite(&self, mail: &InvitationMail) -> Result<String, MailError> {
+    async fn invite(&self, mail: &InvitationMail) -> Result<Option<String>, MailError> {
         if self.1.load(Ordering::Relaxed) {
             return Err(MailError::Unavailable("the provider is down".into()));
         }
@@ -37,7 +37,7 @@ impl InvitationMailer for Sent {
             mail.application.clone(),
             mail.link.expose_secret().to_owned(),
         ));
-        Ok("message-1".into())
+        Ok(Some("message-1".into()))
     }
 }
 

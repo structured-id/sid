@@ -40,7 +40,7 @@ impl ScriptedChannel {
 
 fn accepted() -> Result<DeliveryReceipt, DeliveryError> {
     Ok(DeliveryReceipt {
-        message_id: "m-42".into(),
+        message_id: Some("m-42".into()),
         channel: "email".into(),
         timestamp: Timestamp::now(),
         provider: "smtp".into(),

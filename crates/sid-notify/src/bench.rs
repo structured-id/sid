@@ -239,7 +239,7 @@ impl NotificationChannel for Immediate {
         self.ledger.record(&recipient.profile_id, self.id);
         self.sent.add();
         Ok(DeliveryReceipt {
-            message_id: "m".into(),
+            message_id: Some("m".into()),
             channel: self.id.into(),
             timestamp: jiff::Timestamp::now(),
             provider: "bench".into(),
@@ -1185,7 +1185,7 @@ impl NotificationChannel for Piped {
             .await
             .map_err(|_| DeliveryError::Failed("the parent stopped reading".into()))?;
         Ok(DeliveryReceipt {
-            message_id: "m".into(),
+            message_id: Some("m".into()),
             channel: self.id.into(),
             timestamp: jiff::Timestamp::now(),
             provider: "bench".into(),

@@ -29,8 +29,8 @@ impl Channel for PushService {
         self.0.lock().unwrap().push(message.clone());
         let endpoint = &recipient.web_push.as_ref().unwrap().endpoint;
         match endpoint.rsplit('/').next().unwrap() {
-            "taken" => Ok(DeliveryReceipt {
-                message_id: "push-1".into(),
+            answer @ ("taken" | "unnamed") => Ok(DeliveryReceipt {
+                message_id: (answer == "taken").then(|| "push-1".into()),
                 channel: "web_push".into(),
                 timestamp: Timestamp::now(),
                 provider: "test".into(),
@@ -292,6 +292,20 @@ async fn a_push_that_was_not_taken_leaves_the_mail() {
     assert!(matches!(outcome, WorkOutcome::Ambiguous(_)), "{outcome:?}");
     assert!(p.d.sent().is_empty());
     assert_eq!(p.subscriptions(holder).await, 1);
+}
+
+// A push taken by a service that did not name it ends the delivery: nothing is
+// sent again and nothing mailed. Bug prevented: the missing name read as an
+// unknown outcome, notifying the holder at every retry.
+#[tokio::test]
+async fn a_push_taken_without_a_name_ends_the_delivery() {
+    let p = pushing().await;
+    let holder = p.addressed(Address::Primary).await;
+    p.subscribe(holder, "unnamed").await;
+    let outcome = p.d.handler.handle(&p.d.owed().await).await;
+    assert_eq!(outcome, WorkOutcome::Done(None));
+    assert_eq!(p.pushed().len(), 1);
+    assert!(p.d.sent().is_empty());
 }
 
 // The holder's choice of channels holds: mail only skips the browser, and

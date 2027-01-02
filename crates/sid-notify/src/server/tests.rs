@@ -984,7 +984,7 @@ impl NotificationChannel for Counting {
         self.sent.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         if self.accepts {
             Ok(sid_plugin::notification::DeliveryReceipt {
-                message_id: "m-1".into(),
+                message_id: Some("m-1".into()),
                 channel: "email".into(),
                 timestamp: jiff::Timestamp::now(),
                 provider: "test".into(),

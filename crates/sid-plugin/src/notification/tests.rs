@@ -107,7 +107,7 @@ async fn test_notification_channel_object_safety() {
             _message: &RenderedMessage,
         ) -> Result<DeliveryReceipt, DeliveryError> {
             Ok(DeliveryReceipt {
-                message_id: "msg_001".into(),
+                message_id: Some("msg_001".into()),
                 channel: "test".into(),
                 timestamp: Timestamp::now(),
                 provider: "dummy".into(),
