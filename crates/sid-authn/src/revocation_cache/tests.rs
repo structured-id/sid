@@ -341,6 +341,122 @@ async fn test_a_stopped_listener_releases_the_store() {
     assert_eq!(Arc::strong_count(&store), 1, "the store is released");
 }
 
+/// A store that reads on a thread of its own, as an embedded database does:
+/// the thread holds the database until the read ends, whoever still waits.
+struct ReadsOnItsThread(Arc<()>);
+
+#[async_trait::async_trait]
+impl sid_plugin::SingleUseAdmissions for ReadsOnItsThread {
+    async fn admit_once(
+        &self,
+        _: &str,
+        _: &CeremonyKey<'_>,
+        _: Duration,
+    ) -> sid_core::Result<bool> {
+        unreachable!("nothing is admitted")
+    }
+    async fn admit_for(
+        &self,
+        _: &str,
+        _: &CeremonyKey<'_>,
+        _: &[u8],
+        _: Duration,
+    ) -> sid_core::Result<bool> {
+        unreachable!("nothing is admitted")
+    }
+}
+
+#[async_trait::async_trait]
+impl CeremonyStateStore for ReadsOnItsThread {
+    async fn read_ceremony_state(
+        &self,
+        _: &str,
+        _: &CeremonyKey<'_>,
+    ) -> sid_core::Result<Option<Vec<u8>>> {
+        let database = self.0.clone();
+        tokio::task::spawn_blocking(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            drop(database);
+        })
+        .await
+        .unwrap();
+        Ok(None)
+    }
+    async fn put_ceremony_state(
+        &self,
+        _: &str,
+        _: &CeremonyKey<'_>,
+        _: &[u8],
+        _: Duration,
+    ) -> sid_core::Result<()> {
+        unreachable!("nothing is revoked")
+    }
+    async fn take_ceremony_state(
+        &self,
+        _: &str,
+        _: &CeremonyKey<'_>,
+    ) -> sid_core::Result<Option<Vec<u8>>> {
+        unreachable!("nothing is taken")
+    }
+    async fn replace_ceremony_state(
+        &self,
+        _: &str,
+        _: &CeremonyKey<'_>,
+        _: &[u8],
+        _: &[u8],
+        _: Duration,
+    ) -> sid_core::Result<bool> {
+        unreachable!("nothing is replaced")
+    }
+    async fn count_event(
+        &self,
+        _: &str,
+        _: &CeremonyKey<'_>,
+        _: Duration,
+    ) -> sid_core::Result<sid_plugin::CountedEvent> {
+        unreachable!("nothing is counted")
+    }
+    async fn uncount_event(
+        &self,
+        _: &str,
+        _: &CeremonyKey<'_>,
+        _: &sid_plugin::CountedEvent,
+    ) -> sid_core::Result<()> {
+        unreachable!("nothing is counted")
+    }
+    async fn read_count(&self, _: &str, _: &CeremonyKey<'_>) -> sid_core::Result<u64> {
+        unreachable!("nothing is counted")
+    }
+    async fn clear_count(&self, _: &str, _: &CeremonyKey<'_>) -> sid_core::Result<()> {
+        unreachable!("nothing is counted")
+    }
+    async fn purge_expired_ceremony_state(&self) -> sid_core::Result<u64> {
+        unreachable!("nothing is purged")
+    }
+}
+
+/// A listener stopped while its heartbeat reads the store returns only once
+/// that read let the database go. Bug prevented: a host closing its
+/// installation and opening the same embedded database again was refused, the
+/// abandoned read still holding it.
+#[tokio::test]
+async fn test_a_stop_waits_for_the_read_under_way() {
+    let database = Arc::new(());
+    let cache = Arc::new(RevocationCache::recorded_in(
+        Duration::from_secs(900),
+        Arc::new(InMemoryCacheBackend::new()),
+        Arc::new(ReadsOnItsThread(database.clone())),
+    ));
+    let listener = cache.listen().await;
+    drop(cache);
+    assert!(
+        eventually(|| Arc::strong_count(&database) == 3).await,
+        "the heartbeat reads"
+    );
+    listener.stop().await;
+    assert_eq!(Arc::strong_count(&database), 1, "the database is released");
+}
+
 /// An issuer's revocation is committed in its store: replicas that cannot
 /// reach the shared cache start, revoke and refuse revoked tokens, each
 /// confirming a local miss against the store.

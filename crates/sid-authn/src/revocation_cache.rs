@@ -117,40 +117,59 @@ impl std::fmt::Debug for RevocationCache {
 #[must_use = "dropping the listener stops receiving revocations"]
 #[derive(Debug)]
 pub struct RevocationListener {
-    tasks: Vec<tokio::task::JoinHandle<()>>,
+    subscription: tokio::task::JoinHandle<()>,
+    heartbeat: Option<Heartbeat>,
     cache: std::sync::Weak<RevocationCache>,
     generation: u64,
 }
 
+/// The task reading the store for lost publications.
+#[derive(Debug)]
+struct Heartbeat {
+    /// Dropped to end the task between two reads.
+    running: Option<tokio::sync::oneshot::Sender<()>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
 impl RevocationListener {
-    /// Stop listening; returns once the tasks ended. Cancelled midway, every
-    /// task is already aborted and the rest still owned until dropped.
+    /// Stop listening; returns once the tasks ended, a read of the store
+    /// under way included: a store may run it on a thread of its own, which
+    /// aborting the task would leave holding the store. Cancelled midway, the
+    /// listener is dropped and aborts what still runs.
     pub async fn stop(mut self) {
-        self.abort();
-        while let Some(task) = self.tasks.last_mut() {
-            // An aborted task ends as cancelled; only a panic is news.
-            if let Err(e) = task.await
-                && !e.is_cancelled()
-            {
-                tracing::warn!(error = %e, "revocation listener task ended abnormally");
-            }
-            self.tasks.pop();
+        self.stop_listening();
+        self.subscription.abort();
+        if let Some(heartbeat) = &mut self.heartbeat {
+            heartbeat.running = None;
+            ended(&mut heartbeat.task).await;
         }
+        ended(&mut self.subscription).await;
     }
 
-    fn abort(&self) {
-        for task in &self.tasks {
-            task.abort();
-        }
+    fn stop_listening(&self) {
         if let Some(cache) = self.cache.upgrade() {
             cache.stop_listening(self.generation);
         }
     }
 }
 
+/// Wait until `task` ended.
+async fn ended(task: &mut tokio::task::JoinHandle<()>) {
+    // An aborted task ends as cancelled; only a panic is news.
+    if let Err(e) = task.await
+        && !e.is_cancelled()
+    {
+        tracing::warn!(error = %e, "revocation listener task ended abnormally");
+    }
+}
+
 impl Drop for RevocationListener {
     fn drop(&mut self) {
-        self.abort();
+        self.subscription.abort();
+        if let Some(heartbeat) = &self.heartbeat {
+            heartbeat.task.abort();
+        }
+        self.stop_listening();
     }
 }
 
@@ -337,10 +356,15 @@ impl RevocationCache {
         let heartbeat = if let Record::Store(store) = &self.record {
             let cache = Arc::downgrade(self);
             let store = Arc::clone(store);
-            Some(tokio::spawn(async move {
+            let (running, mut stopped) = tokio::sync::oneshot::channel();
+            let task = tokio::spawn(async move {
                 let mut beat = tokio::time::interval(HEARTBEAT);
                 loop {
-                    beat.tick().await;
+                    tokio::select! {
+                        biased;
+                        _ = &mut stopped => return,
+                        _ = beat.tick() => {}
+                    }
                     let Some(cache) = cache.upgrade() else { return };
                     // An unreadable record counts as a gap: misses are then
                     // confirmed in the store, which answers or refuses.
@@ -352,7 +376,11 @@ impl RevocationCache {
                     );
                     cache.gap.store(gap, Ordering::Release);
                 }
-            }))
+            });
+            Some(Heartbeat {
+                running: Some(running),
+                task,
+            })
         } else {
             None
         };
@@ -381,7 +409,8 @@ impl RevocationCache {
             }
         });
         RevocationListener {
-            tasks: std::iter::once(subscription).chain(heartbeat).collect(),
+            subscription,
+            heartbeat,
             cache: Arc::downgrade(self),
             generation,
         }
