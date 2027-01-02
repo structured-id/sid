@@ -28,8 +28,8 @@ fn refusal(e: FederationSiteError) -> Status {
 }
 
 /// The one refusal of a domain that no certified address of this host
-/// serves.
-pub(super) fn not_served() -> Status {
+/// serves, whichever of the host's installations was looked for.
+pub fn not_served() -> Status {
     ApiError::new(
         ErrorReason::InvalidState,
         "this host serves no site for the domain",
