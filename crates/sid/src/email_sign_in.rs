@@ -220,14 +220,15 @@ impl<'a> EmailSignIn<'a> {
         }
     }
 
-    /// Mail a sign-in link for `principal`, an email address, when it routes
-    /// to a Corporate Profile. An unknown address, an account that may not
+    /// Mail a sign-in link to `page` for `principal`, an email address, when
+    /// it routes to a Corporate Profile. An unknown address, an account that may not
     /// use links and one past its request limit get the same answer as a
     /// mailed link.
     pub async fn request_link(
         &self,
         links: &MagicLinkService,
         principal: &str,
+        page: sid_core::models::BoundPage,
     ) -> Result<RequestMagicLinkResponse, EmailSignInError> {
         let unsent = || {
             Ok(RequestMagicLinkResponse {
@@ -271,7 +272,7 @@ impl<'a> EmailSignIn<'a> {
         // The session and the work mailing its link commit together; the
         // token leaves this service only inside that mail, never logged or
         // put into an event.
-        let (result, _token) = match links.request_magic_link(&address, &destination).await {
+        let (result, _token) = match links.request_magic_link(&address, &destination, page).await {
             Ok(sent) => sent,
             Err(MagicLinkError::RateLimited { .. }) => {
                 info!("Magic link request past the per-address limit: no link sent");

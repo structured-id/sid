@@ -830,6 +830,7 @@ pub(super) async fn end_sessions(
         .iter()
         .map(row_to_session)
         .collect::<SidResult<Vec<Session>>>()?;
+    super::push_subscription::drop_of_profile(tx, end, profile_id).await?;
     super::session::owe_ends(tx, end, &sessions, &mut ctx.work).await?;
     Ok(sessions)
 }

@@ -40,7 +40,9 @@ fn make_code(expires_in: Duration, used: bool) -> AuthorizationCode {
         session_id: None,
         presentation: None,
         issuer_site: None,
+        invitation_confirmation: None,
         own_use: None,
+        invitation: None,
     }
 }
 
@@ -92,6 +94,7 @@ fn test_exchange_valid_code_consumes_self() {
     let profile_id = ProfileId::generate();
     let resource = ResourceId::generate();
     let authentication = authentication();
+    let confirmation = InvitationConfirmation::Site(br#"{"payload":"e30"}"#.to_vec());
     let code = AuthorizationCode {
         code_hash: vec![10, 20, 30],
         profile_id,
@@ -108,7 +111,9 @@ fn test_exchange_valid_code_consumes_self() {
         session_id: None,
         presentation: Some(b"{}".to_vec()),
         issuer_site: Some(site()),
+        invitation_confirmation: Some(confirmation.clone()),
         own_use: None,
+        invitation: None,
     };
 
     let exchanged = code.exchange().expect("exchange should succeed");
@@ -116,6 +121,7 @@ fn test_exchange_valid_code_consumes_self() {
     // The proof and the issuing site received with it reach the redemption.
     assert_eq!(exchanged.presentation(), Some(&b"{}"[..]));
     assert_eq!(exchanged.issuer_site(), Some(&site()));
+    assert_eq!(exchanged.invitation_confirmation(), Some(&confirmation));
 
     assert_eq!(*exchanged.profile_id(), profile_id);
     assert_eq!(exchanged.client_id(), "test-client");
@@ -153,7 +159,9 @@ fn test_exchanged_code_reads_without_a_copy_profile_id() {
         session_id: None,
         presentation: None,
         issuer_site: None,
+        invitation_confirmation: None,
         own_use: None,
+        invitation: None,
     };
     let exchanged = code.exchange().expect("exchange should succeed");
     assert_eq!(exchanged.client_id(), "test-client");

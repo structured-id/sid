@@ -42,6 +42,18 @@ pub fn ceremony_client(
     sign_in_delivery::ceremony_client(origins, sign_in_origin).or_status()
 }
 
+/// The origin of the browser page that sent `metadata` (RFC 6454 §7); `None`
+/// when nothing names one, as for a native client. A repeated or unreadable
+/// Origin is a page of no origin, which equals none.
+pub fn page_origin(metadata: &MetadataMap) -> Option<&str> {
+    let mut origins = metadata.get_all("origin").iter();
+    let origin = origins.next()?;
+    match origins.next() {
+        None => Some(origin.to_str().unwrap_or_default()),
+        Some(_) => Some(""),
+    }
+}
+
 /// Put `context` into the start's response `metadata` (see
 /// [`CeremonyContext::headers`]).
 #[allow(clippy::result_large_err)]

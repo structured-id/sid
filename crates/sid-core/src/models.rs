@@ -22,6 +22,7 @@ pub mod access_request;
 pub mod admitted_disclosure;
 pub mod anomaly_event;
 pub mod application;
+pub mod application_pages;
 pub mod audit;
 pub mod auth_code;
 pub mod auth_flow;
@@ -77,6 +78,7 @@ pub mod profile_metadata;
 pub mod profile_phone;
 pub mod project;
 pub mod provisioning_connector;
+pub mod push_subscription;
 pub mod refresh_token;
 pub mod registration;
 pub mod registration_source;
@@ -101,6 +103,10 @@ pub use application::{
     Application, ApplicationId, ProtectedResource, ResourceAccess, ResourceId, ResourceIndicator,
     ResourceState, SystemIntegration, scope_list,
 };
+pub use application_pages::{
+    ApplicationPage, ApplicationPages, BoundPage, EarlierPage, InvalidPages, PagePurpose,
+    PageRegistrationId, RequestedFor,
+};
 pub use audit::{ActorType, AuditEntry, AuditError, AuditOutcome, AuditRecord, ChainHead};
 pub use auth_code::{AuthCodeError, AuthCodeRedemption, AuthorizationCode, ExchangedCode};
 pub use auth_flow::{
@@ -110,12 +116,12 @@ pub use auth_flow::{
 pub use authorization_operation::{
     AUTHORIZATION_OPERATION_LIFETIME_SECS, AuthorizationDecision, AuthorizationOperation,
     AuthorizationOperationId, AuthorizationStatus, ClaimChoice, ClaimSharing, CompletionOutcome,
-    DecisionOutcome, DecisionStep,
+    DecisionOutcome, DecisionStep, InvitationDecision,
 };
 pub use authz::{
-    AUTHZ_ADMINISTER, AUTHZ_CHECK, AdminEnvelope, AdminOperation, AssignmentFence,
+    ACCEPTANCE_READ, AUTHZ_ADMINISTER, AUTHZ_CHECK, AdminEnvelope, AdminOperation, AssignmentFence,
     AssignmentProvenance, AssignmentSet, AssignmentSetChange, AuthorityBasis, AuthzPrincipal,
-    CedarPolicy, CedarPolicyId, EnvelopeError, Group, GroupId, GroupMember,
+    CedarPolicy, CedarPolicyId, ENROLLMENT_API_SCOPES, EnvelopeError, Group, GroupId, GroupMember,
     INSTALLATION_ADMINISTRATOR_ROLE, INSTALLATION_SCOPE, INVITE_ACTIONS, INVITE_CREATE,
     INVITE_ISSUER_ROLE, INVITE_READ, INVITE_REVOKE, PERMISSION_CHECKER_ROLE, PolicyAuthority,
     PolicyEffect, PolicyOperation, PolicyScope, ProfileGrant, ProfileGrantId, RecipientKind, Role,
@@ -173,7 +179,8 @@ pub use durable_work::{
     WorkFailure, WorkId, WorkKind, WorkRecord, WorkReplay, WorkSnapshot, WorkState,
 };
 pub use email_provider::{
-    EmailProviderConfig, SmtpAuthMethod, SmtpEncryption, XOAuth2Config, XOAuth2Provider,
+    EmailConfigProblem, EmailProviderConfig, EmailSetting, MailServer, SealedEmailProvider,
+    SealedXOAuth2, SmtpAuthMethod, SmtpEncryption, XOAuth2Config, XOAuth2Provider,
 };
 pub use enforcement::{EnforcementAction, EnforcementDecision, PolicyViolation, RequiredAction};
 pub use entry_connection::{
@@ -186,8 +193,11 @@ pub use event::{
 };
 pub use instance_secret::InstanceSecret;
 pub use invite::{
-    INVITE_CODE_LENGTH, Invite, InviteCreator, InviteFilter, InviteId, InviteRedemption,
-    InviteStatus, generate_invite_code, normalize_invite_code,
+    AcceptedInvitation, ApplicationPayload, INVITE_CODE_LENGTH, InvitationConfirmation,
+    InvitationResults, InvitationStanding, Invite, InviteAddressee, InviteCreator, InviteDisplay,
+    InviteFilter, InviteId, InviteReceiver, InviteRedemption, InviteStatus,
+    MAX_APPLICATION_PAYLOAD, MAX_INVITE_LABEL, PresentedInvite, ReceivedInvitation,
+    RequestedInvitation, generate_invite_code, is_invite_label, normalize_invite_code,
 };
 pub use ip_reputation::IpReputation;
 pub use login_settings::{
@@ -276,6 +286,7 @@ pub use provisioning_connector::{
     ConnectorCredentialKind, ConnectorState, ProvisioningConnector, ProvisioningConnectorId,
     ProvisioningCredential, ProvisioningCredentialId, ProvisioningDirection,
 };
+pub use push_subscription::{MAX_PUSH_SUBSCRIPTIONS, PushEndpointDigest, PushSubscription};
 pub use refresh_token::{RefreshToken, RefreshTokenError, ValidatedRefreshToken};
 pub use registration::{
     Admission, EnrollmentGate, NewRegistration, NewUserHandle, RegistrationTarget,
@@ -322,7 +333,7 @@ pub use username::{
     SuspensionReason, UsernameError, UsernameStatus, validate_corporate_login, validate_username,
 };
 pub use web_settings::{
-    CookieScope, DEFAULT_CONSOLE_PATH, PasskeySignIn, PasskeySignInError, SiteCounts, WebSettings,
-    is_ui_mount,
+    CookieScope, DEFAULT_CONSOLE_PATH, PasskeySignIn, PasskeySignInError, ServedDomain, SiteCounts,
+    WebSettings, is_full_domain, is_host_name, is_ui_mount,
 };
 pub use webauthn::{AttestationFormat, WebAuthnCredential, WebAuthnTransport};

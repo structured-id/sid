@@ -256,6 +256,13 @@ impl WebAuthnServer {
         self.rp_id.as_ref()
     }
 
+    /// Whether a ceremony may run at `origin`, as a browser states it
+    /// (RFC 6454 §6.2): a response signed at any other one is refused
+    /// (WebAuthn Level 3 §7.1 step 9, §7.2 step 12).
+    pub fn admits_origin(&self, origin: &str) -> bool {
+        self.origin == origin
+    }
+
     async fn store(&self, key: &ChallengeKey, purpose: Purpose, state: Vec<u8>) -> SidResult<()> {
         let pending = Pending {
             purpose,

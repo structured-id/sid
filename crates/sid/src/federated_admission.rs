@@ -28,17 +28,21 @@ use sid_core::models::admitted_disclosure::{
 };
 use sid_core::models::consent::ClaimRequest;
 use sid_core::models::{
-    ActorFence, AuditEntry, ClientRegistration, ConnectionOwner, EntryConnection, OidcIssuer,
-    OrgId, Origin, PrincipalAssignmentFence, PrincipalType, Profile, ProfileId,
+    ActorFence, AuditEntry, ClientRegistration, ConnectionOwner, EnrollmentGate, EntryConnection,
+    InvitationConfirmation, InviteId, InviteReceiver, OidcIssuer, OrgId, Origin, PresentedInvite,
+    PrincipalAssignmentFence, PrincipalType, Profile, ProfileId, StatusPolicy,
     federated_subject_value,
 };
 use sid_fed::binding_passport::{AssuranceLevel, Passport};
+use sid_fed::invitation_notice::{ExpectedConfirmation, ReceivingSite};
 use sid_fed::presentation::Expected;
 use sid_fed::recipient::{PresentedIdentities, RecipientError};
 use sid_plugin::storage::StorageBackend;
 use uuid::Uuid;
 
-use crate::federated_record::{Record, RecordError, assigned_binding, existing_record, record_of};
+use crate::federated_record::{
+    Creation, Record, RecordError, assigned_binding, existing_record, record_of,
+};
 
 /// The origin of the accepted `passport` at the recipient `organization`,
 /// decided by the organization the passport names as its source; `Ok(None)`
@@ -105,6 +109,10 @@ pub enum Refused {
     /// identities to the installation's applications.
     #[error("the received subject is already issued for another account")]
     SubjectHeld,
+    /// The identity has no account here, and the installation's registration
+    /// switch or enrollment policy does not let it register by entering.
+    #[error("the identity may not register here: {0}")]
+    NotEnrolled(RecordError),
     /// A dependency could not answer; the same return may be retried.
     #[error("not decided now: {0}")]
     Unavailable(String),
@@ -158,6 +166,22 @@ pub struct Pending<'a> {
     /// The use this installation's entry continued (a digest of its local
     /// client and resource); none when the entry continued no application.
     pub use_scope: Option<[u8; 32]>,
+    /// Whether the installation takes registrations now: with the switch
+    /// off an identity without an account here gets none.
+    pub registration_enabled: bool,
+    /// The invitation the entry named, with the confirmation returned for
+    /// it; none when the entry named none or nothing was confirmed.
+    pub invitation: Option<ReturnedInvitation<'a>>,
+}
+
+/// An invitation of this installation an entry named and the confirmation,
+/// as received, that it was delivered to the holder signed in.
+#[derive(Debug, Clone, Copy)]
+pub struct ReturnedInvitation<'a> {
+    pub id: InviteId,
+    pub confirmation: &'a InvitationConfirmation,
+    /// The digest of the request signed for this entry.
+    pub request: [u8; 32],
 }
 
 impl<'a> From<&'a Returned> for Pending<'a> {
@@ -170,8 +194,86 @@ impl<'a> From<&'a Returned> for Pending<'a> {
             claims: &returned.requested.claims,
             condition: returned.condition.as_deref(),
             use_scope: None,
+            registration_enabled: false,
+            invitation: match (
+                returned.requested.invitation,
+                &returned.invitation_confirmation,
+                returned.signed,
+            ) {
+                (Some(id), Some(confirmation), Some(request)) => Some(ReturnedInvitation {
+                    id,
+                    confirmation,
+                    request,
+                }),
+                _ => None,
+            },
         }
     }
+}
+
+/// `invitation`, as the invitation the registration of the Binding `subject`
+/// presents: only when the authority this installation told of it confirmed
+/// that this very holder is the one it was delivered to. The platform
+/// confirms its own users' Personal Profiles, by the token it signed them in
+/// with; an organization's site confirms only that organization's, by its own
+/// signature over this sign-in, whoever carried it here. Anything else
+/// confirms nothing and the entry goes on without an invitation; whether the
+/// invitation still stands is decided where it is used.
+async fn confirmed_invite(
+    storage: &dyn StorageBackend,
+    identities: &dyn PresentedIdentities,
+    connection: &EntryConnection,
+    (subject, source): (Uuid, Option<SourceAuthority>),
+    invitation: ReturnedInvitation<'_>,
+    policy: &StatusPolicy,
+    at: SystemTime,
+) -> Result<Option<PresentedInvite>, Refused> {
+    let Some(receiver) = storage
+        .get_invite(invitation.id)
+        .await
+        .map_err(unavailable)?
+        .and_then(|invite| invite.receiver)
+    else {
+        return Ok(None);
+    };
+    let confirmed = match (receiver, invitation.confirmation, source) {
+        (InviteReceiver::Platform, InvitationConfirmation::Issuer(named), None) => {
+            // The issuer that signs in identities of more than one origin.
+            connection.client_registration == ClientRegistration::FederationSite
+                && connection.source.is_none()
+                && *named == invitation.id
+        }
+        (
+            InviteReceiver::Site { organization, site },
+            InvitationConfirmation::Site(jws),
+            Some(source),
+        ) if source.organization == organization => {
+            let expected = ExpectedConfirmation {
+                receiver: ReceivingSite { organization, site },
+                invitation: invitation.id.into_uuid(),
+                binding: subject,
+                request: invitation.request,
+            };
+            match identities
+                .accept_invitation_confirmation(jws, &expected, policy, at)
+                .await
+            {
+                Ok(()) => true,
+                // The evidence to decide on is missing now, not refused.
+                Err(e) if e.undecided() => return Err(unavailable(e)),
+                Err(e) => {
+                    tracing::warn!(
+                        invitation = %invitation.id,
+                        error = %e,
+                        "federated entry: the invitation's confirmation is refused"
+                    );
+                    false
+                }
+            }
+        }
+        _ => false,
+    };
+    Ok(confirmed.then_some(PresentedInvite::ConfirmedHolder(invitation.id)))
 }
 
 /// The use scope of an entry continuing the authorization of the local
@@ -353,6 +455,9 @@ pub struct Resolved {
     /// The kept snapshot an answer by reference was resolved against
     /// ([`Admitted::held_from`]), which the session's commit holds to.
     pub held_from: Option<AdmittedDisclosure>,
+    /// The invite confirmed to be this holder's ([`Admitted::invitation`]),
+    /// which the session keeps.
+    pub invitation: Option<InviteId>,
 }
 
 /// The Profile the entry `returned` through `connection` signs in at the
@@ -364,7 +469,9 @@ pub struct Resolved {
 /// authority: a connection an administrator registered never reaches those
 /// assignments. Any other subject is an identity the organization did not
 /// issue, admitted on every entry only through [`admit`], whether or not
-/// its record exists yet.
+/// its record exists yet; its first entry creates that record only while
+/// `registration_enabled` and as the enrollment policy allows.
+#[allow(clippy::too_many_arguments)] // what one return is decided on
 pub async fn resolve(
     storage: &dyn StorageBackend,
     identities: &dyn PresentedIdentities,
@@ -372,6 +479,7 @@ pub async fn resolve(
     connection: &EntryConnection,
     returned: &Returned,
     use_scope: Option<[u8; 32]>,
+    registration_enabled: bool,
     at: SystemTime,
 ) -> Result<Resolved, Refused> {
     // The subject is the recipient Binding the issuer signs the holder in
@@ -402,6 +510,7 @@ pub async fn resolve(
                     disclosure: None,
                     declined: Vec::new(),
                     held_from: None,
+                    invitation: None,
                 });
             }
         }
@@ -414,6 +523,7 @@ pub async fn resolve(
         subject,
         Pending {
             use_scope,
+            registration_enabled,
             ..returned.into()
         },
         at,
@@ -428,6 +538,7 @@ pub async fn resolve(
         disclosure,
         declined: admitted.declined,
         held_from: admitted.held_from,
+        invitation: admitted.invitation,
     })
 }
 
@@ -470,6 +581,9 @@ pub struct Admitted {
     /// The kept snapshot an answer by reference was resolved against, which
     /// the session's commit holds to; none for an answer carried inline.
     pub held_from: Option<AdmittedDisclosure>,
+    /// The invite the entry named, once the identity's own authority
+    /// confirmed that it was delivered to this holder.
+    pub invitation: Option<InviteId>,
 }
 
 impl Admitted {
@@ -753,6 +867,27 @@ pub async fn admit(
     // identity alone included, holds to the origin the record was admitted
     // from.
     let by_reference = disclosure.as_ref().is_some_and(|d| d.reuse.is_some());
+    // Also for an identity recorded before: it registers nothing, and may
+    // still accept the invitation.
+    let invite = match returned.invitation {
+        Some(invitation) => {
+            confirmed_invite(
+                storage,
+                identities,
+                connection,
+                (subject, accepted.source),
+                invitation,
+                &settings.status_policy,
+                at,
+            )
+            .await?
+        }
+        None => None,
+    };
+    let invitation = match &invite {
+        Some(PresentedInvite::ConfirmedHolder(id)) => Some(*id),
+        _ => None,
+    };
     let record = if by_reference {
         existing_record(storage, subject)
             .await
@@ -762,7 +897,15 @@ pub async fn admit(
             .of_origin(origin)
             .map_err(record_refusal)?
     } else {
-        record_of(storage, &connection.issuer, subject, origin, ctx)
+        let creation = if returned.registration_enabled {
+            Creation::SelfRegistration(EnrollmentGate {
+                email: verified_email(&disclosed, &attested).map(str::to_owned),
+                invite,
+            })
+        } else {
+            Creation::Closed
+        };
+        record_of(storage, &connection.issuer, subject, origin, creation, ctx)
             .await
             .map_err(record_refusal)?
     };
@@ -782,6 +925,7 @@ pub async fn admit(
         held,
         asked: returned.claims.to_vec(),
         use_scope: returned.use_scope,
+        invitation,
     };
     // A presentation contradicting what this identity's earlier entries
     // proved for the same revision signs nothing in; one that only repeats
@@ -817,6 +961,21 @@ pub async fn admit(
     Ok(admitted)
 }
 
+/// The email address the presentation disclosed to this installation with its
+/// source's verification of that very value: the one evidence a policy that
+/// restricts the address's domain accepts. A value nobody verified, or the
+/// confirmation that some address is verified, shows no domain.
+fn verified_email<'a>(
+    disclosed: &'a [sid_fed::disclosure::DisclosedField],
+    attested: &[sid_fed::presentation::VerifiedAttestation],
+) -> Option<&'a str> {
+    let verified = attested.iter().any(|a| !a.alone && a.name == "email");
+    disclosed
+        .iter()
+        .find(|field| verified && field.name == "email")
+        .map(|field| field.value.as_str())
+}
+
 /// The refusal for a record that cannot be had: another origin than the
 /// record keeps is another source, never a rewrite.
 fn record_refusal(e: RecordError) -> Refused {
@@ -824,6 +983,7 @@ fn record_refusal(e: RecordError) -> Refused {
         RecordError::OwnProfile => Refused::Own,
         RecordError::SubjectHeld => Refused::SubjectHeld,
         RecordError::AnotherOrigin => Refused::AnotherSource,
+        RecordError::RegistrationClosed | RecordError::NotEnrolled(_) => Refused::NotEnrolled(e),
         RecordError::Released | RecordError::Storage(_) => unavailable(e),
     }
 }

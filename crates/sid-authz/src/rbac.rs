@@ -10,8 +10,8 @@ use std::sync::Arc;
 
 use sid_core::Result;
 use sid_core::models::{
-    AuthzPrincipal, INSTALLATION_ADMINISTRATOR_ROLE, ProfileId, ProjectId, ResourceId, Role,
-    RoleAssignment, RoleId,
+    ApplicationId, AuthzPrincipal, INSTALLATION_ADMINISTRATOR_ROLE, ProfileId, ProjectId,
+    ResourceId, Role, RoleAssignment, RoleId,
 };
 use sid_plugin::StorageBackend;
 
@@ -74,8 +74,8 @@ impl<S: StorageBackend + ?Sized> RbacService<S> {
         let mut effective_role_ids = Vec::new();
         let now = jiff::Timestamp::now();
         for assignment in &assignments {
-            // A role held on one protected resource counts only there.
-            if assignment.is_expired_at(now) || assignment.resource_scope().is_some() {
+            // A role held on one resource or application counts only there.
+            if assignment.is_expired_at(now) || assignment.on_one_target() {
                 continue;
             }
             if seen_role_ids.insert(assignment.role_id) {
@@ -186,8 +186,11 @@ pub(crate) enum GrantTarget {
     /// One protected resource: only assignments scoped to exactly it count,
     /// with roles of any project.
     Resource(ResourceId),
-    /// A project: assignments not scoped to one resource, with roles of the
-    /// project.
+    /// One application: only assignments scoped to exactly it count, with
+    /// roles of any project.
+    Application(ApplicationId),
+    /// A project: assignments scoped to neither one resource nor one
+    /// application, with roles of the project.
     Project(ProjectId),
 }
 
@@ -195,13 +198,14 @@ impl GrantTarget {
     fn counts(self, assignment: &RoleAssignment) -> bool {
         match self {
             Self::Resource(resource) => assignment.resource_scope() == Some(resource),
-            Self::Project(_) => assignment.resource_scope().is_none(),
+            Self::Application(application) => assignment.application_scope() == Some(application),
+            Self::Project(_) => !assignment.on_one_target(),
         }
     }
 
     fn in_scope(self, role: &Role) -> bool {
         match self {
-            Self::Resource(_) => true,
+            Self::Resource(_) | Self::Application(_) => true,
             Self::Project(project) => role.project_id == project,
         }
     }

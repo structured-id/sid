@@ -21,6 +21,7 @@ pub mod federation_site_service;
 pub mod flow_service;
 pub mod governance_service;
 pub mod identity_service;
+pub mod invitation_return_service;
 pub mod key_service;
 #[allow(dead_code)]
 pub mod machine_user_service;
@@ -35,6 +36,7 @@ pub mod provisioning_service;
 pub mod public_ui_settings_service;
 pub mod realm_service;
 pub mod security_service;
+pub mod site_lookup_service;
 pub mod site_service;
 pub mod system_integration_service;
 pub mod trace_context;

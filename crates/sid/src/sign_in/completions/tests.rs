@@ -452,6 +452,7 @@ fn federated_return(operation: &'static str) -> AdmittedCompletion<'static> {
         disclosure: None,
         repeat_only: false,
         held_from: None,
+        invitation: None,
     }
 }
 
@@ -506,6 +507,7 @@ async fn a_reference_commits_only_over_the_snapshot_it_was_resolved_against() {
         "https://central.sid.example.com/i/c",
         uuid::Uuid::now_v7(),
         Origin::Personal,
+        crate::federated_record::Creation::Authorized,
         AuditEntry::system("test", "reference").into(),
     )
     .await
@@ -534,6 +536,7 @@ async fn a_reference_commits_only_over_the_snapshot_it_was_resolved_against() {
             .await
             .unwrap()
     );
+    let invitation = sid_core::models::InviteId::generate();
     let complete = |operation: &'static str, held_from| {
         let sign_in = &sign_in;
         let profile = &record.profile;
@@ -550,6 +553,7 @@ async fn a_reference_commits_only_over_the_snapshot_it_was_resolved_against() {
                     Some(AdmittedCompletion {
                         own_profile: false,
                         held_from,
+                        invitation: Some(invitation),
                         ..federated_return(operation)
                     }),
                     Some(CLIENT_IP),
@@ -575,7 +579,10 @@ async fn a_reference_commits_only_over_the_snapshot_it_was_resolved_against() {
     assert!(!sign_in.admitted_committed("reference-stale").await.unwrap());
     // Over the snapshot it was resolved against, it commits.
     complete("reference-current", Some(&second)).await.unwrap();
-    assert_eq!(storage.list_sessions(&id).await.unwrap().len(), 1);
+    let sessions = storage.list_sessions(&id).await.unwrap();
+    assert_eq!(sessions.len(), 1);
+    // What the user's authority confirmed in this return stays with it.
+    assert_eq!(sessions[0].invitation, Some(invitation));
 
     // An answer by reference carrying its disclosure, delivered twice: one
     // session, and the kept snapshot it repeats is left exactly as it was,
@@ -1248,6 +1255,7 @@ async fn a_received_identity_owes_no_passkey() {
         "https://central.sid.example.com/i/c",
         uuid::Uuid::now_v7(),
         Origin::Personal,
+        crate::federated_record::Creation::Authorized,
         AuditEntry::system("test", "reference").into(),
     )
     .await
@@ -1369,6 +1377,7 @@ async fn admitted_sign_in_refuses_an_operation_past_its_deadline() {
                 disclosure: None,
                 repeat_only: false,
                 held_from: None,
+                invitation: None,
             }),
             Some(CLIENT_IP),
             AttemptContext::default(),

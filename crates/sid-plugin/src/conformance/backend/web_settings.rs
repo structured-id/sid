@@ -19,6 +19,7 @@ fn settings(console: Option<&str>, scope: CookieScope, revision: u64) -> WebSett
         cookie_scope: scope,
         site_name: None,
         passkey_sign_in: None,
+        served_domains: Vec::new(),
         revision,
     }
 }
@@ -52,7 +53,7 @@ pub async fn test_web_settings_stored_and_replaced(backend: &dyn StorageBackend)
     );
     assert_eq!(backend.web_settings().await.unwrap(), Some(first.clone()));
 
-    // A fixed passkey sign-in reads back as stored too.
+    // A fixed passkey sign-in and the served domains read back as stored too.
     let second = WebSettings {
         public_url: Some("https://sid.example.com/".into()),
         site_name: Some("Example site".into()),
@@ -63,6 +64,10 @@ pub async fn test_web_settings_stored_and_replaced(backend: &dyn StorageBackend)
             )
             .unwrap(),
         ),
+        served_domains: vec![sid_core::models::ServedDomain {
+            domain: "example.com".into(),
+            mount: "https://login.sid.example.com".into(),
+        }],
         ..settings(None, CookieScope::AllSubdomains, 2)
     };
     for stale in [None, Some(second.clone())] {

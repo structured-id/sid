@@ -63,6 +63,30 @@ async fn decide_in_tx(
         == 1)
 }
 
+/// The notification preferences stored for `profile_id`.
+async fn stored_preferences<'e>(
+    executor: impl sqlx::Executor<'e, Database = sqlx::Sqlite>,
+    profile_id: ProfileId,
+) -> SidResult<Option<NotificationPreferences>> {
+    let row = sqlx::query(
+        "SELECT preferences, updated_at FROM notification_preferences WHERE profile_id = ?",
+    )
+    .bind(profile_id)
+    .fetch_optional(executor)
+    .await
+    .map_err(|e| SidError::Storage(e.to_string()))?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let preferences: String = col(&row, "preferences")?;
+    Ok(Some(NotificationPreferences {
+        profile_id,
+        categories: serde_json::from_str(&preferences)
+            .map_err(|e| SidError::Storage(format!("notification preferences: {e}")))?,
+        updated_at: dt_col(&row, "updated_at")?,
+    }))
+}
+
 impl SqliteBackend {
     pub(crate) async fn create_access_request_impl(
         &self,
@@ -171,33 +195,22 @@ impl SqliteBackend {
         &self,
         profile_id: ProfileId,
     ) -> SidResult<Option<NotificationPreferences>> {
-        let row = sqlx::query(
-            "SELECT preferences, updated_at FROM notification_preferences WHERE profile_id = ?",
-        )
-        .bind(profile_id)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(|e| SidError::Storage(e.to_string()))?;
-        let Some(row) = row else {
-            return Ok(None);
-        };
-        let preferences: String = col(&row, "preferences")?;
-        Ok(Some(NotificationPreferences {
-            profile_id,
-            categories: serde_json::from_str(&preferences)
-                .map_err(|e| SidError::Storage(format!("notification preferences: {e}")))?,
-            updated_at: dt_col(&row, "updated_at")?,
-        }))
+        stored_preferences(&self.pool, profile_id).await
     }
 
     pub(crate) async fn save_notification_preferences_impl(
         &self,
         preferences: &NotificationPreferences,
+        replaced: Option<&NotificationPreferences>,
         audit: MutationContext,
-    ) -> SidResult<()> {
+    ) -> SidResult<bool> {
         let json = serde_json::to_string(&preferences.categories)
             .map_err(|e| SidError::Storage(format!("notification preferences: {e}")))?;
         let mut tx = self.begin_write().await?;
+        let held = stored_preferences(&mut *tx, preferences.profile_id).await?;
+        if held.as_ref() != replaced {
+            return Ok(false);
+        }
         sqlx::query(
             "INSERT INTO notification_preferences (profile_id, preferences, updated_at) \
              VALUES (?, ?, ?) \
@@ -210,6 +223,7 @@ impl SqliteBackend {
         .execute(&mut *tx)
         .await
         .map_err(|e| SidError::Storage(format!("Save notification preferences failed: {e}")))?;
-        Self::commit_mutation(tx, &format!("profile:{}", preferences.profile_id), audit).await
+        Self::commit_mutation(tx, &format!("profile:{}", preferences.profile_id), audit).await?;
+        Ok(true)
     }
 }

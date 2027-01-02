@@ -303,6 +303,7 @@ async fn installation(source: &SqliteBackend) -> Installation {
         name: "Orders".into(),
         system: None,
         operated_by_organization: false,
+        pages: None,
         revision: 0,
         created_at: now,
         updated_at: now,
@@ -448,8 +449,14 @@ async fn signed_in(source: &SqliteBackend, installation: &Installation) -> Profi
             certificate: vec![0x30, 0x00],
             chain: vec![vec![0x30, 0x01, 0x05]],
         }),
+        // And that site's statement of the invitation it delivered.
+        invitation_confirmation: Some(sid_core::models::InvitationConfirmation::Site(
+            br#"{"payload":"e30","signatures":[]}"#.to_vec(),
+        )),
         // And what it covers as the organization's own use.
         own_use: Some(sid_core::models::own_use::OwnUse::try_from(1).unwrap()),
+        // And the invite its redemption would accept.
+        invitation: Some(InviteId::generate()),
     };
     source.create_auth_code(&code, ctx()).await.unwrap();
     let session = Session::new(profile.id, None, expires);
@@ -978,6 +985,7 @@ async fn settings(source: &SqliteBackend, installation: &Installation, profile: 
     let mut link = MagicLinkSession::new(
         "registered@sid.example.com",
         "registered@sid.example.com",
+        sid_core::models::BoundPage::own("https://sid.example.com/account/verify".parse().unwrap()),
         "hash-link".into(),
     );
     link.sealed_token = vec![7, 7, 7];
@@ -1044,10 +1052,33 @@ async fn activity(source: &SqliteBackend, installation: &Installation, profile: 
         use_count: 0,
         expires_at: Some(now + days(7)),
         active: true,
+        page: None,
+        // Filled, so a transfer that lost it would differ.
+        receiver: Some(sid_core::models::InviteReceiver::Site {
+            organization: uuid::Uuid::now_v7(),
+            site: uuid::Uuid::now_v7(),
+        }),
+        display: None,
+        addressee: Some(sid_core::models::InviteAddressee::Mailbox(vec![3; 40])),
         created_at: now,
     };
     source
-        .create_invites(std::slice::from_ref(&invite), ctx())
+        .create_invite_with_payload(
+            &invite,
+            &ApplicationPayload::new(vec![0, 0xff, 7]).unwrap(),
+            ctx(),
+        )
+        .await
+        .unwrap();
+    source
+        .import_accepted_invitation(
+            &AcceptedInvitation {
+                invite_id: invite.id,
+                profile_id: profile.id,
+                accepted_at: now,
+            },
+            ctx(),
+        )
         .await
         .unwrap();
     let invited = Profile::new(Some("invited"));
@@ -1063,9 +1094,23 @@ async fn activity(source: &SqliteBackend, installation: &Installation, profile: 
     .unwrap()
     .admitted_by(EnrollmentGate {
         email: Some("invited@sid.example.com".into()),
-        invite_code: Some(invite.code.clone()),
+        invite: Some(sid_core::models::PresentedInvite::ConfirmedMailbox(
+            invite.id,
+        )),
     });
     source.register_profile(&registration, ctx()).await.unwrap();
+    source
+        .receive_invitation(
+            &sid_core::models::ReceivedInvitation {
+                invite_id: invite.id,
+                profile_id: profile.id,
+                received_at: now,
+                dismissed: true,
+            },
+            ctx(),
+        )
+        .await
+        .unwrap();
 
     let mut consent = ConsentRecord::new(profile.id, installation.client.client_id.clone());
     consent.status = ConsentStatus::Active;
@@ -1073,9 +1118,29 @@ async fn activity(source: &SqliteBackend, installation: &Installation, profile: 
     consent.grant_scopes(installation.resource.id, &["openid".to_owned()]);
     source.create_consent(&consent, ctx()).await.unwrap();
     source
-        .save_notification_preferences(&NotificationPreferences::defaults(profile.id), ctx())
+        .save_notification_preferences(&NotificationPreferences::defaults(profile.id), None, ctx())
         .await
         .unwrap();
+    // Its sign-out is to end the subscription at the target too.
+    let browser = Session::new(profile.id, None, now + Duration::from_hours(1));
+    source.create_session(&browser, ctx()).await.unwrap();
+    assert!(
+        source
+            .set_push_subscription(
+                &sid_core::models::PushSubscription {
+                    endpoint: sid_core::models::PushEndpointDigest::of(
+                        "https://push.sid.example.com/browser",
+                    ),
+                    profile_id: profile.id,
+                    session_id: Some(browser.id),
+                    sealed: b"sealed subscription".to_vec(),
+                    set_at: now,
+                },
+                ctx(),
+            )
+            .await
+            .unwrap()
+    );
     source
         .save_flow_config(
             &FlowConfig {
@@ -1128,6 +1193,9 @@ async fn activity(source: &SqliteBackend, installation: &Installation, profile: 
                 profile.id,
                 "coverage@sid.example.com".into(),
                 "coverage@sid.example.com".into(),
+                sid_core::models::BoundPage::own(
+                    "https://sid.example.com/account/reset/new".parse().unwrap(),
+                ),
                 [0xA7; 32],
             ),
             ctx(),
@@ -1298,6 +1366,10 @@ async fn activity(source: &SqliteBackend, installation: &Installation, profile: 
                         )
                         .unwrap(),
                     ),
+                    served_domains: vec![sid_core::models::ServedDomain {
+                        domain: "example.com".into(),
+                        mount: "https://login.sid.example.com".into(),
+                    }],
                     revision: 2,
                 },
                 None,
@@ -1307,6 +1379,32 @@ async fn activity(source: &SqliteBackend, installation: &Installation, profile: 
             .await
             .unwrap()
     );
+    // The email provider, its credentials as the service sealed them: the
+    // moved installation keeps sending mail.
+    source
+        .upsert_email_provider_config(
+            &sid_core::models::SealedEmailProvider {
+                server: sid_core::models::MailServer::Microsoft365,
+                from_address: "noreply@sid.example.com".into(),
+                from_display_name: "Example site".into(),
+                reply_to: "help@sid.example.com".into(),
+                auth_type: sid_core::models::SmtpAuthMethod::XOAuth2,
+                username: "mail@sid.example.com".into(),
+                sealed_password: String::new(),
+                xoauth2: Some(sid_core::models::SealedXOAuth2 {
+                    provider: sid_core::models::XOAuth2Provider::M365,
+                    tenant_id: Some("tenant".into()),
+                    client_id: "client".into(),
+                    sealed_client_secret: "sealed-secret".into(),
+                    sealed_service_account_key: None,
+                    token_endpoint: None,
+                }),
+            }
+            .into_config(),
+            ctx(),
+        )
+        .await
+        .unwrap();
     // The site's sealed key and its enrollment, with a chain of two: the
     // moved installation is the same site, signing with the same key.
     sid_plugin::instance_secret_store::InstanceSecretStore::insert_instance_secret(

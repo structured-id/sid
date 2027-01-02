@@ -3,7 +3,6 @@
 
 use super::password_history::fixed32;
 use super::profile::insert_credential;
-use super::session::row_to_session;
 use super::{SqliteBackend, col, dt_col, dt_col_opt, fmt_dt, fmt_dt_opt, uuid_col};
 use sid_core::{
     Error as SidError, Result as SidResult,
@@ -19,6 +18,11 @@ fn row_to_reset_session(row: &sqlx::sqlite::SqliteRow) -> SidResult<PasswordRese
         profile_id: col(row, "profile_id")?,
         email: col(row, "email")?,
         destination: col(row, "destination")?,
+        page: crate::stored_page::bound_page(
+            &col::<String>(row, "page_url")?,
+            col(row, "application_id")?,
+            col(row, "page_registration")?,
+        )?,
         token_hash: fixed32(row, "token_hash")?,
         sealed_token: col(row, "sealed_token")?,
         status: col::<String>(row, "status")?
@@ -40,14 +44,17 @@ impl SqliteBackend {
         let mut tx = self.begin_write().await?;
         sqlx::query(
             "INSERT INTO password_reset_sessions \
-                (id, profile_id, email, destination, token_hash, sealed_token, status, \
-                 created_at, expires_at, verified_at, completed_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (id, profile_id, email, destination, page_url, application_id, token_hash, \
+                 sealed_token, status, created_at, expires_at, verified_at, completed_at, \
+                 page_registration) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(session.id.0)
         .bind(session.profile_id)
         .bind(&session.email)
         .bind(&session.destination)
+        .bind(session.page.url.as_str())
+        .bind(session.page.application())
         .bind(session.token_hash.as_slice())
         .bind(&session.sealed_token)
         .bind(session.status.as_str())
@@ -55,6 +62,7 @@ impl SqliteBackend {
         .bind(fmt_dt(&session.expires_at))
         .bind(fmt_dt_opt(session.verified_at))
         .bind(fmt_dt_opt(session.completed_at))
+        .bind(session.page.registration())
         .execute(&mut *tx)
         .await
         .map_err(|e| super::insert_error("reset session", e))?;
@@ -66,8 +74,9 @@ impl SqliteBackend {
         id: ResetSessionId,
     ) -> SidResult<Option<PasswordResetSession>> {
         let row = sqlx::query(
-            "SELECT id, profile_id, email, destination, token_hash, sealed_token, status, \
-                    created_at, expires_at, verified_at, completed_at \
+            "SELECT id, profile_id, email, destination, page_url, application_id, token_hash, \
+                    page_registration, sealed_token, status, created_at, expires_at, verified_at, \
+                    completed_at \
              FROM password_reset_sessions WHERE id = ?",
         )
         .bind(id.0)
@@ -79,8 +88,9 @@ impl SqliteBackend {
 
     pub(crate) async fn export_reset_sessions_impl(&self) -> SidResult<Vec<PasswordResetSession>> {
         let rows = sqlx::query(
-            "SELECT id, profile_id, email, destination, token_hash, sealed_token, status, \
-                    created_at, expires_at, verified_at, completed_at \
+            "SELECT id, profile_id, email, destination, page_url, application_id, token_hash, \
+                    page_registration, sealed_token, status, created_at, expires_at, verified_at, \
+                    completed_at \
              FROM password_reset_sessions ORDER BY id",
         )
         .fetch_all(&self.pool)
@@ -168,15 +178,7 @@ impl SqliteBackend {
             .await
             .map_err(|e| SidError::Storage(e.to_string()))?;
         insert_credential(&mut *tx, credential).await?;
-        let sessions = sqlx::query("DELETE FROM sessions WHERE profile_id = ? RETURNING *")
-            .bind(profile_id)
-            .fetch_all(&mut *tx)
-            .await
-            .map_err(|e| SidError::Storage(e.to_string()))?
-            .iter()
-            .map(row_to_session)
-            .collect::<SidResult<Vec<Session>>>()?;
-        super::session::owe_ends(&mut tx, end, &sessions, &mut ctx.work).await?;
+        let sessions = super::directory::end_sessions(&mut tx, profile_id, end, &mut ctx).await?;
         Self::commit_mutation(tx, &format!("profile:{profile_id}"), ctx).await?;
         Ok(Some(sessions))
     }

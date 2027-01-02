@@ -132,6 +132,7 @@ async fn an_outside_user(storage: Arc<dyn StorageBackend>, keys: Arc<dyn History
         "https://central.sid.example.com/i/c",
         subject,
         Origin::Personal,
+        sid::federated_record::Creation::Authorized,
         AuditEntry::system("test", "entry").into(),
     )
     .await

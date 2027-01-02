@@ -411,6 +411,7 @@ async fn an_outside_resource_is_no_own_use() {
         name: "Orders API".into(),
         system: None,
         operated_by_organization: false,
+        pages: None,
         revision: 0,
         created_at: now,
         updated_at: now,

@@ -78,9 +78,22 @@ fn test_self_signup_source() {
 
 #[test]
 fn test_invite_source() {
-    let src = RegistrationSource::from_invite("ABCD1234", None);
+    let invite = InviteId::generate();
+    let src = RegistrationSource::from_invite(invite, None);
     assert_eq!(src.source_type, RegistrationSourceType::Invite);
-    assert_eq!(src.source_id, "invite:ABCD1234");
+    assert_eq!(src.source_id, format!("invite:{invite}"));
+}
+
+// An outside identity's source names the organization that issued it, and a
+// Personal one names none.
+#[test]
+fn test_federation_source() {
+    let organization = crate::models::OrgId::generate();
+    let corporate = RegistrationSource::federation(Origin::Corporate(organization));
+    assert_eq!(corporate.source_type, RegistrationSourceType::Federation);
+    assert_eq!(corporate.source_id, format!("federation:{organization}"));
+    let personal = RegistrationSource::federation(Origin::Personal);
+    assert_eq!(personal.source_id, "federation:personal");
 }
 
 #[test]

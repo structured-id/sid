@@ -4,6 +4,8 @@
 #[path = "../common/mod.rs"]
 mod common;
 
+#[path = "../accepted_invitations.rs"]
+mod accepted_invitations;
 #[path = "../authorize_redirect.rs"]
 mod authorize_redirect;
 #[path = "../backchannel_logout.rs"]

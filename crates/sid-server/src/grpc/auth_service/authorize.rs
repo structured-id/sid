@@ -14,6 +14,23 @@ pub(crate) use sid::oauth::authorization::{
 use super::*;
 use crate::grpc::federated_entry_service::{Continuation, console_page, continuation_at};
 
+/// The application a request selected, as [`sid::action_pages`] takes it.
+pub(super) struct SelectedApplication {
+    issuer: OidcIssuer,
+    client_id: String,
+    continued: Option<String>,
+}
+
+impl SelectedApplication {
+    pub(super) fn selection(&self) -> sid::action_pages::Selection<'_> {
+        sid::action_pages::Selection {
+            issuer: &self.issuer,
+            client_id: &self.client_id,
+            continued: self.continued.as_deref(),
+        }
+    }
+}
+
 /// ABORTED: the login policy changed while the grant was being committed; the
 /// authorization is asked again and judged under the current one.
 pub(super) fn policy_changed() -> Status {
@@ -51,6 +68,9 @@ pub(crate) fn consent_refusal(e: sid::oauth::consent::ConsentError) -> Status {
             format!("claim {claim}: not a choice the review offered"),
         ),
         E::Presentation(what) => sid_infra::grpc_error::refuse::invalid_field("presented", what),
+        e @ E::NoInvitation => {
+            sid_infra::grpc_error::refuse::invalid_field("link_invitation", e.to_string())
+        }
         E::NotThisStep => Status::failed_precondition(
             "the authorization operation does not await what was submitted",
         ),
@@ -258,6 +278,7 @@ impl AuthServiceImpl {
         let sid::oauth::authorization::ReadContext {
             mut context,
             issuer,
+            client,
             federation_button,
         } = if sid::oauth::authorization::is_authorization_request(continuation) {
             let browser = session.map(|session| sid::oauth::authorization::BrowserProbe {
@@ -295,6 +316,7 @@ impl AuthServiceImpl {
                     ..SignInContext::default()
                 },
                 issuer,
+                client: None,
                 // The site's ordinary entry, as the console starts it: no
                 // configuration of how its ways in are presented exists
                 // here, so the context reports every admitted way in.
@@ -307,7 +329,181 @@ impl AuthServiceImpl {
             .into_iter()
             .map(|branch| branch as i32)
             .collect();
+        if let (Some(client), Some(pages)) = (client, &self.action_pages) {
+            context.registration_url = pages
+                .registered(PagePurpose::Registration, client.application_id)
+                .await
+                .map_err(storage_failure)?
+                .map(String::from);
+        }
         Ok(context)
+    }
+
+    /// The application a request to the issuer `addressed` selects, by the
+    /// public `client_id` it names or the authorization request its
+    /// `continuation` continues; `None` when it names neither, which needs
+    /// no issuer: an account's own recovery works without one.
+    pub(super) async fn selected_application(
+        &self,
+        addressed: Option<&sid_authn::issuer::AddressedIssuer>,
+        client_id: &str,
+        continuation: &str,
+    ) -> Result<Option<SelectedApplication>, Status> {
+        if client_id.is_empty() && continuation.is_empty() {
+            return Ok(None);
+        }
+        let issuer = self.ceremony_issuer(addressed).await?;
+        let continued = if continuation.is_empty() {
+            None
+        } else {
+            self.continued_client(&issuer, continuation, addressed)
+                .await?
+        };
+        Ok(Some(SelectedApplication {
+            issuer,
+            client_id: client_id.to_owned(),
+            continued,
+        }))
+    }
+
+    /// The client of the authorization request `continuation` names at
+    /// `issuer`; `None` when it returns to a page of the host, which is no
+    /// application's. Anything this issuer does not hold is refused.
+    async fn continued_client(
+        &self,
+        issuer: &OidcIssuer,
+        continuation: &str,
+        addressed: Option<&sid_authn::issuer::AddressedIssuer>,
+    ) -> Result<Option<String>, Status> {
+        let not_waiting = || {
+            sid_infra::grpc_error::refuse::invalid_field(
+                "continuation",
+                "not a sign-in this issuer is waiting to complete",
+            )
+        };
+        if sid::oauth::authorization::is_authorization_request(continuation) {
+            let read = self
+                .authorizations
+                .sign_in_context(&self.oauth, continuation, addressed, None)
+                .await
+                .map_err(|e| match e {
+                    AuthorizationError::NotWaiting => not_waiting(),
+                    e => authorization_refusal(e),
+                })?;
+            return Ok(read.client.map(|client| client.client_id));
+        }
+        match self
+            .continuation_of(&issuer.canonical_url, continuation)
+            .await
+            .map_err(|e| {
+                sid_infra::grpc_error::refuse::dependency_unavailable("the console's placement", e)
+            })? {
+            Some(Continuation::Host(_)) => Ok(None),
+            _ => Err(not_waiting()),
+        }
+    }
+
+    /// The sign-in page the application of `client_id` serves itself for
+    /// `issuer`, where this host admits the issuer's local sign-in there;
+    /// `None` leaves the request to the installation's own page.
+    pub(crate) async fn application_sign_in_page(
+        &self,
+        issuer: &OidcIssuer,
+        client_id: &str,
+    ) -> Result<Option<url::Url>, Status> {
+        let Some(pages) = &self.action_pages else {
+            return Ok(None);
+        };
+        let page = pages
+            .sign_in_page(issuer, client_id)
+            .await
+            .map_err(storage_failure)?;
+        let (Some(page), Some(admission)) = (&page, &self.local_admission) else {
+            return Ok(page);
+        };
+        let admitted = admission
+            .admits(issuer, &page.origin())
+            .await
+            .map_err(|e| {
+                sid_infra::grpc_error::refuse::dependency_unavailable("local sign-in admission", e)
+            })?;
+        Ok(admitted.then(|| page.clone()))
+    }
+
+    /// Whether the browser page that sent `metadata` is at the installation's
+    /// public URL or at the frontend of one of its applications, by its one
+    /// exact Origin (RFC 6454 §7).
+    async fn on_registered_page(&self, metadata: &MetadataMap) -> Result<bool, Status> {
+        let Some(pages) = &self.action_pages else {
+            return Ok(false);
+        };
+        let mut origins = metadata.get_all("origin").iter();
+        let (Some(origin), None) = (origins.next(), origins.next()) else {
+            return Ok(false);
+        };
+        let Ok(origin) = origin.to_str() else {
+            return Ok(false);
+        };
+        pages.serves(origin).await.map_err(storage_failure)
+    }
+
+    /// Whether `metadata` came from an application's page whose browser drops
+    /// the session cookie an answer sets (see
+    /// [`sid::action_pages::ActionPages::drops_session`]).
+    pub(crate) async fn page_drops_session(&self, metadata: &MetadataMap) -> Result<bool, Status> {
+        match (
+            &self.action_pages,
+            sid_infra::authn::ceremony::page_origin(metadata),
+        ) {
+            (Some(pages), Some(origin)) => {
+                pages.drops_session(origin).await.map_err(storage_failure)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    /// Refuse a registration with a confirmed address at a page whose browser
+    /// drops the cookie its context is held in: the step after the code could
+    /// not present it. Such a page sends the user to the installation's own
+    /// registration page (`PublicUiSettings.passkey_pages`).
+    pub(crate) async fn admit_registration_page(
+        &self,
+        metadata: &MetadataMap,
+    ) -> Result<(), Status> {
+        if self.page_drops_session(metadata).await? {
+            return Err(super::page_refusal(
+                sid::action_pages::PageError::NotRegistered(
+                    sid_core::models::PagePurpose::Registration,
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Who completes a ceremony sent with `metadata`, addressed as
+    /// `addressed` names: a native client, this authority's sign-in page, or
+    /// another page that may run the issuer's local sign-in
+    /// ([`Self::local_branch_admitted`]), so what such a page is offered it
+    /// can complete.
+    pub(crate) async fn page_client(
+        &self,
+        metadata: &MetadataMap,
+        addressed: Option<&sid_authn::issuer::AddressedIssuer>,
+    ) -> Result<sid_authn::sign_in_delivery::CeremonyClient, Status> {
+        let classified = self.ceremony_client(metadata);
+        if classified.is_ok() {
+            return classified;
+        }
+        let admitted = if self.local_admission.is_some() {
+            let issuer = self.ceremony_issuer(addressed).await?;
+            self.local_branch_admitted(metadata, &issuer).await?
+        } else {
+            self.on_registered_page(metadata).await?
+        };
+        if admitted {
+            return Ok(sid_authn::sign_in_delivery::CeremonyClient::Browser);
+        }
+        classified
     }
 
     /// Where `rd` returns a sign-in at `issuer_url`: an authorization request
@@ -387,18 +583,21 @@ impl AuthServiceImpl {
     /// Whether the page that sent `metadata` may take `issuer`'s local
     /// sign-in now. With a host's admission, it decides for the page's exact
     /// Origin (RFC 6454 §7); a missing, `null` or repeated Origin admits
-    /// nothing. Without one, the installation's own sign-in page is the page
-    /// that runs its local ceremonies.
+    /// nothing. Without one, the installation's own sign-in page and the
+    /// pages its applications register run its local ceremonies.
     pub(crate) async fn local_branch_admitted(
         &self,
         metadata: &MetadataMap,
         issuer: &OidcIssuer,
     ) -> Result<bool, Status> {
         let Some(admission) = &self.local_admission else {
-            return Ok(matches!(
-                self.ceremony_client(metadata),
-                Ok(sid_authn::sign_in_delivery::CeremonyClient::Browser)
-            ));
+            return match self.ceremony_client(metadata) {
+                Ok(client) => Ok(matches!(
+                    client,
+                    sid_authn::sign_in_delivery::CeremonyClient::Browser
+                )),
+                Err(_) => self.on_registered_page(metadata).await,
+            };
         };
         let mut origins = metadata.get_all("origin").iter();
         let page = match (origins.next(), origins.next()) {

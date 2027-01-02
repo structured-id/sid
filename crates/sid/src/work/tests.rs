@@ -9,7 +9,25 @@ struct Unused;
 
 #[async_trait::async_trait]
 impl AuthMailDelivery for Unused {
-    async fn deliver(&self, _: &OwedMail) -> Result<String, MailError> {
+    async fn deliver(&self, _: &OwedMail) -> Result<Option<String>, MailError> {
+        unreachable!("assembling the work sends no mail")
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::invitation_delivery::InvitationMailer for Unused {
+    async fn invite(
+        &self,
+        _: &crate::invitation_delivery::InvitationMail,
+    ) -> Result<Option<String>, MailError> {
+        unreachable!("assembling the work sends no mail")
+    }
+
+    async fn send(
+        &self,
+        _: &str,
+        _: &sid_plugin::notification::RenderedMessage,
+    ) -> Result<Option<String>, MailError> {
         unreachable!("assembling the work sends no mail")
     }
 }
@@ -24,7 +42,7 @@ fn select_tls() {
 
 fn parts(storage: Arc<dyn StorageBackend>, links: bool) -> CeWorkParts {
     let delivery: Arc<dyn AuthMailDelivery> = Arc::new(Unused);
-    let page = url::Url::parse("https://id.sid.example.com/account/verify").unwrap();
+    let pages = crate::test_support::action_pages(storage.clone());
     let revocation = Arc::new(RevocationCache::new(
         Duration::from_secs(900),
         Arc::new(sid_plugin::cache::InMemoryCacheBackend::new()),
@@ -41,7 +59,7 @@ fn parts(storage: Arc<dyn StorageBackend>, links: bool) -> CeWorkParts {
                     storage.clone(),
                     keys(),
                 )),
-                page.clone(),
+                pages.clone(),
                 delivery.clone(),
             ))
         }),
@@ -51,8 +69,16 @@ fn parts(storage: Arc<dyn StorageBackend>, links: bool) -> CeWorkParts {
                     storage.clone(),
                     keys(),
                 )),
-                page.clone(),
+                pages.clone(),
                 delivery.clone(),
+            ))
+        }),
+        invitations: links.then(|| {
+            Arc::new(InvitationDelivery::new(
+                storage.clone(),
+                keys(),
+                pages.clone(),
+                Arc::new(Unused),
             ))
         }),
     };
@@ -129,6 +155,7 @@ async fn every_owed_kind_has_its_handler() {
     let mut all: BTreeSet<String> = always.iter().map(|k| k.to_string()).collect();
     all.insert(MAGIC_LINK_EMAIL_KIND.into());
     all.insert(PASSWORD_RESET_EMAIL_KIND.into());
+    all.insert(crate::invitation_delivery::INVITE_DELIVERY_KIND.into());
     assert_eq!(kinds(&with), all);
     assert_eq!(with.handlers.len(), all.len(), "a kind has two handlers");
 }

@@ -94,6 +94,11 @@ fn row_to_magic_link(row: &sqlx::sqlite::SqliteRow) -> SidResult<MagicLinkSessio
         id: uuid_col(row, "id")?,
         email: col(row, "email")?,
         destination: col(row, "destination")?,
+        page: crate::stored_page::bound_page(
+            &col::<String>(row, "page_url")?,
+            col(row, "application_id")?,
+            col(row, "page_registration")?,
+        )?,
         token_hash: col(row, "token_hash")?,
         sealed_token: col(row, "sealed_token")?,
         consumed: col(row, "consumed")?,
@@ -616,17 +621,21 @@ impl SqliteBackend {
         let mut tx = self.begin_write().await?;
         sqlx::query(
             "INSERT INTO magic_link_sessions
-                 (id, email, destination, token_hash, sealed_token, consumed, created_at, expires_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                 (id, email, destination, page_url, application_id, token_hash, sealed_token,
+                  consumed, created_at, expires_at, page_registration)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(session.id)
         .bind(&session.email)
         .bind(&session.destination)
+        .bind(session.page.url.as_str())
+        .bind(session.page.application())
         .bind(&session.token_hash)
         .bind(&session.sealed_token)
         .bind(session.consumed)
         .bind(fmt_dt(&session.created_at))
         .bind(fmt_dt(&session.expires_at))
+        .bind(session.page.registration())
         .execute(&mut *tx)
         .await
         .map_err(|e| super::insert_error("magic link", e))?;

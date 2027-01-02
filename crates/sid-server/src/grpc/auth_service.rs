@@ -5,6 +5,7 @@
 //! the REST handlers.
 
 use crate::feature_flags::FeatureFlagService;
+use sid::action_pages::PageError;
 use sid::sign_in::{AttemptContext, FirstFactorSignedIn};
 use sid_authn::anomaly::AnomalyDetector;
 use sid_authn::geoip::GeoIpChain;
@@ -20,6 +21,7 @@ use sid_authn::revocation_cascade::RevocationCascadeService;
 use sid_authn::sign_in_delivery::CeremonyClient;
 use sid_authn::webauthn::WebAuthnServer;
 use sid_core::models::OidcIssuer;
+use sid_core::models::PagePurpose;
 use sid_core::models::SessionId;
 use sid_core::models::principal::PrincipalType;
 use sid_core::models::security_policy::SecurityPolicy;
@@ -49,8 +51,8 @@ mod authorize;
 mod end_session;
 mod refusal;
 mod sign_in_security;
-use authorize::authorization_refusal;
 pub(crate) use authorize::{BrowserAuthorization, PendingAuthorization, REQUEST_URI_PREFIX};
+use authorize::{SelectedApplication, authorization_refusal};
 pub(crate) use end_session::{EndSession, LogoutRequest};
 use refusal::{
     authentication_failed, ceremony_expired, credential_not_found, mfa_not_enrolled,
@@ -407,10 +409,25 @@ fn passkey_refusal(e: sid::passkey::PasskeyError) -> Status {
     }
 }
 
+/// The answer where no page can be chosen for an operation.
+pub(crate) fn page_refusal(e: PageError) -> Status {
+    match e {
+        PageError::NotRegistered(purpose) => not_configured(purpose.name()),
+        PageError::InvalidSelection { field, reason } => invalid_field(field, reason),
+        PageError::ApplicationNotFound(id) => not_found(
+            ErrorReason::ApplicationNotFound,
+            "Application",
+            id.to_string(),
+        ),
+        PageError::Store(e) => storage_failure(e),
+    }
+}
+
 /// The answer to a refused or failed password replacement.
 fn password_refusal(e: sid::password::PasswordError) -> Status {
     use sid::password::PasswordError as E;
     match e {
+        E::Page(e) => page_refusal(e),
         E::InvalidField { field, reason } => invalid_field(field, reason),
         E::MissingField(field) => missing_field(field),
         E::CredentialNotFound(id) => credential_not_found(id),
@@ -471,9 +488,12 @@ pub struct AuthServiceImpl {
     pub(crate) magic_link: Option<Arc<MagicLinkService>>,
     /// OTP passwordless authentication (email/phone code).
     pub(crate) otp: Arc<OtpService>,
-    /// Password resets by emailed link; `None` without the account UI page
-    /// the links open.
-    password_resets: Option<Arc<sid_authn::password_reset::PasswordResetService>>,
+    /// Password resets by emailed link; `None` where this installation opens
+    /// no emailed link.
+    password_resets: Option<sid::password::ResetLinks>,
+    /// The pages sign-ins, emailed links and registrations open; `None` in a
+    /// composition that serves no page.
+    action_pages: Option<Arc<sid::action_pages::ActionPages>>,
     /// The OAuth endpoints of this installation's issuers, and what sign-in
     /// shares with them: issuers, client authentication, targets, signers,
     /// sender proofs and the login requirements.
@@ -604,6 +624,7 @@ impl AuthServiceImpl {
                 &SecurityPolicy::ce_default(),
             )),
             installation_url: issuer.clone(),
+            keys: key_manager.clone(),
         });
         let registration = sid::registration::Registration::new(
             storage.clone(),
@@ -663,6 +684,7 @@ impl AuthServiceImpl {
             magic_link,
             otp,
             password_resets: None,
+            action_pages: None,
             oauth,
             host_login_policy: false,
             public_origin: url::Url::parse(&issuer)
@@ -838,7 +860,7 @@ impl AuthServiceImpl {
                 .filter_map(|value| value.to_str().ok())
         };
         let secret = self.enrollment_cookie(request).secret(values("cookie"));
-        match self.ceremony_client(metadata) {
+        match self.page_client(metadata, request.extensions().get()).await {
             Ok(CeremonyClient::Browser) => {}
             Ok(CeremonyClient::Native) => return Ok(None),
             Err(not_sign_in_page) => {
@@ -883,8 +905,7 @@ impl AuthServiceImpl {
     /// its CSRF header from the exact sign-in page, or a native client's
     /// bearer. The page's other origins and a missing context are refused
     /// before anything is read.
-    #[allow(clippy::result_large_err)]
-    fn presented_registration<'a, T>(
+    async fn presented_registration<'a, T>(
         &self,
         request: &'a Request<T>,
     ) -> Result<sid::email_registration::Presented<'a>, Status> {
@@ -895,7 +916,10 @@ impl AuthServiceImpl {
                 .iter()
                 .filter_map(|value| value.to_str().ok())
         };
-        match self.ceremony_client(metadata)? {
+        match self
+            .page_client(metadata, request.extensions().get())
+            .await?
+        {
             CeremonyClient::Browser => {
                 let secret = Self::registration_cookie(&self.sign_ins_of(request))
                     .secret(values("cookie"))
@@ -914,6 +938,27 @@ impl AuthServiceImpl {
         }
     }
 
+    /// The registration context a password step of `request` continues, as
+    /// [`Self::presented_registration`] reads it; `None` for an ordinary
+    /// registration. A browser says so by the context's CSRF header: its
+    /// cookie alone is sent along with any registration of that browser. A
+    /// native client does by a bearer that is a context's secret.
+    async fn continued_registration<'a, T>(
+        &self,
+        request: &'a Request<T>,
+    ) -> Result<Option<sid::email_registration::Presented<'a>>, Status> {
+        let metadata = request.metadata();
+        let continued = metadata.contains_key(sid_authn::browser_session::CSRF_HEADER)
+            || sid_infra::authn::caller::bearer_token(request).is_ok_and(|bearer| {
+                sid_authn::browser_session::BrowserSecret::decode(bearer).is_some()
+            });
+        if continued {
+            self.presented_registration(request).await.map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+
     /// Set the IdP session cookie on ceremonies the sign-in page at
     /// `sign_in` runs.
     pub fn with_sign_in_page(mut self, sign_in: &url::Url) -> Self {
@@ -921,12 +966,15 @@ impl AuthServiceImpl {
         self
     }
 
-    /// Start password resets through `resets`, whose links the account UI
-    /// opens.
-    pub fn with_password_resets(
-        mut self,
-        resets: Arc<sid_authn::password_reset::PasswordResetService>,
-    ) -> Self {
+    /// Open sign-ins, emailed links and registrations on the pages `pages`
+    /// chooses, and run ceremonies for the pages it names.
+    pub fn with_action_pages(mut self, pages: Arc<sid::action_pages::ActionPages>) -> Self {
+        self.action_pages = Some(pages);
+        self
+    }
+
+    /// Start password resets through `resets`.
+    pub fn with_password_resets(mut self, resets: sid::password::ResetLinks) -> Self {
         self.password_resets = Some(resets);
         self
     }
@@ -980,7 +1028,7 @@ impl AuthServiceImpl {
             sign_ins,
             &self.password_ops,
             self.oauth.login_policy(),
-            self.password_resets.as_deref(),
+            self.password_resets.as_ref(),
         )
     }
 
@@ -992,27 +1040,6 @@ impl AuthServiceImpl {
         metadata: &tonic::metadata::MetadataMap,
     ) -> Result<CeremonyClient, Status> {
         sid_infra::authn::ceremony::ceremony_client(metadata, self.sign_in_origin.as_ref())
-    }
-
-    /// Who completes a ceremony sent with `metadata`, addressed as
-    /// `addressed` names: as [`Self::ceremony_client`], and also the sign-in
-    /// page on an origin the host admits for the issuer's local sign-in (a
-    /// site's delegated login host), so what such a page is offered it can
-    /// complete.
-    pub(crate) async fn page_client(
-        &self,
-        metadata: &tonic::metadata::MetadataMap,
-        addressed: Option<&sid_authn::issuer::AddressedIssuer>,
-    ) -> Result<CeremonyClient, Status> {
-        let classified = self.ceremony_client(metadata);
-        if classified.is_ok() || self.local_admission.is_none() {
-            return classified;
-        }
-        let issuer = self.ceremony_issuer(addressed).await?;
-        if self.local_branch_admitted(metadata, &issuer).await? {
-            return Ok(CeremonyClient::Browser);
-        }
-        classified
     }
 
     /// The client address of `request`; a call whose address did not resolve
@@ -1066,6 +1093,16 @@ impl AuthServiceImpl {
         identities: Arc<dyn sid_fed::recipient::PresentedIdentities>,
     ) -> Self {
         self.oauth.set_site_evidence(identities);
+        self
+    }
+
+    /// Confirm the invitations `delivered` here to the sites that name them
+    /// in their sign-in requests.
+    pub fn with_delivered_invitations(
+        mut self,
+        delivered: sid::federation_site::DeliveredInvitations,
+    ) -> Self {
+        self.oauth.set_delivered_invitations(delivered);
         self
     }
 
@@ -1540,14 +1577,15 @@ impl AuthServiceImpl {
 
     /// Who completes the upstream sign-in `request`: its client (a browser
     /// off the sign-in page completes nothing), address and device.
-    #[allow(clippy::result_large_err)]
-    pub(crate) fn upstream_ceremony<T>(
+    pub(crate) async fn upstream_ceremony<T>(
         &self,
         request: &Request<T>,
     ) -> Result<UpstreamCeremony, Status> {
         Ok(UpstreamCeremony {
             sign_ins: self.sign_ins_of(request),
-            client: self.ceremony_client(request.metadata())?,
+            client: self
+                .page_client(request.metadata(), request.extensions().get())
+                .await?,
             client_ip: self.client_ip(request)?,
             user_agent: extract_user_agent(request.metadata()),
             captcha_pass: extract_captcha_pass(request.metadata()),
@@ -1646,6 +1684,11 @@ impl AuthServiceImpl {
             )
             .await
             .map_err(sign_in_refusal)
+    }
+
+    /// Whether this installation takes registrations now.
+    pub(crate) async fn registration_enabled(&self) -> bool {
+        self.feature_flags.is_registration_enabled().await
     }
 
     /// Refuse to create an account for an upstream sign-in this authority
@@ -1921,8 +1964,26 @@ impl AuthService for AuthServiceImpl {
                 .map(Response::new)
                 .map_err(first_factor_refusal);
         }
-        let req = request.into_inner();
         let enabled = self.feature_flags.is_registration_enabled().await;
+        // The first password of a registration that confirmed its address.
+        if let Some(presented) = self.continued_registration(&request).await? {
+            let req = request.get_ref();
+            return self
+                .email_registrations
+                .password_start(
+                    &self.registration,
+                    &self.password_ops,
+                    &zkpp,
+                    &presented,
+                    &req.principal,
+                    req.registration_request.clone(),
+                    enabled,
+                )
+                .await
+                .map(Response::new)
+                .map_err(email_registration_refusal);
+        }
+        let req = request.into_inner();
         self.registration
             .start(
                 &self.password_ops,
@@ -1967,12 +2028,28 @@ impl AuthService for AuthServiceImpl {
                 .map_err(first_factor_refusal);
         }
         let enabled = self.feature_flags.is_registration_enabled().await;
+        if let Some(presented) = self.continued_registration(&request).await? {
+            return self
+                .email_registrations
+                .password_finish(
+                    &self.registration,
+                    &self.password_ops,
+                    zkpp,
+                    &presented,
+                    request.get_ref().clone(),
+                    history_max_age_days,
+                    enabled,
+                )
+                .await
+                .map(Response::new)
+                .map_err(email_registration_refusal);
+        }
         self.registration
             .finish(
                 &self.password_ops,
                 zkpp,
                 request.into_inner(),
-                self.security_policy().password.history_max_age_days,
+                history_max_age_days,
                 enabled,
             )
             .await
@@ -2414,8 +2491,29 @@ impl AuthService for AuthServiceImpl {
         let magic_link = self.require_magic_links()?;
         self.admit_local_branch(request.metadata(), request.extensions().get())
             .await?;
+        let pages = self
+            .action_pages
+            .as_ref()
+            .ok_or_else(|| not_configured("magic links"))?;
+        let message = request.get_ref();
+        let selected = self
+            .selected_application(
+                request.extensions().get(),
+                &message.client_id,
+                &message.continuation,
+            )
+            .await?;
+        // Decided before the principal is looked up: the answer says nothing
+        // about the account.
+        let page = pages
+            .select(
+                PagePurpose::MagicLink,
+                selected.as_ref().map(SelectedApplication::selection),
+            )
+            .await
+            .map_err(page_refusal)?;
         self.email_sign_in(&sign_ins)
-            .request_link(magic_link, &request.into_inner().principal)
+            .request_link(magic_link, &message.principal, page)
             .await
             .map(Response::new)
             .map_err(email_sign_in_refusal)
@@ -2433,6 +2531,11 @@ impl AuthService for AuthServiceImpl {
         let client = self
             .page_client(request.metadata(), request.extensions().get())
             .await?;
+        if self.page_drops_session(request.metadata()).await? {
+            return Err(page_refusal(PageError::NotRegistered(
+                PagePurpose::MagicLink,
+            )));
+        }
         self.admit_local_branch(request.metadata(), request.extensions().get())
             .await?;
         let client_ip = self.client_ip(&request)?;
@@ -2982,13 +3085,15 @@ impl AuthService for AuthServiceImpl {
         &self,
         request: Request<StartEmailRegistrationRequest>,
     ) -> Result<Response<StartEmailRegistrationResponse>, Status> {
-        let req = request.into_inner();
+        let (metadata, _, req) = request.into_parts();
+        self.admit_registration_page(&metadata).await?;
         let enabled = self.feature_flags.is_registration_enabled().await;
         self.email_registrations
             .start(
                 &self.registration,
                 &self.passkeys,
                 &self.otp,
+                sid_infra::authn::ceremony::page_origin(&metadata),
                 &req.principal,
                 req.claim_token.as_deref(),
                 req.invite_code.as_deref(),
@@ -3021,7 +3126,10 @@ impl AuthService for AuthServiceImpl {
         request: Request<VerifyEmailRegistrationRequest>,
     ) -> Result<Response<VerifyEmailRegistrationResponse>, Status> {
         // Refused before the code is spent.
-        let client = self.ceremony_client(request.metadata())?;
+        let client = self
+            .page_client(request.metadata(), request.extensions().get())
+            .await?;
+        self.admit_registration_page(request.metadata()).await?;
         let sign_ins = self.sign_ins_of(&request);
         let enabled = self.feature_flags.is_registration_enabled().await;
         let req = request.into_inner();
@@ -3066,7 +3174,7 @@ impl AuthService for AuthServiceImpl {
         request: Request<PasskeyRegistrationStartRequest>,
     ) -> Result<Response<PasskeyRegistrationStartResponse>, Status> {
         let enabled = self.feature_flags.is_registration_enabled().await;
-        let presented = self.presented_registration(&request)?;
+        let presented = self.presented_registration(&request).await?;
         self.email_registrations
             .passkey_start(&self.registration, &self.passkeys, &presented, enabled)
             .await
@@ -3079,7 +3187,7 @@ impl AuthService for AuthServiceImpl {
         request: Request<PasskeyRegistrationFinishRequest>,
     ) -> Result<Response<PasskeyRegistrationFinishResponse>, Status> {
         let enabled = self.feature_flags.is_registration_enabled().await;
-        let presented = self.presented_registration(&request)?;
+        let presented = self.presented_registration(&request).await?;
         let req = request.get_ref();
         self.email_registrations
             .passkey_finish(
@@ -3444,8 +3552,19 @@ impl AuthService for AuthServiceImpl {
         let sign_ins = self.sign_ins_of(&request);
         self.admit_local_branch(request.metadata(), request.extensions().get())
             .await?;
+        let message = request.get_ref();
+        let selected = self
+            .selected_application(
+                request.extensions().get(),
+                &message.client_id,
+                &message.continuation,
+            )
+            .await?;
         self.password_resets(&sign_ins)
-            .request(&request.into_inner().principal)
+            .request(
+                &message.principal,
+                selected.as_ref().map(SelectedApplication::selection),
+            )
             .await
             .map(Response::new)
             .map_err(password_refusal)
@@ -3495,12 +3614,19 @@ impl AuthService for AuthServiceImpl {
             .await?;
         self.admit_local_branch(request.metadata(), request.extensions().get())
             .await?;
+        // A page on another site may replace the password, but its browser
+        // would drop the session cookie: the reset signs nobody in there.
+        let drops_session = self.page_drops_session(request.metadata()).await?;
+        let client = (!drops_session).then_some(client);
         let client_ip = self.client_ip(&request)?;
         let user_agent = extract_user_agent(request.metadata());
         let zkpp = self.require_zkpp()?;
         // No session: the password is replaced and the client signs in with
         // it (the absent session fields say so).
-        let Some(signed_in) = self
+        let sid::password::ResetCompleted {
+            signed_in,
+            return_url,
+        } = self
             .password_resets(&sign_ins)
             .complete(
                 zkpp,
@@ -3510,15 +3636,20 @@ impl AuthService for AuthServiceImpl {
                 request.into_inner(),
             )
             .await
-            .map_err(password_refusal)?
-        else {
-            return Ok(Response::new(CompletePasswordResetResponse::default()));
+            .map_err(password_refusal)?;
+        let return_url = return_url.map(String::from);
+        let Some(signed_in) = signed_in else {
+            return Ok(Response::new(CompletePasswordResetResponse {
+                return_url,
+                ..Default::default()
+            }));
         };
         let expires_in = i32::try_from(signed_in.expires_in)
             .map_err(|e| internal("session lifetime beyond the response field", e))?;
         signed_in.respond(|session_id, _| CompletePasswordResetResponse {
             session_id: Some(session_id.into()),
             expires_in: Some(expires_in),
+            return_url,
         })
     }
 }

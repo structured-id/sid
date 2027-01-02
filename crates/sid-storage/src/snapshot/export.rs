@@ -198,6 +198,9 @@ pub async fn export(store: Store<'_>, rules: &dyn SnapshotRules) -> Result<Snaps
         if let Some(preferences) = backend.get_notification_preferences(pid).await? {
             snapshot.notification_preferences.push(preferences);
         }
+        snapshot
+            .push_subscriptions
+            .extend(backend.list_push_subscriptions(pid).await?);
         if let Some(source) = backend.get_registration_source(pid).await? {
             snapshot.registration_sources.push((pid, source));
         }
@@ -393,6 +396,8 @@ pub async fn export(store: Store<'_>, rules: &dyn SnapshotRules) -> Result<Snaps
         }
         snapshot.invites.extend(batch);
     }
+    snapshot.received_invitations = backend.export_received_invitations().await?;
+    snapshot.invitation_results = backend.export_invitation_results().await?;
     snapshot.access_requests = backend.export_access_requests().await?;
     snapshot.reset_sessions = backend.export_reset_sessions().await?;
     // The policies a sign-in or a registration is admitted under.
@@ -401,6 +406,11 @@ pub async fn export(store: Store<'_>, rules: &dyn SnapshotRules) -> Result<Snaps
     snapshot.administrative_work = backend.administrative_work().await?;
     snapshot.login_settings = backend.login_settings().await?;
     snapshot.web_settings = backend.web_settings().await?;
+    snapshot.email_provider = backend
+        .get_email_provider_config()
+        .await?
+        .as_ref()
+        .map(sid_core::models::SealedEmailProvider::of);
     snapshot.site_enrollment = backend.site_enrollment().await?;
     snapshot.login_policy_epoch = backend.export_login_policy_epoch().await?;
     snapshot.platform_cas = backend.export_platform_cas().await?;

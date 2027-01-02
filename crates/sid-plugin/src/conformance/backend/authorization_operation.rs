@@ -12,8 +12,8 @@ use sid_core::models::consent::{
 use sid_core::models::session::AuthLevel;
 use sid_core::models::{
     AuthorizationCode, AuthorizationDecision, AuthorizationOperation, AuthorizationOperationId,
-    AuthorizationStatus, ClaimChoice, ClaimSharing, CompletionOutcome, DecisionOutcome, Session,
-    SessionId,
+    AuthorizationStatus, ClaimChoice, ClaimSharing, CompletionOutcome, DecisionOutcome,
+    InvitationDecision, Session, SessionId,
 };
 use sid_plugin::storage::StorageBackend;
 use uuid::Uuid;
@@ -72,6 +72,13 @@ async fn awaiting_for(
         site_request: Some(vec![ClaimRequest::optional("phone", ClaimType::Data)]),
         // The answer the site holds, as its request named it.
         held_disclosure: Some([5; 32]),
+        // The invitation it named, with the digest that request had.
+        requested_invitation: Some(sid_core::models::RequestedInvitation {
+            invitation: Uuid::now_v7(),
+            request: [6; 32],
+        }),
+        // And one of this installation, kept apart from it.
+        invitation: Some(sid_core::models::InviteId::generate()),
         session_id: session.id,
         profile_id: profile.id,
         status: AuthorizationStatus::AwaitingConsent,
@@ -94,6 +101,8 @@ fn approve() -> AuthorizationDecision {
         absent: Vec::new(),
         presented: Vec::new(),
         attested: Vec::new(),
+        // Read back as decided: the code is issued from the stored decision.
+        invitation: InvitationDecision::Accepted,
         choices: vec![
             ClaimChoice {
                 name: "email".into(),
@@ -142,7 +151,9 @@ fn code(operation: &AuthorizationOperation, session: &Session) -> AuthorizationC
         session_id: None,
         presentation: None,
         issuer_site: None,
+        invitation_confirmation: None,
         own_use: None,
+        invitation: None,
     }
 }
 
@@ -170,6 +181,8 @@ pub async fn test_authorization_operation_roundtrip(backend: &dyn StorageBackend
     assert_eq!(stored.claim_requests, operation.claim_requests);
     assert_eq!(stored.site_request, operation.site_request);
     assert_eq!(stored.held_disclosure, operation.held_disclosure);
+    assert_eq!(stored.requested_invitation, operation.requested_invitation);
+    assert_eq!(stored.invitation, operation.invitation);
     assert_eq!(stored.session_id, operation.session_id);
     assert_eq!(stored.profile_id, operation.profile_id);
     assert_eq!(stored.status, AuthorizationStatus::AwaitingConsent);
@@ -499,6 +512,7 @@ pub async fn test_an_admitted_identitys_decision_reads_its_kept_disclosure(
         absent: Vec::new(),
         presented: Vec::new(),
         attested: Vec::new(),
+        invitation: InvitationDecision::NotDelivered,
         choices: vec![
             ClaimChoice {
                 name: "email".into(),

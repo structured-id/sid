@@ -104,6 +104,7 @@ impl TemplateEngine {
             body_text,
             priority,
             event_type: event.event_type.clone(),
+            opens: None,
         })
     }
 
@@ -293,6 +294,7 @@ pub(crate) fn render_message(
         body_text: Some(render_handlebars(&hbs, body_text, &ctx)?),
         priority,
         event_type: event.event_type.clone(),
+        opens: None,
     })
 }
 

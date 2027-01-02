@@ -101,31 +101,47 @@ pub(super) async fn stored_enrollment_policy(
 async fn admit_registration(
     tx: &mut sqlx::SqliteConnection,
     gate: &sid_core::models::EnrollmentGate,
+    given: Option<&sid_core::models::RegistrationSource>,
     registration: &sid_core::models::AuditEntry,
 ) -> SidResult<(
     Option<sid_core::models::RegistrationSource>,
     Option<sid_core::models::InviteId>,
 )> {
     use sid_core::enrollment::EnrollmentDenialReason;
+    use sid_core::models::PresentedInvite;
     let stored = stored_enrollment_policy(&mut *tx).await?;
     let admission = gate
         .admit(stored)
         .map_err(SidError::RegistrationRestricted)?;
-    let Some(code) = admission.invite else {
-        return Ok((admission.source(), None));
+    let Some(presented) = admission.invite else {
+        return Ok((admission.source(given, None), None));
     };
-    let spent = sqlx::query(
-        "UPDATE invites SET use_count = use_count + 1 \
-         WHERE UPPER(code) = ? AND active = 1 \
-           AND (max_uses = 0 OR use_count < max_uses) \
-           AND (expires_at IS NULL OR expires_at > ?) \
-         RETURNING id",
-    )
-    .bind(code.trim().to_uppercase())
-    .bind(fmt_dt(&jiff::Timestamp::now()))
-    .fetch_optional(&mut *tx)
-    .await
-    .map_err(|e| SidError::Storage(format!("spend invite: {e}")))?;
+    let spend = match presented {
+        PresentedInvite::Code(code) => sqlx::query(
+            "UPDATE invites SET use_count = use_count + 1 \
+             WHERE UPPER(code) = ? AND addressee IS ? AND active = 1 \
+               AND (max_uses = 0 OR use_count < max_uses) \
+               AND (expires_at IS NULL OR expires_at > ?) \
+             RETURNING id",
+        )
+        .bind(code.trim().to_uppercase()),
+        PresentedInvite::ConfirmedMailbox(id) | PresentedInvite::ConfirmedHolder(id) => {
+            sqlx::query(
+                "UPDATE invites SET use_count = use_count + 1 \
+                 WHERE id = ? AND addressee IS ? AND active = 1 \
+                   AND (max_uses = 0 OR use_count < max_uses) \
+                   AND (expires_at IS NULL OR expires_at > ?) \
+                 RETURNING id",
+            )
+            .bind(*id)
+        }
+    };
+    let spent = spend
+        .bind(presented.addressee_kind())
+        .bind(fmt_dt(&jiff::Timestamp::now()))
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| SidError::Storage(format!("spend invite: {e}")))?;
     let Some(spent) = spent else {
         return Err(SidError::RegistrationRestricted(
             EnrollmentDenialReason::InviteInvalid,
@@ -139,7 +155,7 @@ async fn admit_registration(
     )
     .await
     .map_err(|e| SidError::Storage(format!("Audit log failed: {e}")))?;
-    Ok((admission.source(), Some(invite)))
+    Ok((admission.source(given, Some(invite)), Some(invite)))
 }
 
 /// Whether the policy stored now tracks registration sources, read in the
@@ -612,7 +628,8 @@ impl SqliteBackend {
         let mut spent_invite = None;
         let source = match (enrollment, source_recording) {
             (Some(gate), _) => {
-                let (admitted, invite) = admit_registration(&mut tx, gate, &audit.audit).await?;
+                let (admitted, invite) =
+                    admit_registration(&mut tx, gate, source.as_ref(), &audit.audit).await?;
                 decided_source = admitted;
                 spent_invite = invite;
                 &decided_source

@@ -57,6 +57,15 @@ pub(super) fn init_state(tx: &Statements<'_>) -> SidResult<Decision<()>> {
     Ok(Decision::Commit(()))
 }
 
+/// How many seconds the store keeps an operation's result after it.
+pub(super) fn retention_seconds(tx: &Statements<'_>) -> SidResult<i64> {
+    let rows = tx.run(STATE, Params::default())?;
+    let row = rows
+        .first()
+        .ok_or_else(|| SidError::Storage("operation period state missing".into()))?;
+    get_int(row, "retention")
+}
+
 fn slot(namespace: &str, key: &OperationKey) -> SidResult<Vec<u8>> {
     super::slot(namespace, key.as_str().as_bytes())
 }

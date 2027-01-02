@@ -87,6 +87,18 @@ impl Mount {
         &self.0
     }
 
+    /// The host of this mount, as its URL spells it.
+    pub fn host(&self) -> &str {
+        let authority = self.0.strip_prefix("https://").unwrap_or_default();
+        let end = authority.find('/').unwrap_or(authority.len());
+        let authority = &authority[..end];
+        // An IPv6 literal keeps its colons inside brackets (RFC 3986 §3.2.2).
+        match authority.rfind(':') {
+            Some(port) if !authority.ends_with(']') => &authority[..port],
+            _ => authority,
+        }
+    }
+
     /// The address of `route` (an absolute path) at this mount.
     pub fn at(&self, route: &str) -> String {
         format!("{}{route}", self.0)

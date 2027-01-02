@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Passwordless self-registration: an email code confirms the address of a
-//! new account, and the registration's context that the code opens admits
-//! only that registration's first passkey, committed with the account.
+//! Self-registration with a confirmed address: an email code confirms the
+//! address of a new account, and the registration's context that the code
+//! opens admits only that registration's first factor, a passkey or a
+//! password, committed with the account.
 //!
 //! Admission is the self-registration's own ([`Registration::begin`]):
 //! decided before anything about the address is told, so a closed or
@@ -10,14 +11,18 @@
 //! Every later step decides admission again, and the commit decides it once
 //! more in the account's transaction.
 //!
+//! An invitation confirms no address, whoever opens its link: the invite
+//! mailed to an address is used by a registration that confirmed it here.
+//!
 //! The context is a random secret held by the registrant (an HttpOnly cookie
 //! with a CSRF token for a browser, a bearer for a native client); the store
 //! keeps it under its hash only. It opens no account call and no session: the
-//! account signs in afterwards with its passkey.
+//! account signs in afterwards with its first factor.
 
 use serde::{Deserialize, Serialize};
 use sid_authn::browser_session::{BrowserCsrf, BrowserSecret};
 use sid_authn::challenge_store::ChallengeStore;
+use sid_authn::opaque_zkpp::ZkppOpaqueServer;
 use sid_authn::otp::{CodeDestination, OtpError, OtpPurpose, OtpService, OtpVerifyResult};
 use sid_authn::sign_in_delivery::CeremonyClient;
 use sid_core::Error as SidError;
@@ -27,14 +32,19 @@ use sid_core::models::{
 };
 use sid_plugin::storage::StorageBackend;
 use sid_proto::sid::v1::{
-    PasskeyRegistrationFinishResponse, PasskeyRegistrationStartResponse,
-    ResendEmailRegistrationResponse, StartEmailRegistrationResponse,
+    OpaqueZkppRegistrationFinishRequest, OpaqueZkppRegistrationFinishResponse,
+    OpaqueZkppRegistrationStartResponse, PasskeyRegistrationFinishResponse,
+    PasskeyRegistrationStartResponse, ResendEmailRegistrationResponse,
+    StartEmailRegistrationResponse,
 };
 use std::sync::Arc;
 use tracing::info;
 
 use crate::passkey::{PasskeyError, Passkeys};
-use crate::registration::{FirstPasskey, PendingRegistration, Registration, RegistrationError};
+use crate::password_operation::PasswordOperations;
+use crate::registration::{
+    ContextFinish, FirstPasskey, PendingRegistration, Registration, RegistrationError,
+};
 use crate::wire::{FieldError, wire_id};
 
 /// How long a started registration waits for its address to be confirmed:
@@ -200,23 +210,33 @@ impl EmailRegistrations {
     /// anything about the address is told; when admitted, a held address
     /// is refused before any code exists. A free address gets a code. The
     /// registration ends in a passkey, so an installation whose `passkeys`
-    /// have no relying party refuses it here, before a code is sent.
+    /// have no relying party, or admit none at the browser `page` that asks
+    /// (its origin), refuses it here, before a code is sent. Only the
+    /// addressee of a mailed invitation, who confirms the address whatever
+    /// the factor, goes on without one: to a password.
     #[allow(clippy::too_many_arguments)]
     pub async fn start(
         &self,
         registration: &Registration,
         passkeys: &Passkeys,
         codes: &OtpService,
+        page: Option<&str>,
         principal: &str,
         claim_token: Option<&str>,
         invite_code: Option<&str>,
         enabled: bool,
     ) -> Result<StartEmailRegistrationResponse, EmailRegistrationError> {
-        passkeys.relying_party().map_err(PasskeyError::from)?;
+        let passkey = match passkeys.admit_page(page).map_err(PasskeyError::from) {
+            Err(refused) if invite_code.is_none() => return Err(refused.into()),
+            admitted => admitted,
+        };
         Self::email_address(principal)?;
         let pending = registration
-            .begin(principal, claim_token, invite_code, enabled)
+            .begin_confirming(principal, claim_token, invite_code, enabled)
             .await?;
+        if !pending.by_mailed_invite() {
+            passkey?;
+        }
         self.start_pending(registration, codes, pending, enabled)
             .await
     }
@@ -373,6 +393,17 @@ impl EmailRegistrations {
             .take(&session.into())
             .await
             .map_err(|e| internal("take a started registration", e))?;
+        self.open_context(pending, confirmed_at, client).await
+    }
+
+    /// Open the context of `pending`, whose address was confirmed at
+    /// `confirmed_at`, for `client`.
+    async fn open_context(
+        &self,
+        pending: PendingRegistration,
+        confirmed_at: jiff::Timestamp,
+        client: CeremonyClient,
+    ) -> Result<Opened, EmailRegistrationError> {
         let PendingRegistration::NewAccount {
             email: Some(email), ..
         } = &pending
@@ -482,6 +513,89 @@ impl EmailRegistrations {
                 &read.value.name,
             )
             .await?)
+    }
+
+    /// Start the registration's first password, admitted by its context and
+    /// by the registration's admission now. `principal` is the address the
+    /// context confirmed and no other.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn password_start(
+        &self,
+        registration: &Registration,
+        operations: &PasswordOperations,
+        zkpp: &ZkppOpaqueServer,
+        presented: &Presented<'_>,
+        principal: &str,
+        registration_request: Vec<u8>,
+        enabled: bool,
+    ) -> Result<OpaqueZkppRegistrationStartResponse, EmailRegistrationError> {
+        let (key, read) = self
+            .context(presented)
+            .await?
+            .ok_or(EmailRegistrationError::ContextEnded)?;
+        let Context { pending, name, .. } = read.value;
+        let confirmed = match &pending {
+            PendingRegistration::NewAccount {
+                email: Some(email), ..
+            } => crate::invited_mailbox::same(principal, email),
+            _ => false,
+        };
+        if !confirmed {
+            return Err(EmailRegistrationError::InvalidField {
+                field: "principal",
+                reason: "not the address this registration confirmed".to_string(),
+            });
+        }
+        registration.readmit(&pending, enabled).await?;
+        Ok(registration
+            .start_confirmed(
+                operations,
+                zkpp,
+                &name,
+                pending,
+                key.to_string(),
+                registration_request,
+            )
+            .await?)
+    }
+
+    /// Commit the account with its confirmed address and its first password,
+    /// spending the context. A retry after that is answered from the
+    /// committed finish's record: no second account and no session.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn password_finish(
+        &self,
+        registration: &Registration,
+        operations: &PasswordOperations,
+        zkpp: Arc<ZkppOpaqueServer>,
+        presented: &Presented<'_>,
+        request: OpaqueZkppRegistrationFinishRequest,
+        history_max_age_days: u32,
+        enabled: bool,
+    ) -> Result<OpaqueZkppRegistrationFinishResponse, EmailRegistrationError> {
+        let admission = match self.context(presented).await? {
+            Some((key, read)) => ContextFinish::Confirmed {
+                consumption: self.contexts.consumption(&key, &read),
+                context: key.to_string(),
+                confirmed_at: read.value.confirmed_at,
+            },
+            None => ContextFinish::Recorded,
+        };
+        match registration
+            .finish_in_context(
+                operations,
+                zkpp,
+                request,
+                history_max_age_days,
+                enabled,
+                admission,
+            )
+            .await
+        {
+            Ok(response) => Ok(response),
+            Err(RegistrationError::ContextEnded) => Err(EmailRegistrationError::ContextEnded),
+            Err(e) => Err(e.into()),
+        }
     }
 
     /// The result a committed finish of the context `key` recorded.

@@ -52,6 +52,7 @@ fn test_smtp_config() -> XOAuth2SmtpConfig {
         user_email: "smtp@sid.example.com".into(),
         from_address: "noreply@sid.example.com".into(),
         from_name: "StructuredID".into(),
+        reply_to: String::new(),
         pool_size: 1,
     }
 }
@@ -63,6 +64,7 @@ fn test_message() -> RenderedMessage {
         body_text: Some("Hello".into()),
         priority: NotificationPriority::Transactional,
         event_type: "sid.test.v1".into(),
+        opens: None,
     }
 }
 
@@ -77,7 +79,8 @@ fn test_channel_id() {
             expires_in: 3600,
             fail: false,
         }),
-    );
+    )
+    .unwrap();
     assert_eq!(channel.channel_id(), "email");
 }
 
@@ -92,7 +95,8 @@ async fn test_deliver_no_email_not_reachable() {
             expires_in: 3600,
             fail: false,
         }),
-    );
+    )
+    .unwrap();
     let recipient = Recipient {
         profile_id: "p".into(),
         email: None,
@@ -119,7 +123,8 @@ async fn test_deliver_invalid_email() {
             expires_in: 3600,
             fail: false,
         }),
-    );
+    )
+    .unwrap();
     let recipient = Recipient {
         profile_id: "p".into(),
         email: Some("not-an-email".into()),
@@ -146,7 +151,8 @@ async fn test_deliver_token_failure_is_failed() {
             expires_in: 3600,
             fail: true,
         }),
-    );
+    )
+    .unwrap();
     let recipient = Recipient {
         profile_id: "p".into(),
         email: Some("alice@sid.example.com".into()),
@@ -173,7 +179,8 @@ async fn test_health_token_failure_unhealthy() {
             expires_in: 3600,
             fail: true,
         }),
-    );
+    )
+    .unwrap();
     let health = channel.health().await.unwrap();
     assert!(!health.healthy);
     assert!(health.message.unwrap().contains("token fetch failed"));
@@ -184,13 +191,14 @@ async fn test_health_token_failure_unhealthy() {
 #[tokio::test]
 async fn test_health_unreachable_server_after_token_ok() {
     let channel = XOAuth2SmtpChannel::new(
-        test_smtp_config(), // port 1 = unreachable
+        test_smtp_config(),
         Arc::new(StubProvider {
             token: "valid-token".into(),
             expires_in: 3600,
             fail: false,
         }),
-    );
+    )
+    .unwrap();
     let health = channel.health().await.unwrap();
     // Transport builds fine (lazy connect), but test_connection probes — should fail.
     assert!(!health.healthy);
@@ -237,7 +245,8 @@ async fn test_token_cached_on_second_call() {
         Arc::new(CountingProvider {
             count: Arc::clone(&count),
         }),
-    );
+    )
+    .unwrap();
 
     // Two calls to get_transport — token should be fetched only once.
     let _ = channel.get_transport().await.unwrap();
@@ -260,7 +269,8 @@ async fn test_expired_token_triggers_refresh() {
         Arc::new(CountingProvider {
             count: Arc::clone(&count),
         }),
-    );
+    )
+    .unwrap();
 
     // Force-populate cache with an already-expired token (expires_at = past).
     {
@@ -280,29 +290,6 @@ async fn test_expired_token_triggers_refresh() {
         1,
         "expired token must trigger exactly one refresh"
     );
-}
-
-// ── channel_from_email_config: non-XOAUTH2 returns None ─────────────────
-
-#[test]
-fn test_channel_from_email_config_non_xoauth2_none() {
-    use secrecy::SecretBox;
-    use sid_core::models::{EmailProviderConfig, SmtpAuthMethod, SmtpEncryption};
-
-    let cfg = EmailProviderConfig {
-        smtp_host: "localhost".into(),
-        smtp_port: 587,
-        from_address: "a@sid.example.com".into(),
-        from_display_name: "SID".into(),
-        reply_to: String::new(),
-        encryption: SmtpEncryption::Starttls,
-        auth_type: SmtpAuthMethod::None,
-        username: String::new(),
-        password: SecretBox::new(Box::new(String::new())),
-        xoauth2: None,
-    };
-
-    assert!(channel_from_email_config(&cfg).unwrap().is_none());
 }
 
 // ── Google service account key JSON parse error ───────────────────────────

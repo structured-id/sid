@@ -6,6 +6,7 @@
 //! commits its change, audit and completion together and answers a retry
 //! with what the first attempt recorded.
 
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -16,18 +17,25 @@ use sid_authn::operation::{CommandError, Effect, KeyedCommand, OperationError};
 use sid_authn::otp::{CodeDestination, Issuance, OtpCheck, OtpError, OtpPurpose, OtpService};
 use sid_core::Error as SidError;
 use sid_core::models::consent::{ClaimDecision, ClaimGrantChange, ClaimType as DomainClaimType};
+use sid_core::models::notification::{
+    CategoryPreference, NotificationCategory, NotificationChannel, NotificationPreferences,
+};
 use sid_core::models::profile_email::{EmailLabel, ProfileEmailId};
 use sid_core::models::profile_phone::{PhoneLabel, ProfilePhoneId};
 use sid_core::models::session::AuthLevel;
 use sid_core::models::{
-    AuditEntry, EmailSettings, MutationContext, OperationContext, PhoneSettings, ProfileEmail,
-    ProfileId, ProfilePhone, Session,
+    AuditEntry, EmailSettings, InviteId, MutationContext, OperationContext, PhoneSettings,
+    ProfileEmail, ProfileId, ProfilePhone, PushEndpointDigest, Session,
 };
+use sid_plugin::notification::WebPushSubscription;
 use sid_plugin::storage::StorageBackend;
 use sid_proto::keyed::account::account_service as keyed;
 use sid_proto::sid::v1::{self, account as v1a};
 use tracing::info;
 
+use crate::account_push::{AccountPush, SubscribeError};
+use crate::action_pages::ActionPages;
+use crate::paging::{next_page, page_limit, page_offset};
 use crate::wire::{FieldError, stored_id, to_timestamp, wire_id};
 
 /// Why an account operation was refused or failed.
@@ -63,6 +71,9 @@ pub enum AccountError {
     /// The caller's Profile has no such email.
     #[error("email {} not found", .0.0)]
     EmailNotFound(ProfileEmailId),
+    /// No such invitation was delivered to the caller's Profile.
+    #[error("invitation {0} not found")]
+    InvitationNotFound(InviteId),
     /// The caller's sign-in may not change the account's contacts now.
     #[error(transparent)]
     Authority(#[from] EnrollmentError),
@@ -75,6 +86,9 @@ pub enum AccountError {
     /// The contact changed or was removed since its code was sent.
     #[error("email {} changed since its code was sent", .0.0)]
     ContactChanged(ProfileEmailId),
+    /// This installation is not set up for what was asked.
+    #[error("{0} is not configured")]
+    NotConfigured(&'static str),
 }
 
 impl From<AccountError> for Effect<AccountError> {
@@ -123,16 +137,160 @@ fn confirmation_target(profile_id: ProfileId, email: &ProfileEmail) -> String {
     format!("contact:{profile_id}:{}:{}", email.id.0, email.email)
 }
 
+/// An invitation another installation sent to an account here, as the account
+/// is shown it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NoticedInvitation {
+    /// What names it in this installation; its inviter's own reference is
+    /// part of `open_url` only.
+    pub id: InviteId,
+    /// The inviting installation, as it names itself.
+    pub site_name: String,
+    pub application_name: Option<String>,
+    /// The address at the inviting installation that opens it.
+    pub open_url: String,
+    /// Who invites and to what, in the application's own words.
+    pub display: Option<sid_core::models::InviteDisplay>,
+    pub received_at: jiff::Timestamp,
+    pub expires_at: Option<jiff::Timestamp>,
+}
+
+/// The invitations other installations sent to the accounts here, kept by a
+/// host that takes their notices.
+#[async_trait::async_trait]
+pub trait NoticedInvitations: Send + Sync {
+    /// The newest `limit` of `holder`'s invitations that have not ended and
+    /// were not dismissed, in one total order: time, then id, newest first.
+    async fn newest(
+        &self,
+        holder: ProfileId,
+        limit: u64,
+    ) -> sid_core::Result<Vec<NoticedInvitation>>;
+
+    /// Take `id` off `holder`'s list; `false` when it was never sent to it.
+    /// One dismissed before is `true` with nothing written.
+    async fn dismiss(
+        &self,
+        holder: ProfileId,
+        id: InviteId,
+        ctx: MutationContext,
+    ) -> sid_core::Result<bool>;
+
+    /// The invitation `from` names, when it was delivered here to `holder`,
+    /// while it has not ended and the name or address it was sent to is the
+    /// holder's. One the holder dismissed stays delivered: taking it off the
+    /// list withdraws nothing.
+    async fn delivered_to(
+        &self,
+        from: &InvitingSite,
+        holder: ProfileId,
+    ) -> sid_core::Result<Option<DeliveredInvitation>>;
+}
+
+/// An invitation delivered to an account here, with what it was sent to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeliveredInvitation {
+    pub shown: NoticedInvitation,
+    pub sent_to: SentTo,
+}
+
+/// What an invitation was sent to, as the account here holds it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SentTo {
+    Username(String),
+    Email(String),
+}
+
+impl SentTo {
+    /// The claim that discloses it (OIDC Core 1.0 §5.1).
+    pub fn claim(&self) -> &'static str {
+        match self {
+            Self::Username(_) => "preferred_username",
+            Self::Email(_) => "email",
+        }
+    }
+
+    /// The name or address itself.
+    pub fn value(&self) -> &str {
+        let (Self::Username(value) | Self::Email(value)) = self;
+        value
+    }
+
+    /// Whether `disclosed`, a value of [`Self::claim`], is it: the same
+    /// mailbox, not another address that reaches the same account.
+    pub fn is(&self, disclosed: &str) -> bool {
+        use sid_authn::normalize::{LoginPrincipalType, normalize_principal};
+        match self {
+            Self::Email(mailbox) => mailbox.eq_ignore_ascii_case(disclosed),
+            Self::Username(name) => {
+                match (normalize_principal(name), normalize_principal(disclosed)) {
+                    (Ok(name), Ok(disclosed)) => {
+                        disclosed.principal_type == LoginPrincipalType::Username
+                            && name.normalized == disclosed.normalized
+                    }
+                    _ => false,
+                }
+            }
+        }
+    }
+}
+
+/// An invitation by its own reference at the site that sent it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InvitingSite {
+    pub organization: uuid::Uuid,
+    pub site: uuid::Uuid,
+    pub invitation: uuid::Uuid,
+}
+
+/// One row of the caller's list, by where it comes from.
+enum Listed {
+    Own(
+        Box<(
+            sid_core::models::ReceivedInvitation,
+            sid_core::models::Invite,
+        )>,
+    ),
+    Noticed(NoticedInvitation),
+}
+
+impl Listed {
+    /// Its place in the list: time, then id.
+    fn place(&self) -> (jiff::Timestamp, InviteId) {
+        match self {
+            Self::Own(own) => (own.0.received_at, own.0.invite_id),
+            Self::Noticed(noticed) => (noticed.received_at, noticed.id),
+        }
+    }
+}
+
+/// The labels an inviting application gave, as the wire carries them.
+pub fn display_to_proto(
+    labels: sid_core::models::InviteDisplay,
+) -> sid_proto::sid::v1::common::InviteDisplay {
+    sid_proto::sid::v1::common::InviteDisplay {
+        inviter_name: labels.inviter_name,
+        destination_name: labels.destination_name,
+    }
+}
+
 /// The self-service account of one installation.
 pub struct Account {
     storage: Arc<dyn StorageBackend>,
     /// The shared email code verifier, used with the contact-confirmation
     /// purpose.
     codes: Arc<OtpService>,
+    /// The pages received invitations open; without them none is listed.
+    pages: Option<Arc<ActionPages>>,
     /// The login requirements the installation's sign-ins follow: whether a
     /// passkey counts as a second factor decides the account's established
     /// assurance.
     login_policy: Arc<dyn sid_authn::login_policy::LoginPolicySource>,
+    /// What reaches the account's browsers; `None` where the installation
+    /// sends no Web Push.
+    push: Option<Arc<AccountPush>>,
+    /// The invitations of other installations; `None` where none are taken.
+    noticed: Option<Arc<dyn NoticedInvitations>>,
 }
 
 impl Account {
@@ -143,10 +301,38 @@ impl Account {
         Self {
             storage,
             codes,
+            pages: None,
             login_policy: Arc::new(sid_authn::login_policy::FixedLoginPolicy::of(
                 &sid_core::models::SecurityPolicy::ce_default(),
             )),
+            push: None,
+            noticed: None,
         }
+    }
+
+    /// The same account, listing the invitations of other installations
+    /// `noticed` keeps beside its own.
+    #[must_use]
+    pub fn with_noticed_invitations(
+        mut self,
+        noticed: Option<Arc<dyn NoticedInvitations>>,
+    ) -> Self {
+        self.noticed = noticed;
+        self
+    }
+
+    /// The same account, its browsers subscribing to `push`.
+    #[must_use]
+    pub fn with_push(mut self, push: Option<Arc<AccountPush>>) -> Self {
+        self.push = push;
+        self
+    }
+
+    /// The same account, its received invitations opening `pages`.
+    #[must_use]
+    pub fn with_pages(mut self, pages: Arc<ActionPages>) -> Self {
+        self.pages = Some(pages);
+        self
     }
 
     /// Read the login requirements from `source`, the host's policy, as the
@@ -433,6 +619,291 @@ impl Account {
             profile_id,
             req.site_id
         );
+        Ok(())
+    }
+
+    /// A page of the invitations delivered to `holder`, this installation's
+    /// and others', newest first. Both sources share one order, so the rows
+    /// before a page's end are among the newest of each.
+    async fn listed_invitations(
+        &self,
+        holder: ProfileId,
+        offset: u64,
+        limit: u64,
+    ) -> Result<Vec<Listed>, AccountError> {
+        let own = |listed: Vec<_>| listed.into_iter().map(|row| Listed::Own(Box::new(row)));
+        let Some(noticed) = &self.noticed else {
+            let page = self
+                .storage
+                .list_received_invitations(holder, offset, limit)
+                .await?;
+            return Ok(own(page).collect());
+        };
+        let end = offset
+            .checked_add(limit)
+            .filter(|end| i64::try_from(*end).is_ok())
+            .ok_or_else(|| AccountError::InvalidField {
+                field: "page_token",
+                reason: "past the end of any list".into(),
+            })?;
+        let mut rows: Vec<Listed> = noticed
+            .newest(holder, end)
+            .await?
+            .into_iter()
+            .map(Listed::Noticed)
+            .collect();
+        rows.extend(own(self
+            .storage
+            .list_received_invitations(holder, 0, end)
+            .await?));
+        rows.sort_by_key(|row| std::cmp::Reverse(row.place()));
+        Ok(rows
+            .into_iter()
+            .skip(usize::try_from(offset).unwrap_or(usize::MAX))
+            .take(usize::try_from(limit).unwrap_or(usize::MAX))
+            .collect())
+    }
+
+    /// The invitations delivered to the caller that it can still accept,
+    /// newest first. One whose page no longer receives it is left out of its
+    /// page of the listing.
+    pub async fn received_invitations(
+        &self,
+        caller: &Caller,
+        req: v1a::ListReceivedInvitationsRequest,
+    ) -> Result<v1a::ListReceivedInvitationsResponse, AccountError> {
+        let offset = page_offset(&req.page_token)?;
+        let limit = page_limit(req.page_size);
+        let page = self
+            .listed_invitations(caller.profile_id, offset, limit)
+            .await?;
+        let next_page_token = next_page(offset, limit, page.len());
+        if page.is_empty() {
+            return Ok(v1a::ListReceivedInvitationsResponse::default());
+        }
+        let site_name = self
+            .storage
+            .web_settings()
+            .await?
+            .and_then(|settings| settings.site_name)
+            .unwrap_or_default();
+        let mut names: HashMap<_, String> = HashMap::new();
+        let mut invitations = Vec::with_capacity(page.len());
+        for row in page {
+            let (received, invite) = match row {
+                Listed::Own(own) => *own,
+                Listed::Noticed(noticed) => {
+                    invitations.push(v1a::ReceivedInvitation {
+                        invite_id: Some(noticed.id.into()),
+                        site_name: noticed.site_name,
+                        application_name: noticed.application_name.unwrap_or_default(),
+                        open_url: noticed.open_url,
+                        received_at: Some(to_timestamp(noticed.received_at)),
+                        expires_at: noticed.expires_at.map(to_timestamp),
+                        display: noticed.display.map(display_to_proto),
+                    });
+                    continue;
+                }
+            };
+            let link = match &self.pages {
+                Some(pages) => pages.invite_link(&invite).await?,
+                None => None,
+            };
+            let Some(link) = link else { continue };
+            let application_name = match invite.page.as_ref().and_then(|page| page.application()) {
+                None => String::new(),
+                Some(id) => match names.entry(id) {
+                    Entry::Occupied(known) => known.get().clone(),
+                    Entry::Vacant(unread) => {
+                        let application = self.storage.get_application(id).await?;
+                        unread
+                            .insert(application.map(|a| a.name).unwrap_or_default())
+                            .clone()
+                    }
+                },
+            };
+            invitations.push(v1a::ReceivedInvitation {
+                invite_id: Some(invite.id.into()),
+                site_name: site_name.clone(),
+                application_name,
+                open_url: link.into(),
+                received_at: Some(to_timestamp(received.received_at)),
+                expires_at: invite.expires_at.map(to_timestamp),
+                display: invite.display.map(display_to_proto),
+            });
+        }
+        Ok(v1a::ListReceivedInvitationsResponse {
+            invitations,
+            next_page_token,
+        })
+    }
+
+    /// Take one invitation off the caller's list; the invitation itself
+    /// stays as it is at its inviter.
+    pub async fn dismiss_received_invitation(
+        &self,
+        caller: &Caller,
+        req: v1a::DismissReceivedInvitationRequest,
+    ) -> Result<(), AccountError> {
+        let id: InviteId = wire_id(req.invite_id.as_ref(), "invite_id")?;
+        let ctx = || own_ctx(caller.profile_id, "invite.dismissed", id.to_string());
+        if self
+            .storage
+            .dismiss_received_invitation(caller.profile_id, id, ctx())
+            .await?
+        {
+            return Ok(());
+        }
+        if let Some(noticed) = &self.noticed
+            && noticed.dismiss(caller.profile_id, id, ctx()).await?
+        {
+            return Ok(());
+        }
+        Err(AccountError::InvitationNotFound(id))
+    }
+
+    // ── Notifications ──
+
+    /// The caller's notification preferences in force.
+    pub async fn notification_preferences(
+        &self,
+        caller: &Caller,
+    ) -> Result<v1a::NotificationPreferences, AccountError> {
+        let stored = self
+            .storage
+            .get_notification_preferences(caller.profile_id)
+            .await?;
+        Ok(preferences_to_proto(&NotificationPreferences::in_force(
+            caller.profile_id,
+            stored,
+        )))
+    }
+
+    /// Replace the caller's choice for each category the request names; the
+    /// others stay as they are. A retry of a completed change answers as it
+    /// did.
+    pub async fn update_notification_preferences(
+        &self,
+        caller: &Caller,
+        operation: OperationContext,
+        req: v1a::UpdateNotificationPreferencesRequest,
+    ) -> Result<v1a::NotificationPreferences, AccountError> {
+        let chosen = chosen_categories(&req.categories)?;
+        let profile_id = caller.profile_id;
+        let command = KeyedCommand::by_profile::<keyed::UpdateNotificationPreferences>(
+            profile_id, operation, &req,
+        );
+        command
+            .execute(&*self.storage, || async {
+                // Another change saved meanwhile is read again and kept: each
+                // round that saves nothing is one some other change saved in.
+                loop {
+                    let stored = self
+                        .storage
+                        .get_notification_preferences(profile_id)
+                        .await?;
+                    let mut preferences =
+                        NotificationPreferences::in_force(profile_id, stored.clone());
+                    for category in &chosen {
+                        preferences.choose(category.clone());
+                    }
+                    preferences.updated_at = jiff::Timestamp::now();
+                    let view = preferences_to_proto(&preferences);
+                    let ctx = own_ctx(
+                        profile_id,
+                        "notifications.preferences_changed",
+                        profile_id.to_string(),
+                    )
+                    .with_operation(command.completion(view.encode_to_vec()));
+                    if self
+                        .storage
+                        .save_notification_preferences(&preferences, stored.as_ref(), ctx)
+                        .await?
+                    {
+                        return Ok(view);
+                    }
+                }
+            })
+            .await
+            .map_err(CommandError::refusal)
+    }
+
+    /// Whether the installation sends Web Push, and whether the caller's
+    /// notifications reach the browser asking.
+    pub async fn push_status(
+        &self,
+        caller: &Caller,
+        req: v1a::GetPushStatusRequest,
+    ) -> Result<v1a::PushStatus, AccountError> {
+        let Some(push) = &self.push else {
+            return Ok(v1a::PushStatus::default());
+        };
+        let subscribed = !req.endpoint.is_empty() && {
+            let endpoint = PushEndpointDigest::of(&req.endpoint);
+            self.storage
+                .list_push_subscriptions(caller.profile_id)
+                .await?
+                .iter()
+                .any(|held| held.endpoint == endpoint)
+        };
+        Ok(v1a::PushStatus {
+            application_server_key: push.application_server_key().to_vec(),
+            subscribed,
+        })
+    }
+
+    /// Have the caller's notifications reach the browser asking.
+    pub async fn set_push_subscription(
+        &self,
+        caller: &Caller,
+        req: v1a::SetPushSubscriptionRequest,
+    ) -> Result<(), AccountError> {
+        let given = req
+            .subscription
+            .ok_or(AccountError::MissingField("subscription"))?;
+        let push = self
+            .push
+            .as_ref()
+            .ok_or(AccountError::NotConfigured("web_push"))?;
+        let session = sid_core::models::SessionId::parse(&caller.session_id)
+            .map_err(|_| EnrollmentError::SessionInvalid)?;
+        let subscription = WebPushSubscription {
+            endpoint: given.endpoint,
+            p256dh: given.p256dh,
+            auth: given.auth,
+        };
+        push.subscribe(caller.profile_id, session, &subscription)
+            .await
+            .map_err(|e| match e {
+                SubscribeError::Unusable(e) => AccountError::InvalidField {
+                    field: "subscription",
+                    reason: e.to_string(),
+                },
+                SubscribeError::SessionEnded => EnrollmentError::SessionInvalid.into(),
+                SubscribeError::Sealing(e) => internal("seal a push subscription", e),
+                SubscribeError::Store(e) => e.into(),
+            })
+    }
+
+    /// Send the browser the request names nothing more.
+    pub async fn remove_push_subscription(
+        &self,
+        caller: &Caller,
+        req: v1a::RemovePushSubscriptionRequest,
+    ) -> Result<(), AccountError> {
+        if req.endpoint.is_empty() {
+            return Err(AccountError::MissingField("endpoint"));
+        }
+        let endpoint = PushEndpointDigest::of(&req.endpoint);
+        let ctx = own_ctx(
+            caller.profile_id,
+            "push.unsubscribed",
+            caller.session_id.clone(),
+        );
+        // One the caller does not hold is as good as removed.
+        self.storage
+            .remove_push_subscription(caller.profile_id, endpoint, ctx)
+            .await?;
         Ok(())
     }
 
@@ -958,6 +1429,63 @@ impl Account {
                 .collect::<Result<_, _>>()?,
         })
     }
+}
+
+fn preferences_to_proto(preferences: &NotificationPreferences) -> v1a::NotificationPreferences {
+    v1a::NotificationPreferences {
+        categories: preferences
+            .categories
+            .iter()
+            .map(|chosen| v1a::NotificationCategoryPreference {
+                category: chosen.category.as_str().to_owned(),
+                enabled: chosen.enabled || chosen.category.is_mandatory(),
+                channels: chosen
+                    .channels
+                    .iter()
+                    .map(|channel| channel.as_str().to_owned())
+                    .collect(),
+                mandatory: chosen.category.is_mandatory(),
+            })
+            .collect(),
+    }
+}
+
+/// The choices a request makes, each category named once. A mandatory one
+/// stays on and keeps a channel, whatever the request says of it.
+fn chosen_categories(
+    given: &[v1a::NotificationCategoryPreference],
+) -> Result<Vec<CategoryPreference>, AccountError> {
+    let refused = |reason: String| AccountError::InvalidField {
+        field: "categories",
+        reason,
+    };
+    let mut chosen: Vec<CategoryPreference> = Vec::with_capacity(given.len());
+    for one in given {
+        let category = NotificationCategory::parse(&one.category)
+            .ok_or_else(|| refused(format!("no category {:?}", one.category)))?;
+        if chosen.iter().any(|c| c.category == category) {
+            return Err(refused(format!("{category} is named twice")));
+        }
+        let mut channels = Vec::with_capacity(one.channels.len());
+        for name in &one.channels {
+            // A webhook is an installation's, never an account's.
+            let channel = NotificationChannel::parse(name)
+                .filter(|channel| *channel != NotificationChannel::Webhook)
+                .ok_or_else(|| refused(format!("no channel {name:?}")))?;
+            if !channels.contains(&channel) {
+                channels.push(channel);
+            }
+        }
+        if category.is_mandatory() && channels.is_empty() {
+            return Err(refused(format!("{category} needs a channel")));
+        }
+        chosen.push(CategoryPreference {
+            enabled: one.enabled || category.is_mandatory(),
+            category,
+            channels,
+        });
+    }
+    Ok(chosen)
 }
 
 fn consent_status(active: bool) -> i32 {

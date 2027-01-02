@@ -14,6 +14,53 @@ fn test_snapshot_metadata_version() {
     assert_eq!(snapshot.metadata.snapshot_id.get_version_num(), 7);
 }
 
+// A subscription whose session ends between the import of the two: one that
+// ran out leaves the browser subscribed, naming no session; one signed out
+// keeps the browser out.
+// Bug prevented: an import that finishes without a subscription its
+// installation held, or that notifies a browser already signed out.
+#[cfg(feature = "storage-sqlite")]
+#[tokio::test]
+async fn test_a_session_ending_meanwhile_decides_its_subscription() {
+    use sid_core::models::{AuditEntry, Profile, PushEndpointDigest, PushSubscription};
+    use sid_plugin::storage::StorageBackend;
+    let target = crate::sqlite::SqliteBackend::new_in_memory().await.unwrap();
+    let ctx = || AuditEntry::system("test", "push").into();
+    let profile = Profile::new(Some("subscribed"));
+    target.create_profile(&profile, ctx()).await.unwrap();
+    let hour = jiff::SignedDuration::from_hours(1);
+    let set_by = |expires| Session::new(profile.id, None, Timestamp::now() + expires);
+    let (live, ran_out, signed_out) = (set_by(hour), set_by(-hour), set_by(hour));
+    for session in [&live, &ran_out] {
+        target.create_session(session, ctx()).await.unwrap();
+    }
+    let mut kept = Vec::new();
+    for session in [&live, &ran_out, &signed_out] {
+        let subscription = PushSubscription {
+            endpoint: PushEndpointDigest::of(&session.id.to_string()),
+            profile_id: profile.id,
+            session_id: Some(session.id),
+            sealed: vec![1],
+            set_at: Timestamp::now(),
+        };
+        kept.push(
+            import::restore_push_subscription(&target, &subscription, ctx)
+                .await
+                .unwrap(),
+        );
+    }
+    assert_eq!(kept, [true, true, false]);
+    let held = target.list_push_subscriptions(profile.id).await.unwrap();
+    let named = |session: &Session| {
+        let endpoint = PushEndpointDigest::of(&session.id.to_string());
+        let held = held.iter().find(|s| s.endpoint == endpoint);
+        held.map(|s| s.session_id)
+    };
+    assert_eq!(named(&live), Some(Some(live.id)));
+    assert_eq!(named(&ran_out), Some(None));
+    assert_eq!(named(&signed_out), None);
+}
+
 // A snapshot written by this build is read back; one of an earlier format,
 // whose contents this format does not have (the issuer registry), is
 // refused by its version, not by a missing field deep in its body.

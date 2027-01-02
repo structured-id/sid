@@ -1,0 +1,19 @@
+# Mail through Microsoft 365 as a registered application. Used together with
+# docker-compose.embedded.yml, beside which mail-client-secret.txt is read.
+services:
+  sid:
+    environment:
+      SID_SMTP_PROVIDER: microsoft365
+      SID_SMTP_AUTH: client-credentials
+      # The mailbox to send from.
+      SID_SMTP_USERNAME: noreply@example.com
+      SID_SMTP_TENANT_ID: 00000000-0000-0000-0000-000000000000
+      SID_SMTP_CLIENT_ID: 00000000-0000-0000-0000-000000000000
+      SID_SMTP_CLIENT_SECRET_FILE: /run/secrets/mail-client-secret
+      SID_SMTP_FROM_NAME: Example App
+    secrets:
+      - mail-client-secret
+
+secrets:
+  mail-client-secret:
+    file: ./mail-client-secret.txt

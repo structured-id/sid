@@ -79,6 +79,7 @@ fn requested(claims: Vec<RequestedClaim>) -> DisclosureRequest {
         not_after: now() + 300,
         claims,
         held_disclosure: None,
+        invitation: None,
     }
 }
 
@@ -124,6 +125,32 @@ fn a_site_request_for_its_entry_verifies() {
     let empty = requested(Vec::new());
     let verified = verify(&signed_by(&empty.payload(), SITE_KEY), &ENTRY).unwrap();
     assert!(verified.claims.is_empty());
+}
+
+// The digest a statement made for one sign-in names the request by is the
+// same for the site that signed it and for an issuer that read it out of an
+// authorization request, which writes the envelope out anew; another request
+// has another one. Bug prevented: a confirmation of the issuer refused
+// because the envelope's members came back in another order.
+#[test]
+fn a_request_keeps_its_digest_through_an_authorization_request() {
+    let request = requested(vec![claim("given_name", ClaimLevel::Required)]);
+    let mut envelope: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_slice(&signed_by(&request.payload(), SITE_KEY)).unwrap();
+    // Spelled otherwise than it was signed: the members in reverse.
+    let members: Vec<String> = std::mem::take(&mut envelope)
+        .into_iter()
+        .rev()
+        .map(|(name, value)| format!("{}:{value}", serde_json::json!(name)))
+        .collect();
+    let parameter = format!(
+        r#"{{"id_token":{{"presentation":{{"{REQUEST_MEMBER}":{{ {} }}}}}}}}"#,
+        members.join(" , ")
+    );
+    let received = carried(&parameter, "presentation").unwrap().unwrap();
+    let read = verify(&received, &ENTRY).unwrap();
+    assert_eq!(read.digest(), request.digest());
+    assert_ne!(requested(Vec::new()).digest(), request.digest());
 }
 
 // The statement belongs to one entry: any of its parameters replaced in the
@@ -249,6 +276,43 @@ fn a_request_has_one_spelling() {
         DisclosureRequest::read(&serde_json::to_vec(&extra).unwrap()),
         Err(DisclosureRequestError::Statement(_))
     ));
+}
+
+// The invitation a visitor arrived with is signed into the request and read
+// back; an entry without one writes no member, and one that is not a
+// canonical identifier is refused. Bug prevented: a browser adding,
+// replacing or dropping the invitation between the site and the issuer.
+#[test]
+fn the_invitation_is_signed_with_the_entry() {
+    let invited = DisclosureRequest {
+        invitation: Some(Uuid::from_u128(9)),
+        ..requested(Vec::new())
+    };
+    let jws = signed_by(&invited.payload(), SITE_KEY);
+    assert_eq!(
+        verify(&jws, &ENTRY).unwrap().invitation,
+        Some(Uuid::from_u128(9))
+    );
+
+    let plain: serde_json::Value =
+        serde_json::from_slice(&requested(Vec::new()).payload()).unwrap();
+    assert!(plain.get("invitation").is_none());
+
+    let mut envelope: serde_json::Value = serde_json::from_slice(&jws).unwrap();
+    envelope["payload"] = json!(URL_SAFE_NO_PAD.encode(serde_json::to_vec(&plain).unwrap()));
+    assert!(matches!(
+        verify(&serde_json::to_vec(&envelope).unwrap(), &ENTRY),
+        Err(DisclosureRequestError::Envelope(_))
+    ));
+
+    for malformed in [json!(null), json!("9"), json!(9)] {
+        let mut changed = plain.clone();
+        changed["invitation"] = malformed;
+        assert!(matches!(
+            DisclosureRequest::read(&serde_json::to_vec(&changed).unwrap()),
+            Err(DisclosureRequestError::Statement(_))
+        ));
+    }
 }
 
 // A value required with its verification is signed and read back as one

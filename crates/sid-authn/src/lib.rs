@@ -38,6 +38,7 @@ pub mod connector_auth;
 pub mod credential_enrollment;
 pub mod data_export;
 pub mod dcr;
+pub mod delegated_auth;
 pub mod device_auth;
 pub mod device_key_proof;
 pub mod dpop;
@@ -63,6 +64,7 @@ pub mod migration;
 #[cfg(feature = "keyed")]
 pub mod native_session;
 pub mod normalize;
+pub mod noticed_invitation;
 pub mod oauth2;
 pub mod opaque;
 pub mod opaque_zkpp;
@@ -78,6 +80,7 @@ pub mod password_sign_in;
 pub mod principal_contest;
 #[cfg(feature = "oidc-provider")]
 pub mod provider;
+pub mod push;
 pub(crate) mod recovery;
 #[cfg(feature = "oidc-provider")]
 pub mod registered_client;

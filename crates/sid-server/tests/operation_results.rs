@@ -956,6 +956,7 @@ async fn secret_authenticates(svc: &TestServices, client_id: &str, secret: &str)
         name: indicator.clone(),
         system: None,
         operated_by_organization: false,
+        pages: None,
         revision: 0,
         created_at: now,
         updated_at: now,
@@ -1458,11 +1459,13 @@ async fn test_email_settings_retry_keeps_a_later_change() {
         svc.storage.clone(),
         svc.jwt.shared_verifier(),
         svc.revocation_cache.clone(),
-        common::test_key_manager(),
+        common::test_mail_settings(svc.storage.clone()),
+        common::test_federation_site(svc.storage.clone()),
         common::test_web_settings(svc.storage.clone()),
     );
     let token = issue_admin_token(&svc.jwt, ProfileId::generate());
     let settings = |host: &str| EmailSettings {
+        provider: sid_proto::sid::v1::admin::EmailProvider::Custom as i32,
         smtp_host: host.into(),
         smtp_port: 587,
         from_address: "noreply@sid.example.com".into(),
@@ -1492,7 +1495,8 @@ async fn test_email_settings_retry_keeps_a_later_change() {
             .await
             .unwrap()
             .unwrap()
-            .smtp_host,
+            .server
+            .host(),
         "b.sid.example.com",
         "the retry wrote the first configuration over the later one"
     );

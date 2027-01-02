@@ -198,6 +198,18 @@ impl Passkeys {
             .ok_or(SignInError::PasskeysNotConfigured)
     }
 
+    /// The refusal of an operation that ends in a ceremony at `page`, the
+    /// origin of the browser page that asks for it, where none may run: made
+    /// before anything is asked of the user. `None` is a caller that is no
+    /// browser page, whose ceremony runs wherever it takes it.
+    pub fn admit_page(&self, page: Option<&str>) -> Result<(), SignInError> {
+        let relying_party = self.relying_party()?;
+        if page.is_none_or(|origin| relying_party.admits_origin(origin)) {
+            return Ok(());
+        }
+        Err(SignInError::PasskeysNotConfigured)
+    }
+
     /// Start the first passkey of the registration whose context is
     /// `context`, for the account it will commit under `user_handle`, shown
     /// to the registrant as `name`. The account has no passkeys yet.

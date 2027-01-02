@@ -6,6 +6,7 @@
 
 use std::sync::Arc;
 
+use sid::account::{DeliveredInvitation, SentTo};
 use sid::oauth::consent::{ConsentReview, FlowView, Submission, SubmittedDecision};
 use sid_authn::registered_client::{claim_request_to_wire, level_to_wire};
 use sid_core::models::binding_disclosure::{FieldInclusion as Inclusion, FieldOpening as Opening};
@@ -17,7 +18,7 @@ use sid_proto::sid::v1::authn::auth_flow_service_server::AuthFlowService;
 use sid_proto::sid::v1::authn::{
     AuthorizationStep, ClaimSharing, ConsentClaim, ConsentDecision, ConsentDetails, FieldInclusion,
     FieldOpening, FlowState, GetConsentRequest, GetFlowStateRequest, HeldPresentation,
-    SubmitConsentRequest,
+    InvitationLink, SubmitConsentRequest, invitation_link::Destination,
 };
 use sid_proto::sid::v1::ids::AuthorizationOperationId as WireOperationId;
 use tonic::{Request, Response, Status};
@@ -218,6 +219,20 @@ fn details(review: ConsentReview) -> ConsentDetails {
             seconds: review.operation.expires_at.as_second(),
             nanos: review.operation.expires_at.subsec_nanosecond(),
         }),
+        invitation: review.invitation.map(|asked| wire_invitation(*asked)),
+    }
+}
+
+fn wire_invitation(invitation: DeliveredInvitation) -> InvitationLink {
+    let shown = invitation.shown;
+    InvitationLink {
+        site_name: shown.site_name,
+        application_name: shown.application_name.unwrap_or_default(),
+        display: shown.display.map(sid::account::display_to_proto),
+        destination: Some(match invitation.sent_to {
+            SentTo::Email(email) => Destination::Email(email),
+            SentTo::Username(username) => Destination::Username(username),
+        }),
     }
 }
 
@@ -292,6 +307,7 @@ fn submitted(request: &SubmitConsentRequest) -> Result<SubmittedDecision, Status
                 choices,
                 presented,
                 attested,
+                link_invitation: request.link_invitation,
             })
         }
         Ok(ConsentDecision::Unspecified) => Ok(SubmittedDecision::Present {

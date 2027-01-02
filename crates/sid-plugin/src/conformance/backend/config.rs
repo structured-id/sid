@@ -97,45 +97,83 @@ pub async fn test_flow_configs(backend: &dyn StorageBackend) {
 }
 
 /// The email provider is one configuration of the installation: a second
-/// write replaces it. A backend that does not store it refuses the write
-/// and keeps nothing, never answering success for a write it dropped.
+/// write replaces the whole of it. Every provider and sign-in reads back as
+/// written, its credentials as the caller sealed them.
 pub async fn test_email_provider_config(backend: &dyn StorageBackend) {
-    use secrecy::SecretBox;
-    use sid_core::models::{EmailProviderConfig, SmtpAuthMethod, SmtpEncryption};
-
-    let config = |host: &str| EmailProviderConfig {
-        smtp_host: host.into(),
-        smtp_port: 587,
-        from_address: "noreply@sid.example.com".into(),
-        from_display_name: "SID".into(),
-        reply_to: String::new(),
-        encryption: SmtpEncryption::Starttls,
-        auth_type: SmtpAuthMethod::None,
-        username: String::new(),
-        password: SecretBox::new(Box::new(String::new())),
-        xoauth2: None,
+    use sid_core::models::{
+        MailServer, SealedEmailProvider, SealedXOAuth2, SmtpAuthMethod, SmtpEncryption,
+        XOAuth2Provider,
     };
 
-    match backend
-        .upsert_email_provider_config(&config("smtp1.sid.example.com"), test_audit())
-        .await
-    {
-        Ok(()) => {
-            let stored = backend.get_email_provider_config().await.unwrap().unwrap();
-            assert_eq!(stored.smtp_host, "smtp1.sid.example.com");
-            backend
-                .upsert_email_provider_config(&config("smtp2.sid.example.com"), test_audit())
-                .await
-                .unwrap();
-            let stored = backend.get_email_provider_config().await.unwrap().unwrap();
-            assert_eq!(stored.smtp_host, "smtp2.sid.example.com");
-            assert_eq!(stored.encryption, SmtpEncryption::Starttls);
-        }
-        Err(_) => {
-            assert!(
-                backend.get_email_provider_config().await.unwrap().is_none(),
-                "a refused write left a configuration behind"
-            );
-        }
+    let password = |server| SealedEmailProvider {
+        server,
+        from_address: String::new(),
+        from_display_name: "SID".into(),
+        reply_to: "help@sid.example.com".into(),
+        auth_type: SmtpAuthMethod::UsernamePassword,
+        username: "mail@sid.example.com".into(),
+        sealed_password: "sealed-password".into(),
+        xoauth2: None,
+    };
+    let tokens = |server, xoauth2| SealedEmailProvider {
+        from_address: "noreply@sid.example.com".into(),
+        reply_to: String::new(),
+        auth_type: SmtpAuthMethod::XOAuth2,
+        sealed_password: String::new(),
+        xoauth2: Some(xoauth2),
+        ..password(server)
+    };
+    let microsoft = || SealedXOAuth2 {
+        provider: XOAuth2Provider::M365,
+        tenant_id: Some("tenant".into()),
+        client_id: "client".into(),
+        sealed_client_secret: "sealed-secret".into(),
+        sealed_service_account_key: None,
+        token_endpoint: None,
+    };
+    for written in [
+        password(MailServer::Google),
+        tokens(
+            MailServer::Google,
+            SealedXOAuth2 {
+                provider: XOAuth2Provider::Google,
+                tenant_id: None,
+                client_id: String::new(),
+                sealed_client_secret: String::new(),
+                sealed_service_account_key: Some("sealed-key".into()),
+                token_endpoint: None,
+            },
+        ),
+        password(MailServer::GoogleRelay),
+        tokens(MailServer::Microsoft365, microsoft()),
+        tokens(
+            MailServer::Custom {
+                host: "smtp1.sid.example.com".into(),
+                port: 465,
+                encryption: SmtpEncryption::SslTls,
+            },
+            SealedXOAuth2 {
+                token_endpoint: Some("https://login.sid.example.com/token".into()),
+                ..microsoft()
+            },
+        ),
+        // Nothing of the former account is left behind.
+        SealedEmailProvider {
+            auth_type: SmtpAuthMethod::None,
+            username: String::new(),
+            sealed_password: String::new(),
+            ..password(MailServer::Custom {
+                host: "smtp2.sid.example.com".into(),
+                port: 25,
+                encryption: SmtpEncryption::None,
+            })
+        },
+    ] {
+        backend
+            .upsert_email_provider_config(&written.clone().into_config(), test_audit())
+            .await
+            .unwrap();
+        let stored = backend.get_email_provider_config().await.unwrap().unwrap();
+        assert_eq!(SealedEmailProvider::of(&stored), written);
     }
 }

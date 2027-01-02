@@ -2213,6 +2213,7 @@ async fn applications_resources_and_access_survive_migration() {
         name: name.into(),
         system: None,
         operated_by_organization: false,
+        pages: None,
         revision: 0,
         created_at: now,
         updated_at: now,
@@ -2425,6 +2426,7 @@ async fn a_snapshot_with_mappings_that_break_field_ownership_is_refused() {
         name: "Web".into(),
         system: None,
         operated_by_organization: false,
+        pages: None,
         revision: 0,
         created_at: now,
         updated_at: now,
@@ -3038,6 +3040,71 @@ async fn dependents_listed_first_restore_after_their_references() {
             .and_then(|g| g.parent_group_id),
         Some(parent.id)
     );
+}
+
+/// A browser stays subscribed across a restore, whether the session that set
+/// it still lives or ran out, also when the import is repeated. Signing out
+/// of the restored session ends its own subscription there and no other.
+/// Bug prevented: a browser signed out after a migration still receiving the
+/// user's notifications, and one whose session ran out losing them.
+#[tokio::test]
+async fn a_restored_push_subscription_follows_its_session() {
+    use sid_core::models::{
+        PushEndpointDigest, PushSubscription, RevocationReason, Session, SessionEnd,
+    };
+    use sid_plugin::GrantStore;
+    let source = installation(&sid_core::models::Organization::implicit_community()).await;
+    let ctx = || -> MutationContext { AuditEntry::system("test", "push").into() };
+    let profile = Profile::new(Some("subscribed"));
+    source.create_profile(&profile, ctx()).await.unwrap();
+    let expires = jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1);
+    let mut set = Vec::new();
+    for browser in ["live", "other", "expired", "expired, still stored"] {
+        let session = Session::new(profile.id, None, expires);
+        source.create_session(&session, ctx()).await.unwrap();
+        let subscription = PushSubscription {
+            endpoint: PushEndpointDigest::of(browser),
+            profile_id: profile.id,
+            session_id: Some(session.id),
+            sealed: browser.into(),
+            set_at: now_in(jiff::Unit::Microsecond),
+        };
+        let kept = source.set_push_subscription(&subscription, ctx()).await;
+        assert!(kept.unwrap());
+        set.push(subscription);
+    }
+    let [live, other, expired, stored] = &set[..] else {
+        unreachable!()
+    };
+    let end = SessionEnd::new(RevocationReason::Expired, "system");
+    source
+        .delete_session(expired.session_id.unwrap(), &end, ctx())
+        .await
+        .unwrap();
+
+    let mut snapshot = export(&source).await.unwrap();
+    for session in &mut snapshot.sessions {
+        if Some(session.id) == stored.session_id {
+            session.expires_at = session.created_at;
+        }
+    }
+    let target = uninitialized().await;
+    import(&target, &snapshot).await.unwrap();
+    import(&target, &snapshot).await.unwrap();
+    let held = async || {
+        let held = target.list_push_subscriptions(profile.id).await.unwrap();
+        let held = held.into_iter().map(|s| s.endpoint);
+        held.collect::<std::collections::BTreeSet<_>>()
+    };
+    assert_eq!(held().await, set.iter().map(|s| s.endpoint).collect());
+
+    let end = SessionEnd::new(RevocationReason::UserRequested, "user");
+    target
+        .delete_session(live.session_id.unwrap(), &end, ctx())
+        .await
+        .unwrap();
+    let left = [other.endpoint, expired.endpoint, stored.endpoint];
+    assert_eq!(held().await, left.into());
 }
 
 /// An installation claimed at the source restores with the account its

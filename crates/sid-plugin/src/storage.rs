@@ -937,6 +937,10 @@ pub trait StorageBackend:
         kind: sid_core::models::SystemIntegration,
     ) -> Result<Option<sid_core::models::Application>>;
 
+    /// The pages of every application that registers any, those of a disabled
+    /// client left out. Each replica reads them about once a second.
+    async fn active_application_pages(&self) -> Result<Vec<sid_core::models::ApplicationPages>>;
+
     /// Applications of a project, oldest first.
     async fn list_applications_by_project(
         &self,
@@ -2715,6 +2719,54 @@ pub trait StorageBackend:
     /// reactivated by a repeated create.
     async fn create_invites(&self, invites: &[Invite], ctx: MutationContext) -> Result<()>;
 
+    /// Store a new invite as [`Self::create_invites`] does, together with the
+    /// data its application attached for itself, in one commit. No other
+    /// method but [`Self::accepted_invitation`] and the transfer reads it.
+    async fn create_invite_with_payload(
+        &self,
+        invite: &Invite,
+        payload: &sid_core::models::ApplicationPayload,
+        ctx: MutationContext,
+    ) -> Result<()>;
+
+    /// What is recorded of invite `id` for `profile`.
+    async fn invitation_standing(
+        &self,
+        profile: ProfileId,
+        id: InviteId,
+    ) -> Result<sid_core::models::InvitationStanding>;
+
+    /// The acceptance of invite `id` by `profile`, with the data attached to
+    /// the invite, while [`Invite::admits_acceptance`] still gives it back
+    /// under this store's retention of operation results.
+    /// [`GrantStore::redeem_auth_code`] records it, under the same rule.
+    async fn accepted_invitation(
+        &self,
+        profile: ProfileId,
+        id: InviteId,
+    ) -> Result<
+        Option<(
+            sid_core::models::AcceptedInvitation,
+            Option<sid_core::models::ApplicationPayload>,
+        )>,
+    >;
+
+    /// Every acceptance and all attached data, for a transfer.
+    async fn export_invitation_results(&self) -> Result<sid_core::models::InvitationResults>;
+
+    /// Store an exported acceptance as it was recorded; one stored before is
+    /// `false` with nothing written.
+    async fn import_accepted_invitation(
+        &self,
+        accepted: &sid_core::models::AcceptedInvitation,
+        ctx: MutationContext,
+    ) -> Result<bool>;
+
+    /// Drop the acceptances and the attached data of ended invites that
+    /// nothing gives back any more under this store's retention of operation
+    /// results; returns how many invites were cleared of data.
+    async fn purge_invitation_results(&self, now: jiff::Timestamp) -> Result<u64>;
+
     /// Get an invite by ID.
     async fn get_invite(&self, id: InviteId) -> Result<Option<Invite>>;
 
@@ -2755,16 +2807,55 @@ pub trait StorageBackend:
         ctx: MutationContext,
     ) -> Result<bool>;
 
-    /// Atomically increment invite use_count. Returns updated invite if successful
-    /// (use_count < max_uses and active and not expired). Returns None if invite
-    /// cannot be used — prevents TOCTOU race.
-    /// SQL: `UPDATE invites SET use_count = use_count + 1 WHERE id = ? AND active = true
-    ///        AND (max_uses = 0 OR use_count < max_uses) AND (expires_at IS NULL OR expires_at > NOW())
-    ///        RETURNING *`
-    async fn try_use_invite(&self, id: InviteId, ctx: MutationContext) -> Result<Option<Invite>>;
-
     /// Revoke an invite (set active = false).
     async fn revoke_invite(&self, id: InviteId, ctx: MutationContext) -> Result<()>;
+
+    /// Keep `receiver` as the only installation the notice of invite `id`
+    /// is handed to, unless one is kept already: the first stays, with nothing
+    /// written. Returns the one kept; `None` when there is no such invite.
+    async fn keep_invite_receiver(
+        &self,
+        id: InviteId,
+        receiver: sid_core::models::InviteReceiver,
+        ctx: MutationContext,
+    ) -> Result<Option<sid_core::models::InviteReceiver>>;
+
+    /// Record an invite as delivered to a Profile. One recorded before,
+    /// dismissed or not, is `false` with nothing written.
+    async fn receive_invitation(
+        &self,
+        received: &sid_core::models::ReceivedInvitation,
+        ctx: MutationContext,
+    ) -> Result<bool>;
+
+    /// The invites delivered to `profile` that can still be used and were not
+    /// dismissed, each with its invite, newest delivery first in one total
+    /// order (time, then invite id), a page of `limit` from `offset`.
+    async fn list_received_invitations(
+        &self,
+        profile: ProfileId,
+        offset: u64,
+        limit: u64,
+    ) -> Result<Vec<(sid_core::models::ReceivedInvitation, Invite)>>;
+
+    /// Take invite `id` off `profile`'s list; `false` when it was never
+    /// delivered to it. One dismissed before is `true` with nothing written.
+    async fn dismiss_received_invitation(
+        &self,
+        profile: ProfileId,
+        id: InviteId,
+        ctx: MutationContext,
+    ) -> Result<bool>;
+
+    /// Every delivery recorded, dismissed ones included, for a transfer;
+    /// [`Self::receive_invitation`] stores each as it was.
+    async fn export_received_invitations(
+        &self,
+    ) -> Result<Vec<sid_core::models::ReceivedInvitation>>;
+
+    /// Drop the deliveries of invites that can no longer be used; returns
+    /// how many.
+    async fn purge_ended_received_invitations(&self) -> Result<u64>;
 
     // === REGISTRATION SOURCE OPERATIONS ===
 
@@ -2826,12 +2917,48 @@ pub trait StorageBackend:
         profile_id: ProfileId,
     ) -> Result<Option<sid_core::models::notification::NotificationPreferences>>;
 
-    /// Save notification preferences for a profile (upsert).
+    /// Save the notification preferences of a profile in place of `replaced`,
+    /// as they were read (`None`: none were stored). `false`, with nothing
+    /// written, where others are stored by now: the caller reads them and
+    /// makes its change to those.
     async fn save_notification_preferences(
         &self,
         preferences: &sid_core::models::notification::NotificationPreferences,
+        replaced: Option<&sid_core::models::notification::NotificationPreferences>,
         ctx: MutationContext,
-    ) -> Result<()>;
+    ) -> Result<bool>;
+
+    // === PUSH SUBSCRIPTIONS ===
+    //
+    // Ending a session for a reason that `ends_notifications` drops the
+    // subscriptions it set, in the transaction that ends it; ending all of a
+    // profile's sessions so drops every subscription of the profile.
+
+    /// Keep `subscription`, replacing the one of its endpoint, whoever's it
+    /// was, and dropping the profile's oldest beyond
+    /// `MAX_PUSH_SUBSCRIPTIONS`. `false`, storing nothing, when the session
+    /// it names is no longer a live one of its profile: a browser signed out
+    /// meanwhile stays unsubscribed.
+    async fn set_push_subscription(
+        &self,
+        subscription: &sid_core::models::PushSubscription,
+        ctx: MutationContext,
+    ) -> Result<bool>;
+
+    /// The subscriptions of `profile`, the one set last first.
+    async fn list_push_subscriptions(
+        &self,
+        profile: ProfileId,
+    ) -> Result<Vec<sid_core::models::PushSubscription>>;
+
+    /// Drop the subscription of `endpoint` while it is `profile`'s; `false`,
+    /// writing nothing, when it is not.
+    async fn remove_push_subscription(
+        &self,
+        profile: ProfileId,
+        endpoint: sid_core::models::PushEndpointDigest,
+        ctx: MutationContext,
+    ) -> Result<bool>;
 
     // === INTEGRITY VERIFICATION ===
 

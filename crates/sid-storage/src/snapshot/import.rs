@@ -3,7 +3,9 @@
 
 use std::collections::{HashMap, HashSet};
 
-use sid_core::models::{AuditEntry, MutationContext, OperationKey, OperationResourceBinding};
+use sid_core::models::{
+    AuditEntry, MutationContext, OperationKey, OperationResourceBinding, PushSubscription,
+};
 use sid_crypto::CryptoPrimitives;
 use sid_plugin::SnapshotRules;
 use sid_plugin::storage::StorageBackend;
@@ -29,6 +31,38 @@ fn invalid(what: impl Into<String>) -> SnapshotError {
 
 fn ensure(holds: bool, what: &str) -> Result<()> {
     if holds { Ok(()) } else { Err(invalid(what)) }
+}
+
+/// Keep `subscription` in the target; `false` when it is not added. One the
+/// target holds already, set there since or by an earlier import, stays. The
+/// session it names may end before this write: one that ran out leaves its
+/// browser subscribed, one signed out takes the browser with it.
+pub(super) async fn restore_push_subscription(
+    backend: &dyn StorageBackend,
+    subscription: &PushSubscription,
+    audit: impl Fn() -> MutationContext,
+) -> Result<bool> {
+    let held = backend
+        .list_push_subscriptions(subscription.profile_id)
+        .await?;
+    if held.iter().any(|s| s.endpoint == subscription.endpoint) {
+        return Ok(false);
+    }
+    if backend.set_push_subscription(subscription, audit()).await? {
+        return Ok(true);
+    }
+    // Refused for its session: the row of one that ran out is still there.
+    let Some(session) = subscription.session_id else {
+        return Ok(false);
+    };
+    if backend.get_session(session).await?.is_none() {
+        return Ok(false);
+    }
+    let kept = PushSubscription {
+        session_id: None,
+        ..subscription.clone()
+    };
+    Ok(backend.set_push_subscription(&kept, audit()).await?)
 }
 
 /// Check the snapshot as a whole before anything uses it: its format, its
@@ -566,6 +600,18 @@ pub async fn import(
     {
         result.policies += 1;
     }
+    // The email provider moves the same way: a target that holds one keeps it.
+    if let Some(provider) = &snapshot.email_provider
+        && backend.get_email_provider_config().await?.is_none()
+    {
+        backend
+            .upsert_email_provider_config(
+                &provider.clone().into_config(),
+                audit("import_email_provider", "installation"),
+            )
+            .await?;
+        result.policies += 1;
+    }
     // The site's key first, insert-only and read back: the enrollment held
     // next certifies it, and a concurrent initializer never replaces it.
     if let Some(key) = &snapshot.federation_site_key {
@@ -747,12 +793,16 @@ pub async fn import(
             Some(held) if held == *preferences => {}
             Some(_) => return Err(target("the target holds other notification preferences")),
             None => {
-                backend
+                let saved = backend
                     .save_notification_preferences(
                         preferences,
+                        None,
                         audit("import_notification_preferences", &subject),
                     )
                     .await?;
+                if !saved {
+                    return Err(target("the target holds other notification preferences"));
+                }
                 result.settings += 1;
             }
         }
@@ -986,6 +1036,13 @@ pub async fn import(
     }
 
     info!(count = snapshot.sessions.len(), "importing sessions...");
+    let now = jiff::Timestamp::now();
+    let live: HashSet<_> = snapshot
+        .sessions
+        .iter()
+        .filter(|s| s.expires_at > now)
+        .map(|s| s.id)
+        .collect();
     // An application session after the IdP session it was authenticated by.
     for session in references_first(
         &snapshot.sessions,
@@ -1000,6 +1057,19 @@ pub async fn import(
             || async { Ok(backend.get_session(session.id).await?.as_ref() == Some(session)) },
         )
         .await?;
+    }
+    // After the sessions whose sign-out ends them. One set by a session that
+    // had run out by now names none.
+    for subscription in &snapshot.push_subscriptions {
+        let restored = PushSubscription {
+            session_id: subscription.session_id.filter(|id| live.contains(id)),
+            ..subscription.clone()
+        };
+        let profile = subscription.profile_id.to_string();
+        let audit = || audit("import_push_subscription", &profile);
+        if restore_push_subscription(backend, &restored, audit).await? {
+            result.settings += 1;
+        }
     }
 
     // Service bindings: the pairwise `sub` of every client.
@@ -1536,16 +1606,29 @@ pub async fn import(
     }
     // Invites after their creators, their redemptions after the profiles and
     // credentials they name. A redemption leaves the use count as exported.
+    let payloads: std::collections::BTreeMap<_, _> = snapshot
+        .invitation_results
+        .payloads
+        .iter()
+        .map(|(id, payload)| (*id, payload))
+        .collect();
     for invite in &snapshot.invites {
-        result.settings += created(
-            backend
-                .create_invites(
-                    std::slice::from_ref(invite),
-                    audit("import_invite", &invite.id.to_string()),
-                )
-                .await,
-            || async { Ok(backend.get_invite(invite.id).await?.as_ref() == Some(invite)) },
-        )
+        let ctx = audit("import_invite", &invite.id.to_string());
+        let stored = match payloads.get(&invite.id) {
+            Some(payload) => {
+                backend
+                    .create_invite_with_payload(invite, payload, ctx)
+                    .await
+            }
+            None => {
+                backend
+                    .create_invites(std::slice::from_ref(invite), ctx)
+                    .await
+            }
+        };
+        result.settings += created(stored, || async {
+            Ok(backend.get_invite(invite.id).await?.as_ref() == Some(invite))
+        })
         .await?;
     }
     for (invite, redemption) in &snapshot.invite_redemptions {
@@ -1554,6 +1637,35 @@ pub async fn import(
                 *invite,
                 redemption,
                 audit("import_invite_redemption", &invite.to_string()),
+            )
+            .await?
+        {
+            result.settings += 1;
+        }
+    }
+    for received in &snapshot.received_invitations {
+        if backend
+            .receive_invitation(
+                received,
+                audit(
+                    "import_received_invitation",
+                    &received.invite_id.to_string(),
+                ),
+            )
+            .await?
+        {
+            result.settings += 1;
+        }
+    }
+
+    for accepted in &snapshot.invitation_results.accepted {
+        if backend
+            .import_accepted_invitation(
+                accepted,
+                audit(
+                    "import_accepted_invitation",
+                    &accepted.invite_id.to_string(),
+                ),
             )
             .await?
         {

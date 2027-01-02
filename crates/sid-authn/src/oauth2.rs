@@ -313,6 +313,9 @@ pub struct IdTokenSource<'a> {
     /// passport, when it was received with it; carried only beside the
     /// presentation.
     pub issuer_site: Option<&'a sid_core::models::SiteEnrollment>,
+    /// The confirmation of the invitation the client's request named;
+    /// carried only beside the presentation, whose Binding it names.
+    pub invitation_confirmation: Option<&'a serde_json::Value>,
 }
 
 /// OAuth2 error response.
@@ -442,7 +445,9 @@ impl OAuth2Server {
             // relays another organization's presentation.
             presentation: None,
             issuer_site: None,
+            invitation_confirmation: None,
             own_use: None,
+            invitation: None,
         };
 
         Ok((raw_code, code))

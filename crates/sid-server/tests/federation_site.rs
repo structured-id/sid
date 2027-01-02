@@ -22,6 +22,7 @@ use sid_proto::sid::v1::{
     SignSiteAdmissionRequest,
 };
 use sid_server::grpc::federation_site_service::FederationSiteServiceImpl;
+use sid_server::grpc::site_lookup_service::SiteLookupServiceImpl;
 use tonic::{Code, Request};
 use uuid::Uuid;
 
@@ -29,6 +30,7 @@ use uuid::Uuid;
 /// set, and its site service.
 struct Installed {
     svc: FederationSiteServiceImpl,
+    lookup: SiteLookupServiceImpl,
     organization: Uuid,
 }
 
@@ -75,17 +77,15 @@ async fn installed() -> Installed {
     .unwrap();
     let recipient = Arc::new(Recipient::new(storage.clone(), ClassicalVerdict));
     hold_platform(recipient.as_ref(), 1, &[]).await;
+    let site = Arc::new(FederationSite::new(
+        storage,
+        keys,
+        recipient,
+        organization.id,
+    ));
     Installed {
-        svc: FederationSiteServiceImpl::new(
-            Arc::new(FederationSite::new(
-                storage,
-                keys,
-                recipient,
-                organization.id,
-            )),
-            test_jwt().shared_verifier(),
-            test_revocation(),
-        ),
+        lookup: SiteLookupServiceImpl::new(site.clone()),
+        svc: FederationSiteServiceImpl::new(site, test_jwt().shared_verifier(), test_revocation()),
         organization: organization.id.into_uuid(),
     }
 }
@@ -104,6 +104,60 @@ fn admin() -> String {
 
 fn site_id() -> Uuid {
     Uuid::from_u128(0x0192_f3a4_0000_7000_8000_0000_0000_0c0c)
+}
+
+// Anybody asks which site serves a domain, without credentials: the answer is
+// the entry and a certificate that lists it, a domain not served and a site
+// not enrolled are one refusal, and a name that is no whole domain is the
+// caller's mistake. Bug prevented: a lookup that asks a sender for an
+// account here, or a refusal telling what this installation lacks.
+#[tokio::test]
+async fn anybody_finds_the_site_of_a_served_domain() {
+    use sid_proto::sid::v1::federation::ResolveServedDomainRequest;
+    use sid_proto::sid::v1::federation::site_lookup_service_server::SiteLookupService;
+    let i = installed().await;
+    let find = |domain: &str| {
+        i.lookup
+            .resolve_served_domain(Request::new(ResolveServedDomainRequest {
+                domain: domain.to_owned(),
+            }))
+    };
+    let early = find("b.sid.example.com").await.unwrap_err();
+
+    let token = admin();
+    let prepared = i
+        .svc
+        .prepare_site_enrollment(from(PrepareSiteEnrollmentRequest {}, &token))
+        .await
+        .unwrap()
+        .into_inner();
+    let mount = prepared.mounts[0].as_str();
+    let certificate = enroll(i.organization, site_id(), &prepared.public_key, &[mount]);
+    i.svc
+        .hold_site_certificate(from(
+            HoldSiteCertificateRequest {
+                certificate: certificate.clone(),
+                chain: vec![],
+                admission_reference: None,
+            },
+            &token,
+        ))
+        .await
+        .unwrap();
+    let found = find("b.sid.example.com").await.unwrap().into_inner();
+    assert_eq!(found.mount, mount);
+    assert_eq!(found.certificate, certificate);
+    assert!(found.chain.is_empty());
+
+    let other = find("example.com").await.unwrap_err();
+    for refused in [&early, &other] {
+        assert_eq!(refused.code(), Code::FailedPrecondition, "{refused:?}");
+    }
+    assert_eq!(early.message(), other.message());
+    for bad in ["", "localhost", "B.sid.example.com", "192.0.2.1"] {
+        let refused = find(bad).await.unwrap_err();
+        assert_eq!(refused.code(), Code::InvalidArgument, "{bad}");
+    }
 }
 
 // The whole path an administrator walks: the request names the key and the
@@ -387,6 +441,7 @@ async fn a_revoked_site_starts_no_authorization() {
         name: "Site B".into(),
         system: None,
         operated_by_organization: false,
+        pages: None,
         revision: 0,
         created_at: now,
         updated_at: now,

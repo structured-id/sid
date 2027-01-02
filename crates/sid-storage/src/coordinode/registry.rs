@@ -34,8 +34,8 @@ const ISSUER: &str = "i.id AS id, i.handle AS handle, i.canonical_url AS canonic
 
 const APPLICATION: &str = "a.id AS id, a.project_id AS project_id, a.name AS name,
     a.system_integration AS system_integration,
-    a.operated_by_organization AS operated_by_organization, a.revision AS revision,
-    a.created_at AS created_at, a.updated_at AS updated_at";
+    a.operated_by_organization AS operated_by_organization, a.pages AS pages,
+    a.revision AS revision, a.created_at AS created_at, a.updated_at AS updated_at";
 
 const RESOURCE: &str = "r.id AS id, r.application_id AS application_id,
     r.issuer_id AS issuer_id, r.indicator AS indicator, r.scopes AS scopes, r.state AS state,
@@ -263,6 +263,7 @@ fn application(row: &Row) -> SidResult<Application> {
         name: get_text(row, "name")?,
         system: get_opt_parsed(row, "system_integration")?,
         operated_by_organization: get_bool(row, "operated_by_organization")?,
+        pages: crate::stored_page::pages_of(get_opt_text(row, "pages")?)?,
         revision: revision_of(row)?,
         created_at: get_time(row, "created_at")?,
         updated_at: get_time(row, "updated_at")?,
@@ -321,7 +322,7 @@ pub(super) fn insert_application(tx: &Statements<'_>, app: &Application) -> SidR
     tx.run(
         "CREATE (a:SidApplication {id: $id, project_id: $project_id, name: $name,
             system_integration: $system, operated_by_organization: $operated,
-            revision: $revision, created_at: $created_at, updated_at: $updated_at})",
+            pages: $pages, revision: $revision, created_at: $created_at, updated_at: $updated_at})",
         Params::default()
             .with("id", uuid(app.id.as_uuid()))
             .with("project_id", uuid(app.project_id.as_uuid()))
@@ -331,6 +332,10 @@ pub(super) fn insert_application(tx: &Statements<'_>, app: &Application) -> SidR
                 opt_text(app.system.map(SystemIntegration::as_str)),
             )
             .with("operated", Value::Bool(app.operated_by_organization))
+            .with(
+                "pages",
+                opt_text(crate::stored_page::json_of(app.pages.as_ref())?.as_deref()),
+            )
             .with("revision", revision(app.revision)?)
             .with("created_at", time(app.created_at))
             .with("updated_at", time(app.updated_at)),
@@ -1353,6 +1358,42 @@ impl CoordinodeBackend {
         .await
     }
 
+    pub(super) async fn active_application_pages(
+        &self,
+    ) -> SidResult<Vec<sid_core::models::ApplicationPages>> {
+        self.read(move |tx| {
+            let rows = tx.run(
+                "MATCH (a:SidApplication) WHERE a.pages IS NOT NULL
+                 RETURN a.id AS id, a.pages AS pages",
+                Params::default(),
+            )?;
+            if rows.is_empty() {
+                return Ok(Vec::new());
+            }
+            let ids = rows
+                .iter()
+                .map(|row| get_uuid(row, "id"))
+                .collect::<SidResult<Vec<_>>>()?;
+            let disabled = tx
+                .run(
+                    "MATCH (c:SidClient) WHERE c.application_id IN $ids AND c.active = false
+                     RETURN c.application_id AS id",
+                    Params::default().with("ids", Value::Array(ids.iter().map(uuid).collect())),
+                )?
+                .iter()
+                .map(|row| get_uuid(row, "id"))
+                .collect::<SidResult<std::collections::HashSet<_>>>()?;
+            let mut all = Vec::with_capacity(rows.len());
+            for (row, id) in rows.iter().zip(&ids) {
+                if !disabled.contains(id) {
+                    all.extend(crate::stored_page::pages_of(get_opt_text(row, "pages")?)?);
+                }
+            }
+            Ok(all)
+        })
+        .await
+    }
+
     pub(super) async fn list_applications_by_project(
         &self,
         project: ProjectId,
@@ -1401,9 +1442,13 @@ impl CoordinodeBackend {
             tx.run(
                 "MATCH (a:SidApplication) WHERE a.id = $id
                  SET a.name = $name, a.operated_by_organization = $operated,
-                     a.updated_at = $updated_at, a.revision = $next",
+                     a.pages = $pages, a.updated_at = $updated_at, a.revision = $next",
                 Params::default()
                     .with("operated", Value::Bool(app.operated_by_organization))
+                    .with(
+                        "pages",
+                        opt_text(crate::stored_page::json_of(app.pages.as_ref())?.as_deref()),
+                    )
                     .with("id", uuid(app.id.as_uuid()))
                     .with("name", text(&app.name))
                     .with("updated_at", time(app.updated_at))

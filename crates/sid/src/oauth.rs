@@ -39,15 +39,18 @@ use tracing::warn;
 
 use crate::rate_limit::{RateLimitStats, RateLimiter};
 
+mod accepted_invitation;
 pub mod authorization;
 pub mod claim_freshness;
 pub mod consent;
 pub mod device_approval;
 pub mod end_session;
 mod grants;
+mod invitation_link;
 mod own_application;
 pub mod provider;
 pub use grants::{ACCESS_TOKEN_TYPE, DEVICE_CODE_GRANT};
+pub use invitation_link::{InvitationLink, LinkedRecipient};
 
 /// Why an OAuth endpoint refused or failed a request. Each refusal names the
 /// RFC 6749 §5.2 (or RFC 8628 §3.5, RFC 9449 §7.1) error the host answers
@@ -507,11 +510,14 @@ pub struct OAuthParts {
     /// The installation URL (`https://sid.example.com`): the device
     /// verification page is under it.
     pub installation_url: String,
+    /// Opens the address an invite was sent to.
+    pub keys: Arc<dyn sid_keys::KeyManager>,
 }
 
 /// The OAuth endpoints of one installation.
 pub struct OAuth {
     storage: Arc<dyn StorageBackend>,
+    keys: Arc<dyn sid_keys::KeyManager>,
     oauth2: Arc<OAuth2Server>,
     jwt: Option<Arc<JwtService>>,
     issuers: Arc<IssuerRegistry>,
@@ -534,6 +540,9 @@ pub struct OAuth {
     /// again at each use; none in an installation that verifies no
     /// federation evidence, which then serves no such client.
     site_evidence: Option<Arc<dyn sid_fed::recipient::PresentedIdentities>>,
+    /// Confirms the invitations other installations sent to the accounts
+    /// here; none in an installation that takes no notices of them.
+    delivered: Option<crate::federation_site::DeliveredInvitations>,
 }
 
 impl OAuth {
@@ -545,6 +554,7 @@ impl OAuth {
             rate_limiter: RateLimiter::new(parts.cache.clone()),
             rate_limit_stats: Arc::new(RateLimitStats::new(parts.cache)),
             storage: parts.storage,
+            keys: parts.keys,
             oauth2: parts.oauth2,
             jwt: parts.jwt,
             issuers: parts.issuers,
@@ -556,7 +566,59 @@ impl OAuth {
             installation_url: parts.installation_url,
             presentations: None,
             site_evidence: None,
+            delivered: None,
         }
+    }
+
+    /// Confirm the invitations `delivered` here to the sites that name them
+    /// in their requests from now on.
+    pub fn set_delivered_invitations(
+        &mut self,
+        delivered: crate::federation_site::DeliveredInvitations,
+    ) {
+        self.delivered = Some(delivered);
+    }
+
+    /// The confirmation that the invitation the signed request of `client`'s
+    /// site named was delivered to `profile_id`, for the Binding `issuer`
+    /// gives that recipient; none when it was not. One that cannot be made
+    /// now is none too: the sign-in itself asks nothing of it, and the
+    /// recipient admits by the invitation only with it.
+    pub(crate) async fn invitation_confirmation(
+        &self,
+        (client, issuer): (&OAuth2Client, &OidcIssuer),
+        profile_id: ProfileId,
+        requested: &sid_core::models::RequestedInvitation,
+    ) -> Option<sid_core::models::InvitationConfirmation> {
+        let delivered = self.delivered.as_ref()?;
+        let admission = authorization::site_admission(client)?;
+        let made = async {
+            let profile = self
+                .storage
+                .get_profile(profile_id)
+                .await
+                .map_err(|e| e.to_string())?
+                .ok_or("the account is gone")?;
+            let subject = self
+                .subject_for(issuer, &profile, client)
+                .await
+                .map_err(|e| e.to_string())?;
+            let binding =
+                sid_core::models::BindingId::parse(&subject).map_err(|e| e.to_string())?;
+            delivered
+                .confirmation(
+                    (admission.recipient_org, admission.site),
+                    requested,
+                    profile_id,
+                    binding.into_uuid(),
+                )
+                .await
+                .map_err(|e| e.to_string())
+        };
+        made.await.unwrap_or_else(|e: String| {
+            warn!(client_id = %client.client_id, error = %e, "an invitation is not confirmed");
+            None
+        })
     }
 
     /// Verify the admissions federation sites' clients were registered on

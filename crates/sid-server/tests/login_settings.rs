@@ -7,7 +7,7 @@
 use crate::common;
 
 use common::mock_storage::MockStorage;
-use common::{issue_admin_token, issue_token, test_jwt, test_key_manager, test_revocation};
+use common::{issue_admin_token, issue_token, test_jwt, test_revocation};
 use sid_core::models::{Profile, ProfileId};
 use sid_infra::grpc_error::extract_error_info;
 use sid_plugin::StorageBackend;
@@ -26,7 +26,8 @@ fn services() -> (RealmServiceImpl, Arc<MockStorage>) {
         storage.clone(),
         test_jwt().shared_verifier(),
         test_revocation(),
-        test_key_manager(),
+        common::test_mail_settings(storage.clone()),
+        common::test_federation_site(storage.clone()),
         common::test_web_settings(storage.clone()),
     );
     (svc, storage)

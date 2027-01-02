@@ -181,7 +181,13 @@ async fn code<H: GrantHarness>(
             certificate: vec![0x30, 0x01, 0x07],
             chain: vec![vec![0x30, 0x00], vec![0x30, 0x01, 0x09]],
         }),
+        // And that site's statement of the invitation it delivered.
+        invitation_confirmation: Some(sid_core::models::InvitationConfirmation::Site(
+            br#"{"payload":"e30","signatures":[]}"#.to_vec(),
+        )),
         own_use: Some(crate::conformance::own_use()),
+        // Only a store that keeps invites takes one: see the storage contract.
+        invitation: None,
     }
 }
 
@@ -1145,6 +1151,7 @@ pub async fn auth_code_roundtrip<H: GrantHarness>(h: &H) {
     // The proof and the issuing site received with it, byte for byte.
     assert_eq!(stored.presentation, code.presentation);
     assert_eq!(stored.issuer_site, code.issuer_site);
+    assert_eq!(stored.invitation_confirmation, code.invitation_confirmation);
     assert_eq!(stored.own_use, code.own_use);
     assert!(
         h.store()

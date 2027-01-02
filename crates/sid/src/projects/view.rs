@@ -63,6 +63,7 @@ pub(super) fn application_to_proto(
         }
         .into(),
         operated_by_organization: app.operated_by_organization,
+        pages: app.pages.as_ref().map(super::pages::pages_to_proto),
     }
 }
 

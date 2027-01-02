@@ -33,7 +33,8 @@ filter = """
 binary_id(sid-scim::scim_integration)
 | binary_id(structured-id::audit_partition) | binary_id(structured-id::closure_lifecycle)
 | (binary_id(sid-server::accounts) & (
-    test(/^email_handles::/) | test(/^enrollment_pg::/) | test(/^mfa_enrollment::/)))
+    test(/^email_handles::/) | test(/^enrollment_pg::/) | test(/^mfa_enrollment::/)
+    | test(/^received_invitations_pg::/)))
 | (binary_id(sid-server::administration) & (
     test(/^authz_service_authz::/) | test(/^authz_service_errors::/) | test(/^keyed_assign_role::/)
     | test(/^keyed_store_conflicts::/) | test(/^role_administration::/) | test(/^role_administration_api::/)
@@ -66,7 +67,8 @@ binary_id(sid-storage::postgres_integration) | binary_id(sid-authz::postgres_dec
     test(/^email_settings_pg::/) | test(/^flow_action_pg::/) | test(/^inherited_policies_pg::/)
     | test(/^scim_http::/)))
 | (binary_id(sid-server::applications) & (
-    test(/^backchannel_logout::.*_on_postgres$/) | test(/^own_application_stores::.*_on_postgres$/)))
+    test(/^backchannel_logout::.*_on_postgres$/) | test(/^own_application_stores::.*_on_postgres$/)
+    | test(/^accepted_invitations::.*_on_postgres$/)))
 | (binary_id(sid-server::installation) & (
     test(/^installation_work_pg::/) | test(/^operation_retry_transports::/)
     | test(/^shared_database_replicas::/)))

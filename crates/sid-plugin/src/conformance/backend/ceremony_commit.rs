@@ -14,6 +14,7 @@ use sid_plugin::storage::StorageBackend;
 use uuid::Uuid;
 
 use super::test_audit;
+use crate::conformance::ceremony_state as states;
 
 const NAMESPACE: &str = "test-ceremony-commit";
 const TTL: Duration = Duration::from_secs(300);
@@ -147,81 +148,19 @@ fn own_kind() -> WorkKind {
 
 /// A ceremony state stored with the work it owes commits both.
 pub async fn test_a_ceremony_state_commits_with_its_owed_work(backend: &dyn StorageBackend) {
-    let key = CeremonyKey::from(Uuid::now_v7());
-    let work = NewWork::new(own_kind(), b"mail".to_vec());
-
-    backend
-        .put_ceremony_state_owing(NAMESPACE, &key, b"state", TTL, &work)
-        .await
-        .unwrap();
-
-    assert_eq!(
-        backend.read_ceremony_state(NAMESPACE, &key).await.unwrap(),
-        Some(b"state".to_vec())
-    );
-    assert!(backend.get_work(work.id).await.unwrap().is_some());
+    states::a_state_commits_with_its_owed_work(backend, backend).await;
 }
 
 /// A replacement commits with its owed work; one from a state no longer
 /// held stores neither.
 pub async fn test_a_replacement_commits_with_its_owed_work(backend: &dyn StorageBackend) {
-    let key = CeremonyKey::from(Uuid::now_v7());
-    backend
-        .put_ceremony_state(NAMESPACE, &key, b"first", TTL)
-        .await
-        .unwrap();
-    let (kind, stale) = (own_kind(), NewWork::new(own_kind(), vec![]));
-    let work = NewWork::new(kind, b"mail".to_vec());
-
-    assert!(
-        !backend
-            .replace_ceremony_state_owing(NAMESPACE, &key, b"other", b"second", TTL, &stale)
-            .await
-            .unwrap()
-    );
-    assert!(backend.get_work(stale.id).await.unwrap().is_none());
-    assert!(
-        backend
-            .replace_ceremony_state_owing(NAMESPACE, &key, b"first", b"second", TTL, &work)
-            .await
-            .unwrap()
-    );
-    assert_eq!(
-        backend.read_ceremony_state(NAMESPACE, &key).await.unwrap(),
-        Some(b"second".to_vec())
-    );
-    assert!(backend.get_work(work.id).await.unwrap().is_some());
+    states::a_replacement_commits_with_its_owed_work(backend, backend).await;
 }
 
 /// Of two concurrent replacements of one state exactly one commits, with
 /// its own work: the other owes nothing.
 pub async fn test_concurrent_replacements_owe_once(backend: &dyn StorageBackend) {
-    let key = CeremonyKey::from(Uuid::now_v7());
-    backend
-        .put_ceremony_state(NAMESPACE, &key, b"first", TTL)
-        .await
-        .unwrap();
-    let kind = own_kind();
-    let (a, b) = (
-        NewWork::new(kind.clone(), b"a".to_vec()),
-        NewWork::new(kind, b"b".to_vec()),
-    );
-
-    let (ra, rb) = tokio::join!(
-        backend.replace_ceremony_state_owing(NAMESPACE, &key, b"first", b"a", TTL, &a),
-        backend.replace_ceremony_state_owing(NAMESPACE, &key, b"first", b"b", TTL, &b),
-    );
-
-    let (ra, rb) = (ra.unwrap(), rb.unwrap());
-    assert!(ra ^ rb, "first: {ra}, second: {rb}");
-    let winner = if ra { &a } else { &b };
-    let loser = if ra { &b } else { &a };
-    assert_eq!(
-        backend.read_ceremony_state(NAMESPACE, &key).await.unwrap(),
-        Some(winner.payload.clone())
-    );
-    assert!(backend.get_work(winner.id).await.unwrap().is_some());
-    assert!(backend.get_work(loser.id).await.unwrap().is_none());
+    states::concurrent_replacements_owe_once(backend, backend).await;
 }
 
 /// A limit no other scenario counts against.

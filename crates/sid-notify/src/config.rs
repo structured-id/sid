@@ -14,14 +14,9 @@
 //!   `SID_RECEIVER_ORIGIN`, `SID_AUTHZ_CHECKER_*` — the template API's
 //!   receiver: the issuer it asks, the installation's account API resource it
 //!   serves, its external origin and its own checker credential (required)
-//! - `SID_SMTP_HOST` — SMTP server hostname (default: `localhost`)
-//! - `SID_SMTP_PORT` — SMTP server port (default: `587`)
-//! - `SID_SMTP_FROM` — Sender email address (default: `noreply@sid.example.com`)
-//! - `SID_SMTP_FROM_NAME` — Sender display name (default: `StructuredID`)
-//! - `SID_SMTP_TLS_MODE` — TLS mode: `starttls` (default), `tls`, `none`
-//! - `SID_SMTP_AUTH_METHOD` — Auth method: `none` (default), `plain`
-//! - `SID_SMTP_USERNAME` — SMTP username (required for `plain` auth)
-//! - `SID_SMTP_PASSWORD` — SMTP password (required for `plain` auth)
+//! - `SID_SMTP_*` — the email provider, as
+//!   [`sid_core::models::email_provider::environment`] reads it; none set
+//!   leaves the email channel off
 //! - `SID_VAPID_SUBJECT` — VAPID subject (mailto: or https:)
 //! - `SID_VAPID_PUBLIC_KEY` — VAPID public key (base64url)
 //! - `SID_VAPID_PRIVATE_KEY` — VAPID private key (base64url)
@@ -31,9 +26,9 @@
 
 use std::net::SocketAddr;
 
-use sid_core::models::{RequiredReceiver, WorkRecipient};
+use sid_core::models::email_provider::environment::{EnvironmentError, from_environment};
+use sid_core::models::{EmailProviderConfig, RequiredReceiver, WorkRecipient};
 
-use crate::channels::smtp::{EmailAuthMethod, SmtpConfig, SmtpTlsMode};
 use crate::channels::web_push::{PushReach, VapidConfig};
 
 /// sid-notify configuration.
@@ -57,11 +52,8 @@ pub struct NotifyConfig {
     /// owed to: the deployment's required receivers other than itself.
     pub event_receivers: Vec<RequiredReceiver>,
 
-    /// SMTP channel configuration.
-    pub smtp: SmtpConfig,
-
-    /// Whether SMTP channel is enabled.
-    pub smtp_enabled: bool,
+    /// The email provider; without one the email channel is off.
+    pub email: Option<EmailProviderConfig>,
 
     /// Whether webhook channel is enabled.
     pub webhook_enabled: bool,
@@ -113,55 +105,13 @@ impl NotifyConfig {
                 .ok_or(ConfigError::Missing("SID_EVENT_RECEIVERS"))?,
         )?;
 
-        let smtp_host = env("SID_SMTP_HOST")?.unwrap_or_else(|| "localhost".into());
-        let smtp_port = smtp_port(env("SID_SMTP_PORT")?.as_deref())?;
-        let smtp_from = env("SID_SMTP_FROM")?.unwrap_or_else(|| "noreply@sid.example.com".into());
-        let smtp_from_name = env("SID_SMTP_FROM_NAME")?.unwrap_or_else(|| "StructuredID".into());
-
-        let smtp_tls_mode = smtp_tls_mode(env("SID_SMTP_TLS_MODE")?.as_deref())?;
-        let smtp_auth_method = smtp_auth_method(env("SID_SMTP_AUTH_METHOD")?.as_deref())?;
-
-        let smtp_username = env("SID_SMTP_USERNAME")?.filter(|s| !s.is_empty());
-        let smtp_password = env("SID_SMTP_PASSWORD")?
-            .filter(|s| !s.is_empty())
-            .map(secrecy::SecretString::from);
-
-        let smtp = SmtpConfig {
-            host: smtp_host,
-            port: smtp_port,
-            from_address: smtp_from,
-            from_name: smtp_from_name,
-            tls_mode: smtp_tls_mode,
-            auth_method: smtp_auth_method,
-            username: smtp_username,
-            password: smtp_password,
-            pool_size: 5,
-        };
-
-        // SMTP is enabled by default — real delivery via lettre.
-        let smtp_enabled = enabled("SID_SMTP_ENABLED", env("SID_SMTP_ENABLED")?.as_deref())?;
+        let email = from_environment(env)?;
         let webhook_enabled = enabled(
             "SID_WEBHOOK_ENABLED",
             env("SID_WEBHOOK_ENABLED")?.as_deref(),
         )?;
 
-        // VAPID is optional — only enabled when all 3 keys are set.
-        let vapid = match (
-            env("SID_VAPID_SUBJECT")?,
-            env("SID_VAPID_PUBLIC_KEY")?,
-            env("SID_VAPID_PRIVATE_KEY")?,
-        ) {
-            (Some(subject), Some(public_key), Some(private_key))
-                if !subject.is_empty() && !public_key.is_empty() && !private_key.is_empty() =>
-            {
-                Some(VapidConfig {
-                    subject,
-                    public_key,
-                    private_key: private_key.into(),
-                })
-            }
-            _ => None,
-        };
+        let vapid = vapid(env)?;
         let web_push_reach = web_push_reach(env("SID_WEB_PUSH_REACH")?.as_deref())?;
 
         let database_url = env("SID_NOTIFY_DATABASE_URL")?
@@ -179,8 +129,7 @@ impl NotifyConfig {
             grpc_bind,
             receiver,
             event_receivers,
-            smtp,
-            smtp_enabled,
+            email,
             webhook_enabled,
             vapid,
             web_push_reach,
@@ -189,6 +138,28 @@ impl NotifyConfig {
             api,
         })
     }
+}
+
+/// The Web Push identity `read` gives by setting name: none of the three
+/// settings leaves the channel off, and only some of them is refused, never
+/// read as off.
+pub fn vapid<E: From<ConfigError>>(
+    read: impl Fn(&'static str) -> Result<Option<String>, E>,
+) -> Result<Option<VapidConfig>, E> {
+    let given = |name| Ok::<_, E>(read(name)?.filter(|value| !value.is_empty()));
+    let subject = given("SID_VAPID_SUBJECT")?;
+    let public_key = given("SID_VAPID_PUBLIC_KEY")?;
+    let private_key = given("SID_VAPID_PRIVATE_KEY")?;
+    if subject.is_none() && public_key.is_none() && private_key.is_none() {
+        return Ok(None);
+    }
+    Ok(Some(VapidConfig {
+        subject: subject.ok_or(ConfigError::Missing("SID_VAPID_SUBJECT"))?,
+        public_key: public_key.ok_or(ConfigError::Missing("SID_VAPID_PUBLIC_KEY"))?,
+        private_key: private_key
+            .ok_or(ConfigError::Missing("SID_VAPID_PRIVATE_KEY"))?
+            .into(),
+    }))
 }
 
 /// The push endpoints' reach `value` names; unset or empty is public.
@@ -232,49 +203,6 @@ pub fn enabled(name: &'static str, value: Option<&str>) -> Result<bool, ConfigEr
     }
 }
 
-/// The SMTP TLS mode `value` names; unset is STARTTLS. A value outside the
-/// documented set is refused, never read as some mode.
-pub fn smtp_tls_mode(value: Option<&str>) -> Result<SmtpTlsMode, ConfigError> {
-    match value.unwrap_or("starttls").to_lowercase().as_str() {
-        "starttls" => Ok(SmtpTlsMode::StartTls),
-        "tls" => Ok(SmtpTlsMode::Tls),
-        "none" => Ok(SmtpTlsMode::None),
-        other => Err(ConfigError::Invalid(
-            "SID_SMTP_TLS_MODE",
-            format!("{other:?} is not starttls, tls or none"),
-        )),
-    }
-}
-
-/// The SMTP authentication `value` names; unset is none. PLAIN and LOGIN
-/// are one username-and-password method; anything else is refused.
-pub fn smtp_auth_method(value: Option<&str>) -> Result<EmailAuthMethod, ConfigError> {
-    match value.unwrap_or("none").to_lowercase().as_str() {
-        "none" => Ok(EmailAuthMethod::None),
-        "plain" | "login" => Ok(EmailAuthMethod::Plain),
-        "xoauth2" => Ok(EmailAuthMethod::XOAuth2),
-        other => Err(ConfigError::Invalid(
-            "SID_SMTP_AUTH_METHOD",
-            format!("{other:?} is not none, plain, login or xoauth2"),
-        )),
-    }
-}
-
-/// The SMTP port `value` names; unset is 587, a set one is 1..=65535.
-pub fn smtp_port(value: Option<&str>) -> Result<u16, ConfigError> {
-    let port: u16 = value
-        .unwrap_or("587")
-        .parse()
-        .map_err(|e| ConfigError::Invalid("SID_SMTP_PORT", format!("{e}")))?;
-    if port == 0 {
-        return Err(ConfigError::Invalid(
-            "SID_SMTP_PORT",
-            "0 is outside 1..65535".into(),
-        ));
-    }
-    Ok(port)
-}
-
 /// The receiver when `SID_NOTIFY_RECEIVER` is unset.
 pub const DEFAULT_RECEIVER: &str = "sid-notify";
 
@@ -299,6 +227,9 @@ pub enum ConfigError {
 
     #[error("invalid value for {0}: {1}")]
     Invalid(&'static str, String),
+
+    #[error(transparent)]
+    Email(#[from] EnvironmentError),
 }
 
 #[cfg(test)]

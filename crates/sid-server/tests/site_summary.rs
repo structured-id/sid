@@ -7,7 +7,7 @@
 use crate::common;
 
 use common::mock_storage::MockStorage;
-use common::{issue_admin_token, issue_token, test_jwt, test_key_manager, test_revocation};
+use common::{issue_admin_token, issue_token, test_jwt, test_revocation};
 use sid::site::{Site, SiteBuild};
 use sid_core::models::{AuditEntry, Organization, Profile, ProfileId, ProfileType, Session};
 use sid_plugin::StorageBackend;
@@ -65,7 +65,8 @@ async fn services(admin_contact: Option<&str>) -> Services {
         storage.clone(),
         test_jwt().shared_verifier(),
         test_revocation(),
-        test_key_manager(),
+        common::test_mail_settings(storage.clone()),
+        common::test_federation_site(storage.clone()),
         settings,
     );
     Services {
@@ -255,6 +256,7 @@ async fn the_name_and_the_addresses_keep_each_other() {
             UpdateInstallationAddressesRequest {
                 public_url: None,
                 console_url: Some("https://sid.example.com/console/".into()),
+                served_domains: None,
             },
             &token,
         ))
@@ -276,6 +278,7 @@ async fn the_name_and_the_addresses_keep_each_other() {
             UpdateInstallationAddressesRequest {
                 public_url: None,
                 console_url: Some(String::new()),
+                served_domains: None,
             },
             &token,
         ))

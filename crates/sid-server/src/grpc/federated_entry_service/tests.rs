@@ -177,8 +177,7 @@ fn a_level_and_freshness_are_asked_again() {
         Some(EntryRequest {
             acr: Some(elevated),
             max_age: Some(std::time::Duration::from_secs(300)),
-            claims: Vec::new(),
-            use_scope: None,
+            ..EntryRequest::default()
         })
     );
 }
@@ -193,9 +192,7 @@ fn a_second_factor_is_asked_as_the_multi_factor_level() {
         further,
         Some(EntryRequest {
             acr: Some(AuthLevel::Standard),
-            max_age: None,
-            claims: Vec::new(),
-            use_scope: None,
+            ..EntryRequest::default()
         })
     );
     // An entry that already asked is not repeated: the return is judged as it
@@ -203,9 +200,7 @@ fn a_second_factor_is_asked_as_the_multi_factor_level() {
     for asked in [AuthLevel::Standard, AuthLevel::Elevated] {
         let asked = EntryRequest {
             acr: Some(asked),
-            max_age: None,
-            claims: Vec::new(),
-            use_scope: None,
+            ..EntryRequest::default()
         };
         assert_eq!(further_request(&step_up(&[("amr", "mfa")]), &asked), None);
     }
@@ -220,8 +215,7 @@ fn nothing_is_asked_twice_or_beyond_what_an_issuer_states() {
     let asked = EntryRequest {
         acr: Some(elevated),
         max_age: Some(std::time::Duration::from_secs(300)),
-        claims: Vec::new(),
-        use_scope: None,
+        ..EntryRequest::default()
     };
     for refusal in [
         step_up(&[("amr", "hwk")]),

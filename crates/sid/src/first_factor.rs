@@ -31,7 +31,7 @@ use sid_proto::sid::v1::{
 
 use crate::email_registration::{Presented, context_key};
 use crate::password_operation::PasswordOperations;
-use crate::registration::{AssignedFinish, Registration, RegistrationError};
+use crate::registration::{ContextFinish, Registration, RegistrationError};
 
 /// How long an opened context admits its account's first factor: the
 /// holder's round trip through the assigning authority and the enrollment.
@@ -332,14 +332,22 @@ impl FirstFactorEnrollments {
         history_max_age_days: u32,
     ) -> Result<OpaqueZkppRegistrationFinishResponse, FirstFactorError> {
         let admission = match self.context(presented).await? {
-            Some((key, read)) => AssignedFinish::Context {
+            Some((key, read)) => ContextFinish::Enrollment {
                 consumption: self.contexts.consumption(&key, &read),
                 account: read.value.account,
             },
-            None => AssignedFinish::Recorded,
+            None => ContextFinish::Recorded,
         };
         match registration
-            .finish_assigned(operations, zkpp, request, history_max_age_days, admission)
+            // The context admits it whatever the registration switch.
+            .finish_in_context(
+                operations,
+                zkpp,
+                request,
+                history_max_age_days,
+                false,
+                admission,
+            )
             .await
         {
             Ok(response) => Ok(response),

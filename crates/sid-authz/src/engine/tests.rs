@@ -777,6 +777,87 @@ async fn test_invite_actions_are_held_by_machine_users_only() {
     }
 }
 
+/// Acting for an application needs the role on exactly that application: the
+/// same role on the enrollment resource, on a neighbour application of the
+/// same project or project-wide does not reach it, a project policy that
+/// permits everything does not either, and the role held there reaches
+/// neither the project nor another application. A project policy that forbids
+/// the action still does; an application that does not exist decides nothing.
+#[tokio::test]
+async fn test_acting_for_an_application_needs_the_role_on_it() {
+    let (engine, storage, project_id) = setup().await;
+    let role = create_test_role(project_id, "invite-like", &INVITE_ACTIONS);
+    storage
+        .create_role(&role, AuditEntry::system("test", "test").into())
+        .await
+        .unwrap();
+    let enrollment = storage.register_resource(Some(project_id));
+    storage.register_resource(Some(project_id));
+    let (target, neighbour) = {
+        let applications = storage.applications.lock().unwrap();
+        (applications[0].id, applications[1].id)
+    };
+    let machine = MachineUserId::generate();
+    let held = || RoleAssignment::new(RoleAssignmentPrincipal::MachineUser(machine), role.id);
+    let ask = |resource: String| AuthzCheckRequest {
+        subject: format!("machine:{machine}"),
+        action: INVITE_CREATE.into(),
+        resource,
+        context: Default::default(),
+    };
+    let allowed = async |resource: String| engine.check(&ask(resource)).await.unwrap().is_allowed();
+    let permits = CedarPolicy::new(
+        PolicyScope::Project(project_id),
+        "everything",
+        "permit(principal, action, resource);",
+        PolicyEffect::Permit,
+    );
+    storage
+        .create_cedar_policy(&permits, AuditEntry::system("test", "test").into())
+        .await
+        .unwrap();
+
+    for elsewhere in [
+        held().on_resource(enrollment),
+        held().on_application(neighbour),
+        held(),
+    ] {
+        assign(&storage, &elsewhere).await;
+        assert!(
+            !allowed(format!("application:{target}")).await,
+            "{:?} reached the application",
+            elsewhere.scope
+        );
+    }
+
+    storage.role_assignments.lock().unwrap().clear();
+    assign(&storage, &held().on_application(target)).await;
+    assert!(allowed(format!("application:{target}")).await);
+    assert!(!allowed(format!("application:{neighbour}")).await);
+    assert!(!allowed(format!("project:{project_id}")).await);
+
+    let forbids = CedarPolicy::new(
+        PolicyScope::Project(project_id),
+        "no invites",
+        r#"forbid(principal, action == Action::"enrollment.invite.create", resource);"#,
+        PolicyEffect::Forbid,
+    );
+    storage
+        .create_cedar_policy(&forbids, AuditEntry::system("test", "test").into())
+        .await
+        .unwrap();
+    assert!(!allowed(format!("application:{target}")).await);
+
+    let unknown = ApplicationId::generate();
+    assign(&storage, &held().on_application(unknown)).await;
+    assert!(
+        engine
+            .check(&ask(format!("application:{unknown}")))
+            .await
+            .is_err()
+    );
+}
+
 // ── Token inspection on a protected resource ─────────────────
 
 fn inspect(subject: String, resource: ResourceId) -> AuthzCheckRequest {

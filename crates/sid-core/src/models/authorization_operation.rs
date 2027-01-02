@@ -134,6 +134,35 @@ impl ClaimChoice {
     }
 }
 
+/// What an approval leaves of the invitation the site's request named.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InvitationDecision {
+    /// The review found none to confirm.
+    NotDelivered,
+    /// Confirmed without a question: the site learns nothing new by it.
+    Settled,
+    /// The holder was asked and accepts it as this account.
+    Accepted,
+    /// The holder was asked and declined: the site is told nothing of it.
+    Declined,
+}
+
+impl AuthorizationDecision {
+    /// Whether the invitation the operation keeps is confirmed to its site.
+    /// An operation awaiting a presentation keeps only one that is.
+    pub fn confirms_invitation(&self) -> bool {
+        match self {
+            Self::Approve { invitation, .. } => matches!(
+                invitation,
+                InvitationDecision::Settled | InvitationDecision::Accepted
+            ),
+            Self::Present { .. } => true,
+            Self::Deny => false,
+        }
+    }
+}
+
 /// The user's decision on an operation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AuthorizationDecision {
@@ -164,6 +193,8 @@ pub enum AuthorizationDecision {
         /// of the current schema, and an incompatible schema starts from an
         /// empty store, so no earlier shape is read.
         attested: Vec<super::binding_disclosure::FieldInclusion>,
+        /// What was decided of the invitation the site's request named.
+        invitation: InvitationDecision,
     },
     /// Refuse this request; earlier grants are not affected.
     Deny,
@@ -215,6 +246,15 @@ pub struct AuthorizationOperation {
     /// condition is derived in is the request itself and the admission its
     /// client was registered on.
     pub held_disclosure: Option<[u8; 32]>,
+    /// The invitation the site's signed request named, when it was delivered
+    /// to this Profile; an operation awaiting a presentation keeps it only
+    /// once nothing of it is left to decide.
+    pub requested_invitation: Option<super::RequestedInvitation>,
+    /// The invite of this installation the request named for the client's
+    /// application, when it is for this Profile; kept as
+    /// `requested_invitation` is. A client has one of the two at most: a
+    /// federation site's request names its own.
+    pub invitation: Option<super::InviteId>,
     /// The IdP session that authenticated the review; only it reads and
     /// decides the operation.
     pub session_id: SessionId,

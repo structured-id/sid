@@ -230,6 +230,16 @@ impl RevocationReason {
         }
     }
 
+    /// Whether a session ended for this reason takes its browser away from
+    /// the profile's notifications. A session that only ran out, or gave its
+    /// place to a newer one, leaves them: they reach a user not signed in.
+    pub fn ends_notifications(&self) -> bool {
+        !matches!(
+            self,
+            Self::Expired | Self::SessionLimit | Self::SignInCompleted
+        )
+    }
+
     /// Whether this reason requires immediate revocation (no grace period).
     pub fn is_immediate(&self) -> bool {
         matches!(

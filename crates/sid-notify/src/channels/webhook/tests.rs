@@ -30,6 +30,7 @@ fn test_message() -> RenderedMessage {
         body_text: None,
         priority: NotificationPriority::Critical,
         event_type: "sid.security.brute_force.v1".into(),
+        opens: None,
     }
 }
 
@@ -178,7 +179,7 @@ async fn test_webhook_posts_signed_message() {
     );
     assert_eq!(
         request.header("x-sid-delivery"),
-        Some(receipt.message_id.as_str())
+        receipt.message_id.as_deref()
     );
     assert_eq!(request.header("x-crm-token"), Some("crm-1"));
     assert_eq!(request.header("content-type"), Some("application/json"));

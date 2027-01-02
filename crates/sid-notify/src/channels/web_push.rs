@@ -25,7 +25,7 @@ use secrecy::{ExposeSecret, SecretString};
 use sha2::Sha256;
 use sid_plugin::notification::{
     ChannelHealth, DeliveryError, DeliveryReceipt, NotificationChannel, NotificationPriority,
-    Recipient, RenderedMessage, WebPushSubscription,
+    Recipient, RenderedMessage, WebPushSender, WebPushSubscription,
 };
 use zeroize::Zeroizing;
 
@@ -97,6 +97,8 @@ pub enum PushReach {
 pub struct WebPushChannel {
     subject: String,
     public_key: String,
+    /// The public key's octets, as [`WebPushSender`] gives them to pages.
+    point: Vec<u8>,
     signing: EncodingKey,
     http: reqwest::Client,
     reach: PushReach,
@@ -152,6 +154,7 @@ impl WebPushChannel {
         Ok(Self {
             subject: config.subject,
             public_key: URL_SAFE_NO_PAD.encode(point.as_bytes()),
+            point: point.as_bytes().to_vec(),
             signing,
             http,
             reach,
@@ -301,35 +304,49 @@ fn encrypt(
     Ok(body)
 }
 
-/// The payload the page's service worker shows: a title and a body.
+/// The payload the page's service worker shows: a title and a body, and the
+/// address choosing it opens, if any.
 fn payload(message: &RenderedMessage) -> Result<Vec<u8>, DeliveryError> {
     #[derive(serde::Serialize)]
     struct Shown<'a> {
         #[serde(skip_serializing_if = "Option::is_none")]
         title: Option<&'a str>,
         body: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        url: Option<&'a str>,
     }
     serde_json::to_vec(&Shown {
         title: message.subject.as_deref(),
         body: message.body_text.as_deref().unwrap_or(&message.body),
+        url: message.opens.as_deref(),
     })
     .map_err(|e| DeliveryError::Internal(e.to_string()))
 }
 
 /// Maps the push service's answer onto the delivery outcome (RFC 8030 §5,
-/// RFC 8292 §4.2): `201 Created` with the message's `Location` is the
-/// provider's receipt; another success names no accepted message, so the
-/// outcome is unknown. A gone subscription (404, 410), a refused message or
-/// token is permanent; rate limiting and server errors are worth a retry.
-fn classify_status(status: StatusCode, location: Option<&str>) -> Result<String, DeliveryError> {
-    // An empty Location names no message; a relative reference does.
-    if status == StatusCode::CREATED
-        && let Some(location) = location.filter(|l| !l.is_empty())
-    {
-        Ok(location.to_owned())
+/// RFC 8292 §4.2): `201 Created` says the service took the message, which its
+/// `Location` names; another success does not say so, and the outcome is
+/// unknown. A gone subscription (404, 410) is no recipient any more; a
+/// refused message or token is permanent; rate limiting and server errors are
+/// worth a retry.
+fn classify_status(
+    status: StatusCode,
+    location: Option<&str>,
+) -> Result<Option<String>, DeliveryError> {
+    if status == StatusCode::CREATED {
+        // RFC 8030 §5 requires the service to name the message. One that does
+        // not has taken it all the same: sending again would show it twice.
+        // An empty Location names nothing; a relative reference does.
+        Ok(location.filter(|l| !l.is_empty()).map(str::to_owned))
+    } else if status == StatusCode::NOT_FOUND || status == StatusCode::GONE {
+        // An expired subscription answers 404 (RFC 8030 §7.3), a removed one
+        // 410 at the services browsers use.
+        Err(DeliveryError::InvalidRecipient(format!(
+            "push subscription is gone: {status}"
+        )))
     } else if status.is_success() {
         Err(DeliveryError::Ambiguous(format!(
-            "push service answered {status} without a message receipt"
+            "push service answered {status}, which does not say it took the message"
         )))
     } else if status == StatusCode::TOO_MANY_REQUESTS {
         Err(DeliveryError::RateLimited)
@@ -437,6 +454,16 @@ impl NotificationChannel for WebPushChannel {
             message: Some("VAPID keys configured".into()),
             last_success: None,
         })
+    }
+}
+
+impl WebPushSender for WebPushChannel {
+    fn application_server_key(&self) -> &[u8] {
+        &self.point
+    }
+
+    fn check(&self, subscription: &WebPushSubscription) -> Result<(), DeliveryError> {
+        Target::of(subscription, self.reach, self.require_tls).map(|_| ())
     }
 }
 

@@ -142,6 +142,9 @@ const INTERNAL_RPCS: &[&str] = &[
     // (event-system.md, Channel 1).
     "sid.v1.events.EventStreamService/Replay",
     "sid.v1.events.EventStreamService/Subscribe",
+    // Another installation looks up which of this host's sites serves a
+    // domain; no browser or application calls it.
+    "sid.v1.federation.SiteLookupService/ResolveServedDomain",
     // RFC 7591 / 7592 registration is OidcProviderService's issuer endpoints.
     "sid.v1.projects.ProjectService/DeleteRegisteredClient",
     "sid.v1.projects.ProjectService/GetRegisteredClient",

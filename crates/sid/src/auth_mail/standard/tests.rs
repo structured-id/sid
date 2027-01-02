@@ -53,7 +53,7 @@ impl NotificationChannel for Channel {
             .push((recipient.clone(), message.clone()));
         match self.answer {
             Answer::Accepted => Ok(DeliveryReceipt {
-                message_id: "host-message-1".into(),
+                message_id: Some("host-message-1".into()),
                 channel: "email".into(),
                 timestamp: jiff::Timestamp::now(),
                 provider: "host".into(),

@@ -8,7 +8,7 @@
 use crate::common;
 
 use common::mock_storage::MockStorage;
-use common::{issue_admin_token, issue_token, test_jwt, test_key_manager, test_revocation};
+use common::{issue_admin_token, issue_token, test_jwt, test_revocation};
 use sid_core::models::{BrowserSecretHash, Profile, ProfileId, Session};
 use sid_infra::grpc_error::extract_error_info;
 use sid_plugin::{GrantStore, StorageBackend};
@@ -27,7 +27,8 @@ fn services() -> (RealmServiceImpl, Arc<MockStorage>) {
         storage.clone(),
         test_jwt().shared_verifier(),
         test_revocation(),
-        test_key_manager(),
+        common::test_mail_settings(storage.clone()),
+        common::test_federation_site(storage.clone()),
         common::test_web_settings(storage.clone()),
     );
     (svc, storage)
@@ -53,6 +54,7 @@ fn addresses(console: Option<&str>) -> UpdateInstallationAddressesRequest {
     UpdateInstallationAddressesRequest {
         public_url: None,
         console_url: console.map(str::to_owned),
+        served_domains: None,
     }
 }
 
@@ -84,6 +86,7 @@ async fn console_moves_and_returns_to_its_default() {
             public_url: "https://sid.example.com/".into(),
             public_url_overridden: false,
             console_url: "https://sid.example.com/admin/".into(),
+            served_domains: Vec::new(),
         }
     );
     for (given, served) in [
@@ -341,7 +344,8 @@ async fn the_settings_snapshot_follows_changes() {
         storage.clone(),
         test_jwt().shared_verifier(),
         test_revocation(),
-        test_key_manager(),
+        common::test_mail_settings(storage.clone()),
+        common::test_federation_site(storage.clone()),
         web.clone(),
     );
     assert!(web.last().is_none());
@@ -406,10 +410,14 @@ async fn cors_admits_the_console_on_a_sibling_host() {
         storage.clone(),
         test_jwt().shared_verifier(),
         test_revocation(),
-        test_key_manager(),
+        common::test_mail_settings(storage.clone()),
+        common::test_federation_site(storage.clone()),
         web.clone(),
     );
-    let cors = sid_server::serve::ConsoleOrigin(web.clone());
+    let cors = sid_server::serve::AdmittedOrigins {
+        web: web.clone(),
+        pages: common::action_pages(storage.clone()),
+    };
     // Nothing read yet: nothing admitted.
     assert!(!cors.admits("https://admin.example.com"));
     web.recent().await.unwrap();
@@ -427,6 +435,78 @@ async fn cors_admits_the_console_on_a_sibling_host() {
     assert!(!cors.admits("null"));
 }
 
+// Sign-ins that come together read the applications' pages once, and the
+// next ones within the second not at all. Bug prevented: a burst of sign-ins
+// that each reads every application's pages.
+#[tokio::test]
+async fn concurrent_requests_share_one_read_of_the_frontends() {
+    let storage = Arc::new(MockStorage::new());
+    let pages = common::action_pages(storage.clone());
+    let asked = (0..32).map(|_| pages.serves("https://old.example.com"));
+    for served in futures::future::join_all(asked).await {
+        assert!(!served.unwrap());
+    }
+    assert!(!pages.serves("https://old.example.com").await.unwrap());
+    assert_eq!(storage.inner.lock().unwrap().application_pages_reads, 1);
+}
+
+// CORS admits an application's frontend by its exact origin as last read,
+// the former one too while links sent there still open, and neither once its
+// address is ended. Bug prevented: a registered sign-in or reset page on
+// another origin whose every call the browser blocks.
+#[tokio::test]
+async fn cors_admits_the_frontends_of_applications() {
+    use sid_core::models::{Application, ApplicationId, ApplicationPages, AuditEntry, PagePurpose};
+    use sid_plugin::ClientResourceRegistry as _;
+    use structured_proxy::hooks::CorsOrigins as _;
+    let storage = Arc::new(MockStorage::new());
+    let pages = common::action_pages(storage.clone());
+    let cors = sid_server::serve::AdmittedOrigins {
+        web: common::test_web_settings(storage.clone()),
+        pages: pages.clone(),
+    };
+    let at = |frontend: &str, current: Option<&ApplicationPages>| {
+        let paths = [(PagePurpose::PasswordReset, "/reset".to_owned())];
+        ApplicationPages::register(frontend, paths, current).unwrap()
+    };
+    let (old, new) = ("https://old.example.com", "https://new.example.com:8443");
+    let first = at(old, None);
+    let now = jiff::Timestamp::now();
+    let app = Application {
+        id: ApplicationId::generate(),
+        project_id: sid_core::models::ProjectId::SYSTEM,
+        name: "Shop".into(),
+        system: None,
+        operated_by_organization: false,
+        pages: Some(first.clone()),
+        revision: 0,
+        created_at: now,
+        updated_at: now,
+    };
+    let audit = || AuditEntry::system("test", "pages").into();
+    storage
+        .create_application(&app, None, None, audit())
+        .await
+        .unwrap();
+    // Nothing read yet: nothing admitted.
+    assert!(!cors.admits(old));
+    pages.refresh_frontends().await.unwrap();
+    assert!(cors.admits(old));
+    for other in [new, "https://new.example.com", "http://old.example.com"] {
+        assert!(!cors.admits(other), "{other}");
+    }
+
+    let moved = at(new, Some(&first));
+    for (registered, former) in [(moved.clone(), true), (moved.end_previous(), false)] {
+        let mut app = storage.get_application(app.id).await.unwrap().unwrap();
+        app.pages = Some(registered);
+        assert!(storage.update_application(&app, audit()).await.unwrap());
+        pages.refresh_frontends().await.unwrap();
+        assert!(cors.admits(new));
+        assert_eq!(cors.admits(old), former);
+    }
+}
+
 // The browser session is admitted only from the installation's own pages,
 // matched as whole origins: the public URL's and, once placed on its own
 // host, the console's. A sibling host of the same site, another scheme or
@@ -442,10 +522,11 @@ async fn the_browser_session_admits_only_the_installations_own_origins() {
         storage.clone(),
         test_jwt().shared_verifier(),
         test_revocation(),
-        test_key_manager(),
+        common::test_mail_settings(storage.clone()),
+        common::test_federation_site(storage.clone()),
         web.clone(),
     );
-    let pages = sid_server::serve::InstallationPages(web.clone());
+    let pages = sid_server::serve::InstallationPages::new(web.clone(), None);
     assert!(pages.admits("https://sid.example.com").await);
 
     svc.update_installation_addresses(from(
@@ -466,6 +547,31 @@ async fn the_browser_session_admits_only_the_installations_own_origins() {
         "https://sid.example.com.evil.example.net",
         "null",
         "",
+    ] {
+        assert!(!pages.admits(other).await, "{other}");
+    }
+}
+
+// Account pages the deployment serves at an address of their own are the
+// installation's pages too; only that exact origin is. Bug prevented: a
+// sign-in at such a cabinet stopping at its consent page, whose every call
+// with the session was refused as another site's.
+#[tokio::test]
+async fn the_browser_session_admits_the_account_pages_at_their_own_address() {
+    use sid_infra::authn::access::AdmittedOrigins as _;
+    let web = common::test_web_settings(Arc::new(MockStorage::new()));
+    let account =
+        sid_authn::system_integration::AccountPages::new("https://id.example.com/account/")
+            .unwrap();
+    let pages = sid_server::serve::InstallationPages::new(web, Some(&account));
+    assert!(pages.admits("https://sid.example.com").await);
+    assert!(pages.admits("https://id.example.com").await);
+    for other in [
+        "http://id.example.com",
+        "https://id.example.com:8443",
+        "https://other.id.example.com",
+        "https://example.com",
+        "null",
     ] {
         assert!(!pages.admits(other).await, "{other}");
     }

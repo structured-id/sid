@@ -72,8 +72,47 @@ pub struct WebSettings {
     /// installation takes its own from its settings and stores none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub passkey_sign_in: Option<PasskeySignIn>,
+    /// The domains the installation answers for besides the hosts it is
+    /// entered at, in order of domain, each once.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub served_domains: Vec<ServedDomain>,
     /// Changes of these settings so far: 0 while never changed.
     pub revision: u64,
+}
+
+/// A domain the installation answers for as a site of the federation. It is
+/// a route: it proves no ownership of the domain and allows nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServedDomain {
+    /// The whole domain ([`is_full_domain`]).
+    pub domain: String,
+    /// The exact address of the installation that serves it.
+    pub mount: String,
+}
+
+/// Whether `name` has host name syntax, RFC 1035 §2.3.1 as relaxed by RFC
+/// 1123 §2.1 (labels may start with a digit); an internationalized name
+/// appears in its A-label form.
+pub fn is_host_name(name: &str) -> bool {
+    name.len() <= 253
+        && name.split('.').all(|label| {
+            (1..=63).contains(&label.len())
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
+/// Whether `name` is a whole domain in the one spelling domains are compared
+/// in: a host name of at least two labels, lowercase, without a final dot,
+/// and no IP address.
+pub fn is_full_domain(name: &str) -> bool {
+    is_host_name(name)
+        && name.contains('.')
+        && !name.bytes().any(|b| b.is_ascii_uppercase())
+        && name.parse::<core::net::Ipv4Addr>().is_err()
 }
 
 /// The installation's main passkey sign-in: the WebAuthn RP ID its

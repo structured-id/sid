@@ -10,10 +10,10 @@ use common::mock_storage::MockStorage;
 use common::{issue_admin_token, test_jwt, test_key_manager, test_revocation};
 use secrecy::{ExposeSecret, SecretBox};
 use sid::email_provider::{SMTP_PASSWORD_CONTEXT, XOAUTH2_CLIENT_SECRET_CONTEXT};
-use sid_core::models::{AuditEntry, EmailProviderConfig, SmtpAuthMethod, SmtpEncryption};
+use sid_core::models::{AuditEntry, EmailProviderConfig, MailServer, SmtpAuthMethod};
 use sid_plugin::StorageBackend;
 use sid_proto::sid::v1::admin::realm_service_server::RealmService;
-use sid_proto::sid::v1::admin::{EmailSettings, SmtpAuthType, XoAuth2ProviderType};
+use sid_proto::sid::v1::admin::{EmailProvider, EmailSettings, SmtpAuthType};
 use sid_server::grpc::realm_service::RealmServiceImpl;
 use std::sync::Arc;
 use tonic::Request;
@@ -34,7 +34,8 @@ fn services() -> (RealmServiceImpl, Arc<MockStorage>) {
         storage.clone(),
         test_jwt().shared_verifier(),
         test_revocation(),
-        test_key_manager(),
+        common::test_mail_settings(storage.clone()),
+        common::test_federation_site(storage.clone()),
         common::test_web_settings(storage.clone()),
     );
     (svc, storage)
@@ -57,6 +58,7 @@ async fn assert_sealed(stored: &str, context: &str, plain: &str) {
 async fn smtp_password_is_stored_sealed() {
     let (svc, storage) = services();
     svc.update_email_settings(admin(EmailSettings {
+        provider: EmailProvider::Custom as i32,
         smtp_host: "smtp.sid.example.com".into(),
         smtp_port: 587,
         from_address: "noreply@sid.example.com".into(),
@@ -75,24 +77,40 @@ async fn smtp_password_is_stored_sealed() {
     )
     .await;
 
-    // Updating the host without a password keeps the stored one.
-    svc.update_email_settings(admin(EmailSettings {
-        smtp_host: "smtp2.sid.example.com".into(),
+    // Changing the sender without a password keeps the stored one.
+    let renamed = EmailSettings {
+        provider: EmailProvider::Custom as i32,
+        smtp_host: "smtp.sid.example.com".into(),
         smtp_port: 587,
-        from_address: "noreply@sid.example.com".into(),
+        from_address: "accounts@sid.example.com".into(),
         auth_type: SmtpAuthType::UsernamePassword as i32,
         username: "mailer".into(),
         ..Default::default()
-    }))
-    .await
-    .unwrap();
+    };
+    svc.update_email_settings(admin(renamed.clone()))
+        .await
+        .unwrap();
     let stored = storage.get_email_provider_config().await.unwrap().unwrap();
+    assert_eq!(stored.from_address, "accounts@sid.example.com");
     assert_sealed(
         stored.password.expose_secret(),
         SMTP_PASSWORD_CONTEXT,
         "correct horse battery",
     )
     .await;
+
+    // Another server never receives the password kept for this one: it is
+    // named anew, or the change is refused and nothing is stored.
+    let refused = svc
+        .update_email_settings(admin(EmailSettings {
+            smtp_host: "smtp2.sid.example.com".into(),
+            ..renamed
+        }))
+        .await
+        .expect_err("the stored password was carried to another server");
+    assert_eq!(refused.code(), tonic::Code::InvalidArgument);
+    let kept = storage.get_email_provider_config().await.unwrap().unwrap();
+    assert_eq!(kept.server, stored.server);
 }
 
 /// An XOAUTH2 client secret is stored sealed for its own field.
@@ -100,12 +118,11 @@ async fn smtp_password_is_stored_sealed() {
 async fn xoauth2_client_secret_is_stored_sealed() {
     let (svc, storage) = services();
     svc.update_email_settings(admin(EmailSettings {
-        smtp_host: "smtp.office365.com".into(),
-        smtp_port: 587,
+        provider: EmailProvider::Microsoft365 as i32,
         from_address: "noreply@sid.example.com".into(),
         auth_type: SmtpAuthType::Xoauth2 as i32,
         username: "mailer@sid.example.com".into(),
-        xoauth2_provider: XoAuth2ProviderType::Xoauth2ProviderTypeM365 as i32,
+        xoauth2_tenant_id: "tenant".into(),
         xoauth2_client_id: "client".into(),
         xoauth2_client_secret: "xoauth-secret-value".into(),
         ..Default::default()
@@ -130,12 +147,10 @@ async fn unsealed_stored_credential_is_refused() {
     storage
         .upsert_email_provider_config(
             &EmailProviderConfig {
-                smtp_host: "smtp.sid.example.com".into(),
-                smtp_port: 587,
+                server: MailServer::GoogleRelay,
                 from_address: "noreply@sid.example.com".into(),
                 from_display_name: String::new(),
                 reply_to: String::new(),
-                encryption: SmtpEncryption::Starttls,
                 auth_type: SmtpAuthMethod::UsernamePassword,
                 username: "mailer".into(),
                 password: SecretBox::new(Box::new("plain-password".into())),
@@ -146,7 +161,7 @@ async fn unsealed_stored_credential_is_refused() {
         .await
         .unwrap();
     let err = svc
-        .test_email_connection(admin(()))
+        .send_test_email(admin(()))
         .await
         .expect_err("a clear credential was used");
     assert_eq!(err.code(), tonic::Code::Internal);

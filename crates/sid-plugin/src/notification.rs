@@ -76,6 +76,28 @@ pub struct RenderedMessage {
 
     /// Original event type that triggered this notification.
     pub event_type: String,
+
+    /// The address a push opens when it is chosen; the other channels carry
+    /// theirs in the body.
+    pub opens: Option<String>,
+}
+
+/// `text` as HTML text or a quoted attribute value of a message's body: a
+/// name somebody chose stays text, and a link's query joins its pairs with
+/// `&`, which HTML reads as the start of a reference.
+pub fn html(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            '"' => escaped.push_str("&quot;"),
+            '\'' => escaped.push_str("&#39;"),
+            c => escaped.push(c),
+        }
+    }
+    escaped
 }
 
 /// Notification priority levels.
@@ -93,8 +115,9 @@ pub enum NotificationPriority {
 /// Receipt from a successful delivery attempt.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeliveryReceipt {
-    /// Provider-assigned message ID.
-    pub message_id: String,
+    /// What the provider calls the message. `None`: it took the message and
+    /// named it nothing, which is no reason to send it again.
+    pub message_id: Option<String>,
 
     /// Channel that delivered the message.
     pub channel: String,
@@ -195,6 +218,17 @@ pub trait NotificationChannel: Send + Sync {
 
     /// Health check for this channel.
     async fn health(&self) -> Result<ChannelHealth, DeliveryError>;
+}
+
+/// The channel browsers subscribe to.
+pub trait WebPushSender: NotificationChannel {
+    /// The key a page subscribes with (`applicationServerKey`, RFC 8292
+    /// §3.2): the P-256 point, 65 octets uncompressed.
+    fn application_server_key(&self) -> &[u8];
+
+    /// Refuse a subscription no message could be sent to: its keys, or an
+    /// endpoint this channel does not reach.
+    fn check(&self, subscription: &WebPushSubscription) -> Result<(), DeliveryError>;
 }
 
 #[cfg(test)]

@@ -70,6 +70,7 @@ fn test_rendered_message_serde() {
         body_text: Some("New login from unknown device".into()),
         priority: NotificationPriority::Critical,
         event_type: "sid.session.created.v1".into(),
+        opens: None,
     };
 
     let json = serde_json::to_string(&msg).unwrap();
@@ -106,7 +107,7 @@ async fn test_notification_channel_object_safety() {
             _message: &RenderedMessage,
         ) -> Result<DeliveryReceipt, DeliveryError> {
             Ok(DeliveryReceipt {
-                message_id: "msg_001".into(),
+                message_id: Some("msg_001".into()),
                 channel: "test".into(),
                 timestamp: Timestamp::now(),
                 provider: "dummy".into(),

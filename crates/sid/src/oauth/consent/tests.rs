@@ -135,6 +135,7 @@ fn a_retry_matches_only_the_recorded_decision() {
             .collect(),
         presented: Vec::new(),
         attested: Vec::new(),
+        link_invitation: false,
     };
     let first = [
         ("email", ClaimSharing::Subscribed),
@@ -165,6 +166,7 @@ fn a_retry_matches_only_the_recorded_decision() {
         absent,
         presented: Vec::new(),
         attested: Vec::new(),
+        invitation: InvitationDecision::Declined,
     };
     let same = |given: &[(&str, ClaimSharing)]| same_choices(&recorded, &submitted(given));
     let whole = [
@@ -236,6 +238,15 @@ fn a_retry_matches_only_the_recorded_decision() {
         ("middle_name", ClaimSharing::None),
     ]));
     assert!(!same_choices(&recorded, &SubmittedDecision::Deny));
+    // Accepting the invitation the holder declined is another decision.
+    let mut accepting = submitted(&whole);
+    if let SubmittedDecision::Approve {
+        link_invitation, ..
+    } = &mut accepting
+    {
+        *link_invitation = true;
+    }
+    assert!(!same_choices(&recorded, &accepting));
 }
 
 /// Claims the scopes ask for (OIDC Core 1.0 §5.4) join the review as

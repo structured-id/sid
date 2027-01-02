@@ -34,7 +34,7 @@ impl Recorded {
 
 #[async_trait]
 impl AuthMailDelivery for Recorded {
-    async fn deliver(&self, mail: &OwedMail) -> Result<String, MailError> {
+    async fn deliver(&self, mail: &OwedMail) -> Result<Option<String>, MailError> {
         match self.answer {
             Answer::Unavailable => {
                 return Err(MailError::Unavailable(
@@ -50,7 +50,7 @@ impl AuthMailDelivery for Recorded {
             mail.secret.expose_secret().to_owned(),
             mail.expires_minutes,
         ));
-        Ok(uuid::Uuid::now_v7().to_string())
+        Ok(Some(uuid::Uuid::now_v7().to_string()))
     }
 }
 

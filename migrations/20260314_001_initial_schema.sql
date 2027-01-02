@@ -377,12 +377,13 @@ CREATE TABLE email_policy_activations (
 
 CREATE TABLE email_provider_config (
     id uuid NOT NULL,
-    smtp_host text DEFAULT ''::text NOT NULL,
-    smtp_port integer DEFAULT 587 NOT NULL,
+    provider text NOT NULL,
+    smtp_host text,
+    smtp_port integer,
+    encryption text,
     from_address text DEFAULT ''::text NOT NULL,
     from_display_name text DEFAULT ''::text NOT NULL,
     reply_to text DEFAULT ''::text NOT NULL,
-    encryption text DEFAULT 'starttls'::text NOT NULL,
     auth_type text DEFAULT 'none'::text NOT NULL,
     username text DEFAULT ''::text NOT NULL,
     password_enc text DEFAULT ''::text NOT NULL,
@@ -394,7 +395,8 @@ CREATE TABLE email_provider_config (
     oauth2_client_secret text,
     oauth2_service_account_key text,
     oauth2_token_endpoint text,
-    CONSTRAINT email_provider_config_pkey PRIMARY KEY (id)
+    CONSTRAINT email_provider_config_pkey PRIMARY KEY (id),
+    CONSTRAINT email_provider_config_server_check CHECK ((num_nonnulls(smtp_host, smtp_port, encryption) = CASE provider WHEN 'custom'::text THEN 3 ELSE 0 END))
 );
 
 CREATE TABLE enrollment_policy (
@@ -652,6 +654,11 @@ CREATE TABLE magic_link_sessions (
     id uuid NOT NULL,
     email text NOT NULL,
     destination text NOT NULL,
+    -- The page the link opens, and the application whose page it is. No
+    -- foreign key: a link of an application since removed is not sent.
+    page_url text NOT NULL,
+    application_id uuid,
+    page_registration uuid,
     token_hash text NOT NULL,
     sealed_token bytea NOT NULL,
     consumed boolean DEFAULT false NOT NULL,
@@ -943,6 +950,19 @@ CREATE TABLE notification_preferences (
     CONSTRAINT notification_preferences_profile_id_fkey FOREIGN KEY (profile_id) REFERENCES profiles(id) ON DELETE CASCADE
 );
 
+-- session_id names no foreign key: a subscription outlives the session's
+-- expiry and is dropped by its sign-out or revocation.
+CREATE TABLE push_subscriptions (
+    endpoint bytea NOT NULL,
+    profile_id uuid NOT NULL,
+    session_id uuid,
+    sealed bytea NOT NULL,
+    set_at timestamp with time zone NOT NULL,
+    CONSTRAINT push_subscriptions_pkey PRIMARY KEY (endpoint),
+    CONSTRAINT push_subscriptions_endpoint_check CHECK (octet_length(endpoint) = 32),
+    CONSTRAINT push_subscriptions_profile_id_fkey FOREIGN KEY (profile_id) REFERENCES profiles(id) ON DELETE CASCADE
+);
+
 CREATE TABLE oidc_issuers (
     id uuid NOT NULL,
     handle text NOT NULL,
@@ -971,6 +991,10 @@ CREATE TABLE password_reset_sessions (
     profile_id uuid NOT NULL,
     email character varying(255) NOT NULL,
     destination text NOT NULL,
+    -- As in magic_link_sessions.
+    page_url text NOT NULL,
+    application_id uuid,
+    page_registration uuid,
     token_hash bytea NOT NULL,
     sealed_token bytea NOT NULL,
     status character varying(20) DEFAULT 'pending'::character varying NOT NULL,
@@ -1284,6 +1308,9 @@ CREATE TABLE sessions (
     issued_sub uuid,
     external_sign_in text,
     own_use integer,
+    -- The invite this sign-in is about; only accepted_invitations says
+    -- whether an application's user accepted it.
+    invitation uuid,
     CONSTRAINT sessions_own_use CHECK (((own_use IS NULL) OR ((own_use >= 0) AND (client_id IS NOT NULL)))),
     CONSTRAINT sessions_external_sign_in CHECK ((external_sign_in = ANY (ARRAY['upstream'::text, 'federated'::text]))),
     CONSTRAINT sessions_issued_subject CHECK ((((issuer_id IS NULL) AND (issued_sub IS NULL)) OR ((issuer_id IS NOT NULL) AND (issued_sub IS NOT NULL) AND (client_id IS NOT NULL)))),
@@ -1386,6 +1413,8 @@ CREATE TABLE applications (
     updated_at timestamp with time zone NOT NULL,
     system_integration text,
     operated_by_organization boolean NOT NULL,
+    -- The pages the application's frontend serves, read and written whole.
+    pages jsonb,
     CONSTRAINT applications_revision_check CHECK ((revision >= 0)),
     CONSTRAINT applications_id_project_id_key UNIQUE (id, project_id),
     CONSTRAINT applications_pkey PRIMARY KEY (id),
@@ -1635,6 +1664,29 @@ CREATE TABLE invites (
     active boolean DEFAULT true NOT NULL,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     created_by_machine uuid,
+    -- The page the invite's link opens; null for a code without a link.
+    page_url text,
+    application_id uuid,
+    page_registration uuid,
+    -- The other installation told of the invite, kept once; the nil pair is
+    -- the federation's platform.
+    receiver_organization uuid,
+    receiver_site uuid,
+    -- Whom the invite is addressed to, null for one shared by hand; a mailbox
+    -- with its address, sealed for the invite.
+    addressee text,
+    addressee_mailbox bytea,
+    -- Who invites and to what, as the inviting application words it.
+    display_inviter text,
+    display_destination text,
+    -- What the application attached for itself, returned only with an
+    -- acceptance; dropped when no acceptance can return it any more.
+    application_payload bytea,
+    CONSTRAINT invites_application_payload CHECK ((octet_length(application_payload) <= 4096)),
+    CONSTRAINT invites_addressee CHECK ((addressee IN ('mailbox', 'local_holder', 'federated_holder'))),
+    CONSTRAINT invites_addressed_mailbox CHECK (((addressee IS NOT DISTINCT FROM 'federated_holder') OR ((addressee IS NOT DISTINCT FROM 'mailbox') = (addressee_mailbox IS NOT NULL)))),
+    CONSTRAINT invites_whole_display CHECK (((display_inviter IS NULL) = (display_destination IS NULL))),
+    CONSTRAINT invites_whole_receiver CHECK (((receiver_organization IS NULL) = (receiver_site IS NULL))),
     CONSTRAINT invites_one_creator CHECK (((created_by IS NULL) <> (created_by_machine IS NULL))),
     CONSTRAINT invites_pkey PRIMARY KEY (id),
     CONSTRAINT invites_created_by_fkey FOREIGN KEY (created_by) REFERENCES profiles(id),
@@ -1743,8 +1795,11 @@ CREATE TABLE authorization_codes (
     presentation bytea,
     issuer_site_certificate bytea,
     issuer_site_chain bytea,
+    invitation_confirmation bytea,
     external_sign_in text,
     own_use integer,
+    -- The invite redeeming the code accepts, if it is for one.
+    invitation uuid,
     CONSTRAINT authorization_codes_own_use CHECK ((own_use >= 0)),
     CONSTRAINT authorization_codes_issuer_site CHECK (((issuer_site_certificate IS NULL) = (issuer_site_chain IS NULL))),
     CONSTRAINT authorization_codes_external_sign_in CHECK ((external_sign_in = ANY (ARRAY['upstream'::text, 'federated'::text]))),
@@ -1773,6 +1828,10 @@ CREATE TABLE authorization_operations (
     claim_requests jsonb NOT NULL,
     site_request jsonb,
     held_disclosure bytea,
+    requested_invitation bytea,
+    -- The invite of this installation the request named, when it is for the
+    -- Profile signing in.
+    invitation uuid,
     session_id uuid NOT NULL,
     profile_id uuid NOT NULL,
     status text NOT NULL,
@@ -1785,6 +1844,7 @@ CREATE TABLE authorization_operations (
     CONSTRAINT authorization_operations_status_check CHECK ((status = ANY (ARRAY['awaiting_consent'::text, 'awaiting_presentation'::text, 'approved'::text, 'presented'::text, 'denied'::text, 'completed'::text, 'expired'::text]))),
     CONSTRAINT authorization_operations_revision_check CHECK ((revision >= 0)),
     CONSTRAINT authorization_operations_held_disclosure_check CHECK (((held_disclosure IS NULL) OR ((octet_length(held_disclosure) = 32) AND (site_request IS NOT NULL)))),
+    CONSTRAINT authorization_operations_requested_invitation_check CHECK (((requested_invitation IS NULL) OR ((octet_length(requested_invitation) = 48) AND (site_request IS NOT NULL)))),
     CONSTRAINT authorization_operations_issuer_id_fkey FOREIGN KEY (issuer_id) REFERENCES oidc_issuers(id),
     CONSTRAINT authorization_operations_resource_id_fkey FOREIGN KEY (resource_id) REFERENCES protected_resources(id),
     CONSTRAINT authorization_operations_session_id_fkey FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE,
@@ -1861,6 +1921,29 @@ CREATE TABLE invite_redemptions (
     CONSTRAINT invite_redemptions_credential_id_fkey FOREIGN KEY (credential_id) REFERENCES credentials(id) ON DELETE SET NULL,
     CONSTRAINT invite_redemptions_invite_id_fkey FOREIGN KEY (invite_id) REFERENCES invites(id) ON DELETE CASCADE,
     CONSTRAINT invite_redemptions_profile_id_fkey FOREIGN KEY (profile_id) REFERENCES profiles(id) ON DELETE CASCADE
+);
+
+-- The invites delivered to Profiles by their usernames, and which of them
+-- the Profile took off its list.
+CREATE TABLE received_invitations (
+    profile_id uuid NOT NULL,
+    invite_id uuid NOT NULL,
+    received_at timestamp with time zone NOT NULL,
+    dismissed boolean NOT NULL,
+    CONSTRAINT received_invitations_pkey PRIMARY KEY (profile_id, invite_id),
+    CONSTRAINT received_invitations_invite_id_fkey FOREIGN KEY (invite_id) REFERENCES invites(id) ON DELETE CASCADE,
+    CONSTRAINT received_invitations_profile_id_fkey FOREIGN KEY (profile_id) REFERENCES profiles(id) ON DELETE CASCADE
+);
+
+-- The invites Profiles accepted in a completed sign-in to the application
+-- each invite is for.
+CREATE TABLE accepted_invitations (
+    invite_id uuid NOT NULL,
+    profile_id uuid NOT NULL,
+    accepted_at timestamp with time zone NOT NULL,
+    CONSTRAINT accepted_invitations_pkey PRIMARY KEY (invite_id, profile_id),
+    CONSTRAINT accepted_invitations_invite_id_fkey FOREIGN KEY (invite_id) REFERENCES invites(id) ON DELETE CASCADE,
+    CONSTRAINT accepted_invitations_profile_id_fkey FOREIGN KEY (profile_id) REFERENCES profiles(id) ON DELETE CASCADE
 );
 
 CREATE TABLE oauth2_clients (
@@ -2132,6 +2215,8 @@ CREATE INDEX idx_anomaly_events_timestamp ON anomaly_events USING btree ("timest
 
 CREATE INDEX idx_applications_project ON applications USING btree (project_id);
 
+CREATE INDEX idx_applications_pages ON applications USING btree (id) WHERE (pages IS NOT NULL);
+
 CREATE INDEX idx_auth_codes_expires ON authorization_codes USING btree (expires_at);
 
 CREATE INDEX idx_branding_configs_project_id ON branding_configs USING btree (project_id);
@@ -2202,6 +2287,10 @@ CREATE INDEX idx_initial_access_tokens_project ON initial_access_tokens USING bt
 CREATE INDEX idx_invite_redemptions_order ON invite_redemptions USING btree (invite_id, redeemed_at, profile_id);
 
 CREATE INDEX idx_invite_redemptions_profile ON invite_redemptions USING btree (profile_id);
+
+CREATE INDEX idx_received_invitations_invite ON received_invitations USING btree (invite_id);
+
+CREATE INDEX idx_accepted_invitations_profile ON accepted_invitations USING btree (profile_id);
 
 CREATE INDEX idx_invites_active ON invites USING btree (active, created_at DESC);
 
@@ -2307,6 +2396,10 @@ CREATE INDEX idx_native_generations_session ON native_generations USING btree (s
 CREATE UNIQUE INDEX idx_native_generations_successor ON native_generations USING btree (successor_id) WHERE (successor_id IS NOT NULL);
 
 CREATE INDEX idx_native_credentials_generation ON native_credentials USING btree (generation_id);
+
+CREATE INDEX idx_push_subscriptions_profile ON push_subscriptions USING btree (profile_id);
+
+CREATE INDEX idx_push_subscriptions_session ON push_subscriptions USING btree (session_id);
 
 CREATE INDEX idx_refresh_tokens_family ON refresh_tokens USING btree (family_id);
 

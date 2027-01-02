@@ -44,9 +44,11 @@ use sid_proto::sid::v1::{
 };
 use tracing::{info, warn};
 
+use crate::paging::{next_page, page_limit, page_offset};
 use crate::wire::{FieldError, wire_id};
 
 mod mappings;
+mod pages;
 mod view;
 
 use sid_authn::registered_client::client_view as client_to_proto;
@@ -291,6 +293,9 @@ pub struct Projects {
     /// What registering another organization's federation site needs; an
     /// installation without it registers none.
     sites: Option<SiteRegistrar>,
+    /// Checks a registered sign-in page against the host that signs in
+    /// there; an engine whose host serves no browser sign-in checks none.
+    action_pages: Option<Arc<crate::action_pages::ActionPages>>,
 }
 
 /// What registers another organization's federation site as a client here:
@@ -376,7 +381,16 @@ impl Projects {
             issuer,
             signers,
             sites: None,
+            action_pages: None,
         }
+    }
+
+    /// The same management, checking the sign-in pages applications register
+    /// with `pages`.
+    #[must_use]
+    pub fn with_action_pages(mut self, pages: Arc<crate::action_pages::ActionPages>) -> Self {
+        self.action_pages = Some(pages);
+        self
     }
 
     /// Refuse `client` when its issuer signs no ID token in the algorithm
@@ -1044,17 +1058,15 @@ impl Projects {
         req: ListProjectsRequest,
     ) -> Result<ListProjectsResponse, ProjectError> {
         Self::admin(caller)?;
-        let limit = if req.page_size > 0 {
-            req.page_size as u64
-        } else {
-            50
-        };
+        // A negative size asks for the default, as an absent one does.
+        let limit = page_limit(u32::try_from(req.page_size).unwrap_or(0));
+        let offset = page_offset(&req.page_token)?;
 
-        let projects = self.storage.list_projects(0, limit).await?;
+        let projects = self.storage.list_projects(offset, limit).await?;
 
         Ok(ListProjectsResponse {
             projects: projects.iter().map(project_to_proto).collect(),
-            next_page_token: String::new(),
+            next_page_token: next_page(offset, limit, projects.len()),
         })
     }
 
@@ -1202,15 +1214,13 @@ impl Projects {
     ) -> Result<ListApplicationsResponse, ProjectError> {
         Self::admin(caller)?;
         let project_id = wire_id(req.project_id.as_ref(), "project_id")?;
-        let limit = if req.page_size > 0 {
-            req.page_size as u64
-        } else {
-            50
-        };
+        // A negative size asks for the default, as an absent one does.
+        let limit = page_limit(u32::try_from(req.page_size).unwrap_or(0));
+        let offset = page_offset(&req.page_token)?;
 
         let apps = self
             .storage
-            .list_applications_by_project(project_id, 0, limit)
+            .list_applications_by_project(project_id, offset, limit)
             .await?;
 
         let mut applications = Vec::with_capacity(apps.len());
@@ -1219,7 +1229,7 @@ impl Projects {
         }
         Ok(ListApplicationsResponse {
             applications,
-            next_page_token: String::new(),
+            next_page_token: next_page(offset, limit, apps.len()),
         })
     }
 
@@ -1267,6 +1277,29 @@ impl Projects {
                     }
                     app.operated_by_organization = operated;
                 }
+                if let Some(requested) = &req.pages {
+                    if app.system.is_some() {
+                        return Err(ProjectError::SystemManaged {
+                            application: app.id,
+                            what: "its pages follow the deployment",
+                        }
+                        .into());
+                    }
+                    let pages = self.registered_pages(requested, app.pages.as_ref()).await?;
+                    if pages.is_some()
+                        && self
+                            .storage
+                            .oauth2_client_of_application(app.id)
+                            .await?
+                            .is_some_and(|client| client.participant_admission.is_some())
+                    {
+                        return Err(pages::site_has_no_pages().into());
+                    }
+                    app.pages = pages;
+                }
+                if req.end_previous_pages {
+                    app.pages = app.pages.map(model::ApplicationPages::end_previous);
+                }
                 app.updated_at = jiff::Timestamp::now();
                 // The application as this edit leaves it: the store applies
                 // the edit only to the revision it was read at.
@@ -1279,7 +1312,7 @@ impl Projects {
                         "application.update",
                         app.id.to_string(),
                     )
-                    .with_metadata(operating_authority(&app)),
+                    .with_metadata(pages::audited(&app)),
                 )
                 .with_operation(command.completion(view.encode_to_vec()));
                 if !self.storage.update_application(&app, ctx).await? {
@@ -1443,6 +1476,9 @@ impl Projects {
                     .ok_or(ProjectError::MissingField("settings"))?;
                 if app.operated_by_organization && settings.participant_admission.is_some() {
                     return Err(site_operated_elsewhere("settings.participant_admission").into());
+                }
+                if app.pages.is_some() && settings.participant_admission.is_some() {
+                    return Err(pages::site_has_no_pages().into());
                 }
                 let site = self.site_client(&settings, None).await?;
                 // A federation site's application is its client alone: its
@@ -1834,6 +1870,7 @@ impl Projects {
             name: req.client_name.clone(),
             system: None,
             operated_by_organization: false,
+            pages: None,
             revision: 0,
             created_at: now,
             updated_at: now,
@@ -2270,6 +2307,13 @@ impl Projects {
         if site.is_some() && req.operated_by_organization {
             return Err(site_operated_elsewhere("operated_by_organization").into());
         }
+        let pages = match &req.pages {
+            Some(requested) => self.registered_pages(requested, None).await?,
+            None => None,
+        };
+        if site.is_some() && pages.is_some() {
+            return Err(pages::site_has_no_pages().into());
+        }
 
         let now = jiff::Timestamp::now();
         let app = model::Application {
@@ -2278,6 +2322,7 @@ impl Projects {
             name: req.name,
             system: None,
             operated_by_organization: req.operated_by_organization,
+            pages,
             revision: 0,
             created_at: now,
             updated_at: now,
@@ -2308,7 +2353,7 @@ impl Projects {
                 "application.create",
                 app.id.to_string(),
             )
-            .with_metadata(operating_authority(&app)),
+            .with_metadata(pages::audited(&app)),
         )
         .with_operation(command.completion(recorded.encode_to_vec()));
         self.storage

@@ -57,6 +57,7 @@ async fn key_client(jwks: Option<ClientKeySet>) -> TestServices {
         name: "Account API".into(),
         system: None,
         operated_by_organization: false,
+        pages: None,
         revision: 0,
         created_at: now,
         updated_at: now,

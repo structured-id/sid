@@ -11,7 +11,7 @@ use crate::common;
 use std::sync::Arc;
 
 use common::mock_storage::MockStorage;
-use common::{TestServices, issue_admin_token, test_key_manager};
+use common::{TestServices, issue_admin_token};
 use sid_authz::cedar::CedarService;
 use sid_core::models::ProfileId;
 use sid_infra::grpc_error::DOMAIN_SID;
@@ -216,7 +216,8 @@ async fn services(svc: TestServices) -> sid_serve::Services {
                 storage.clone(),
                 tokens,
                 revocation_cache,
-                test_key_manager(),
+                common::test_mail_settings(storage.clone()),
+                common::test_federation_site(storage.clone()),
                 common::test_web_settings(storage),
             ),
         ))

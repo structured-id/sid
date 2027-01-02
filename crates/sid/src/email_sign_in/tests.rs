@@ -216,7 +216,10 @@ async fn a_mailed_proof_ends_with_the_access_it_was_requested_under() {
                     email.verify_code(&codes, attempt(), request).await
                 }
                 Mailed::Link => {
-                    let asked = email.request_link(&links, &address).await.unwrap();
+                    let page =
+                        url::Url::parse("https://id.sid.example.com/account/verify").unwrap();
+                    let page = sid_core::models::BoundPage::own(page);
+                    let asked = email.request_link(&links, &address, page).await.unwrap();
                     let session = wire_id(asked.magic_link_id.as_ref(), "magic_link_id")
                         .unwrap()
                         .into_uuid();

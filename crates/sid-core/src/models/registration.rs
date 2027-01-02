@@ -2,9 +2,9 @@
 //! New-account unit committed by the storage layer in one transaction.
 
 use super::{
-    Credential, EmailLabel, HistoryCommit, PhoneLabel, Principal, PrincipalId, PrincipalType,
-    Profile, ProfileEmail, ProfileEmailId, ProfilePhone, ProfilePhoneId, RegistrationSource,
-    WebAuthnUserHandle,
+    Credential, EmailLabel, HistoryCommit, InviteId, PhoneLabel, PresentedInvite, Principal,
+    PrincipalId, PrincipalType, Profile, ProfileEmail, ProfileEmailId, ProfilePhone,
+    ProfilePhoneId, RegistrationSource, WebAuthnUserHandle,
 };
 use super::{EnrollmentMode, EnrollmentPolicy, SecurityPolicy};
 use crate::enrollment::{EnrollmentDecision, EnrollmentDenialReason, evaluate_enrollment};
@@ -53,8 +53,8 @@ impl SignupIdentifier<'_> {
 pub struct EnrollmentGate {
     /// The registrant's email address, for a domain-restricted policy.
     pub email: Option<String>,
-    /// The invite code presented, for an invite-only policy.
-    pub invite_code: Option<String>,
+    /// The invitation presented, for an invite-only policy.
+    pub invite: Option<PresentedInvite>,
 }
 
 impl EnrollmentGate {
@@ -65,14 +65,13 @@ impl EnrollmentGate {
         stored: Option<EnrollmentPolicy>,
     ) -> core::result::Result<Admission<'_>, EnrollmentDenialReason> {
         let policy = stored.unwrap_or_else(|| SecurityPolicy::ce_default().enrollment);
-        match evaluate_enrollment(&policy, self.email.as_deref(), self.invite_code.as_deref()) {
+        match evaluate_enrollment(&policy, self.email.as_deref(), self.invite.is_some()) {
             EnrollmentDecision::Deny(reason) => Err(reason),
             EnrollmentDecision::Allow => Ok(Admission {
-                invite: if policy.mode == EnrollmentMode::InviteOnly {
-                    self.invite_code.as_deref()
-                } else {
-                    None
-                },
+                invite: self
+                    .invite
+                    .as_ref()
+                    .filter(|_| policy.mode == EnrollmentMode::InviteOnly),
                 track_source: policy.track_source,
             }),
         }
@@ -83,19 +82,26 @@ impl EnrollmentGate {
 /// invite it spends and whether its source is recorded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Admission<'a> {
-    /// The invite code to spend with the account (invite-only mode).
-    pub invite: Option<&'a str>,
+    /// The invitation to spend with the account (invite-only mode).
+    pub invite: Option<&'a PresentedInvite>,
     /// Whether the policy records where accounts come from.
     pub track_source: bool,
 }
 
 impl Admission<'_> {
-    /// The source the account records: by its invite or by itself, or
-    /// none when the policy does not track sources.
-    pub fn source(&self) -> Option<RegistrationSource> {
-        self.track_source.then(|| match self.invite {
-            Some(code) => RegistrationSource::from_invite(&code.trim().to_uppercase(), None),
-            None => RegistrationSource::self_signup(None),
+    /// The source the account records, none when the policy does not track
+    /// sources: the one the registration was `given` (the authority that
+    /// vouches for an outside identity, whose invitation its redemption
+    /// keeps), else the invitation it `spent`, else itself.
+    pub fn source(
+        &self,
+        given: Option<&RegistrationSource>,
+        spent: Option<InviteId>,
+    ) -> Option<RegistrationSource> {
+        self.track_source.then(|| match (given, spent) {
+            (Some(given), _) => given.clone(),
+            (None, Some(invite)) => RegistrationSource::from_invite(invite, None),
+            (None, None) => RegistrationSource::self_signup(None),
         })
     }
 }
@@ -130,7 +136,8 @@ pub struct NewRegistration {
     pub enrollment: Option<EnrollmentGate>,
     /// Whether `source` is recorded as given or only while the enrollment
     /// policy, read in the account's transaction, tracks sources. A gated
-    /// self-registration records the source its admission decides instead.
+    /// self-registration records what its admission decides instead
+    /// ([`Admission::source`]).
     pub source_recording: SourceRecording,
     /// The account's WebAuthn user handle at the relying party its first
     /// passkey registered with, written with the account so the passkey
@@ -327,11 +334,11 @@ impl NewRegistration {
         self
     }
 
-    /// The signup email was confirmed before the account is committed: its
-    /// code was delivered to it and returned at `accepted_at`. The principal
-    /// and its contact are written verified at that time, which a later step
-    /// of the registration (its passkey) does not move. Only an email signup
-    /// has an address to confirm.
+    /// The signup email was confirmed before the account is committed: a code
+    /// was delivered to it and returned at `accepted_at`. The principal and
+    /// its contact are written verified at that time, which a later step of
+    /// the registration (its first factor) does not move. Only an email
+    /// signup has an address to confirm.
     pub fn with_confirmed_email(mut self, accepted_at: jiff::Timestamp) -> Result<Self> {
         let now = accepted_at;
         let Some(email) = self

@@ -12,10 +12,12 @@ use sid_core::models::{
 use sid_plugin::storage::StorageBackend;
 use uuid::Uuid;
 
+pub mod accepted_invitation;
 pub mod admin_claim;
 pub mod admitted_disclosure;
 mod all;
 pub mod application;
+pub mod application_pages;
 pub mod assignment_set;
 pub mod audit_chain;
 pub mod audit_retention;
@@ -50,6 +52,7 @@ pub mod organization;
 pub mod principal_assignment;
 pub mod project;
 pub mod provisioning_connector;
+pub mod push_subscription;
 pub mod restart;
 pub mod revocation;
 pub mod role;
@@ -990,8 +993,65 @@ fn test_invite(created_by: ProfileId, max_uses: u32) -> sid_core::models::Invite
         use_count: 0,
         expires_at: None,
         active: true,
+        page: None,
+        receiver: None,
+        display: None,
+        addressee: None,
         created_at: Timestamp::now(),
     }
+}
+
+/// The installation that took an invite's notice is kept once: a second,
+/// also one racing the first, leaves the first and is told of it, and the
+/// invite is read back with it. An unknown invite keeps none. Bug
+/// prevented: a repeated notice moving the invite to another installation,
+/// whose confirmation would then spend it.
+pub async fn test_invite_keeps_its_first_receiver(backend: &dyn StorageBackend) {
+    use sid_core::models::{InviteId, InviteReceiver};
+    let receiver = || InviteReceiver::Site {
+        organization: uuid::Uuid::now_v7(),
+        site: uuid::Uuid::now_v7(),
+    };
+    let admin = create_test_profile("receiver");
+    backend.create_profile(&admin, test_audit()).await.unwrap();
+    let noticed = test_invite(admin.id, 1);
+    let given = sid_core::models::Invite {
+        receiver: Some(receiver()),
+        ..test_invite(admin.id, 1)
+    };
+    backend
+        .create_invites(&[noticed.clone(), given.clone()], test_audit())
+        .await
+        .unwrap();
+    let stored = async |id: InviteId| backend.get_invite(id).await.unwrap().unwrap().receiver;
+    assert_eq!(stored(noticed.id).await, None);
+    assert_eq!(stored(given.id).await, given.receiver);
+
+    // The platform and a site exclude each other as two sites do.
+    let (one, other) = (InviteReceiver::Platform, receiver());
+    let (a, b) = tokio::join!(
+        backend.keep_invite_receiver(noticed.id, one, test_audit()),
+        backend.keep_invite_receiver(noticed.id, other, test_audit()),
+    );
+    let kept = stored(noticed.id).await;
+    assert!(kept == Some(one) || kept == Some(other), "{kept:?}");
+    assert_eq!(a.unwrap(), kept);
+    assert_eq!(b.unwrap(), kept);
+    assert_eq!(
+        backend
+            .keep_invite_receiver(noticed.id, receiver(), test_audit())
+            .await
+            .unwrap(),
+        kept
+    );
+    assert_eq!(stored(noticed.id).await, kept);
+    assert_eq!(
+        backend
+            .keep_invite_receiver(InviteId::generate(), one, test_audit())
+            .await
+            .unwrap(),
+        None
+    );
 }
 
 /// Paging through invites by offset sees every invite exactly once, also
@@ -1036,10 +1096,123 @@ pub async fn test_invite_list_pages_cover_each_invite_once(backend: &dyn Storage
     );
 }
 
-/// An invite is found by id and by its code in any case, is used at most
-/// `max_uses` times (once across concurrent registrations), never after it
-/// expired or was revoked (a repeated create does not bring it back), and a
-/// status filter applies before paging and counting.
+/// An invite delivered to a Profile is on its list alone, newest first and
+/// page by page, until the Profile dismisses it or it can no longer be used;
+/// a repeated delivery, one racing another included, lists it once and never
+/// brings a dismissed one back. Dismissing leaves the invite usable.
+pub async fn test_received_invitations(backend: &dyn StorageBackend) {
+    use sid_core::models::ReceivedInvitation;
+
+    let admin = create_test_profile("inviter");
+    let holder = create_test_profile("invited");
+    let other = create_test_profile("uninvited");
+    for profile in [&admin, &holder, &other] {
+        backend.create_profile(profile, test_audit()).await.unwrap();
+    }
+    let base: Timestamp = "2026-05-01T10:00:00Z".parse().unwrap();
+    let mut received = Vec::new();
+    for n in 0..3 {
+        let invite = test_invite(admin.id, 1);
+        backend
+            .create_invites(std::slice::from_ref(&invite), test_audit())
+            .await
+            .unwrap();
+        received.push(ReceivedInvitation {
+            invite_id: invite.id,
+            profile_id: holder.id,
+            received_at: base + Duration::from_secs(n),
+            dismissed: false,
+        });
+    }
+    let (first, second) = tokio::join!(
+        backend.receive_invitation(&received[0], test_audit()),
+        backend.receive_invitation(&received[0], test_audit()),
+    );
+    // A racing delivery may also be told to run again; one is recorded.
+    let recorded = [&first, &second]
+        .iter()
+        .filter(|r| matches!(r, Ok(true)))
+        .count();
+    assert_eq!(recorded, 1, "{first:?} {second:?}");
+    for one in &received[1..] {
+        assert!(backend.receive_invitation(one, test_audit()).await.unwrap());
+    }
+    let later = ReceivedInvitation {
+        received_at: base + Duration::from_secs(60),
+        ..received[0].clone()
+    };
+    assert!(
+        !backend
+            .receive_invitation(&later, test_audit())
+            .await
+            .unwrap()
+    );
+
+    let listed = async |profile, offset, limit| -> Vec<ReceivedInvitation> {
+        let page = backend
+            .list_received_invitations(profile, offset, limit)
+            .await
+            .unwrap();
+        for (received, invite) in &page {
+            assert_eq!(received.invite_id, invite.id);
+        }
+        page.into_iter().map(|(received, _)| received).collect()
+    };
+    let newest_first: Vec<_> = received.iter().rev().cloned().collect();
+    assert_eq!(listed(holder.id, 0, 10).await, newest_first);
+    assert_eq!(listed(holder.id, 1, 1).await, newest_first[1..2]);
+    assert!(listed(other.id, 0, 10).await.is_empty());
+
+    // Only its receiver dismisses it, once for good.
+    let dismiss = async |profile| {
+        backend
+            .dismiss_received_invitation(profile, received[0].invite_id, test_audit())
+            .await
+            .unwrap()
+    };
+    assert!(!dismiss(other.id).await);
+    assert!(dismiss(holder.id).await);
+    assert!(dismiss(holder.id).await);
+    assert!(
+        !backend
+            .receive_invitation(&received[0], test_audit())
+            .await
+            .unwrap()
+    );
+    assert_eq!(listed(holder.id, 0, 10).await, newest_first[..2]);
+
+    // A revoked invite leaves the list, and its record with the purge; the
+    // dismissed one's stays while its invite can be used.
+    backend
+        .revoke_invite(received[1].invite_id, test_audit())
+        .await
+        .unwrap();
+    assert_eq!(listed(holder.id, 0, 10).await, newest_first[..1]);
+    backend.purge_ended_received_invitations().await.unwrap();
+    let mut kept: Vec<_> = backend
+        .export_received_invitations()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.profile_id == holder.id)
+        .collect();
+    kept.sort_by_key(|r| r.received_at);
+    let dismissed = ReceivedInvitation {
+        dismissed: true,
+        ..received[0].clone()
+    };
+    assert_eq!(kept, [dismissed, received[2].clone()]);
+    let invite = backend
+        .get_invite(received[0].invite_id)
+        .await
+        .unwrap()
+        .expect("stored");
+    assert!(invite.is_usable(), "dismissing ended the invitation");
+}
+
+/// An invite is found by id and by its code in any case, stays revoked when
+/// it is created again, and a status filter applies before paging and
+/// counting.
 pub async fn test_invite_lifecycle(backend: &dyn StorageBackend) {
     use sid_core::models::{InviteFilter, InviteStatus};
 
@@ -1061,37 +1234,6 @@ pub async fn test_invite_lifecycle(backend: &dyn StorageBackend) {
         .expect("code is case-insensitive");
     assert_eq!(by_code.id, twice.id);
 
-    for expected in [1, 2] {
-        let used = backend
-            .try_use_invite(twice.id, test_audit())
-            .await
-            .unwrap()
-            .expect("uses left");
-        assert_eq!(used.use_count, expected);
-    }
-    assert!(
-        backend
-            .try_use_invite(twice.id, test_audit())
-            .await
-            .unwrap()
-            .is_none(),
-        "a third use of a two-use invite"
-    );
-
-    let mut expired = test_invite(admin.id, 0);
-    expired.expires_at = Some(Timestamp::now() - Duration::from_mins(1));
-    backend
-        .create_invites(std::slice::from_ref(&expired), test_audit())
-        .await
-        .unwrap();
-    assert!(
-        backend
-            .try_use_invite(expired.id, test_audit())
-            .await
-            .unwrap()
-            .is_none()
-    );
-
     let revoked = test_invite(admin.id, 0);
     backend
         .create_invites(std::slice::from_ref(&revoked), test_audit())
@@ -1107,13 +1249,8 @@ pub async fn test_invite_lifecycle(backend: &dyn StorageBackend) {
         .await
         .expect_err("a create over a revoked invite");
     assert!(matches!(err, sid_core::Error::Conflict(_)), "{err:?}");
-    assert!(
-        backend
-            .try_use_invite(revoked.id, test_audit())
-            .await
-            .unwrap()
-            .is_none()
-    );
+    let kept = backend.get_invite(revoked.id).await.unwrap().unwrap();
+    assert_eq!(kept.status(), InviteStatus::Revoked);
 
     // The newest invite is active: a filter applied after paging would
     // return an empty first page of revoked invites.
@@ -1224,7 +1361,8 @@ pub async fn test_registration_source_roundtrip(backend: &dyn StorageBackend) {
     let joined = create_test_profile("referred");
     let name = joined.username.clone().expect("username");
 
-    let mut source = RegistrationSource::from_invite("ABCD2345", Some("web".into()));
+    let invite = sid_core::models::InviteId::generate();
+    let mut source = RegistrationSource::from_invite(invite, Some("web".into()));
     source.referrer_id = Some(referrer.id);
     source.utm.campaign = "spring".into();
     backend
@@ -1271,7 +1409,7 @@ pub async fn test_registration_source_roundtrip(backend: &dyn StorageBackend) {
         .unwrap()
         .expect("source recorded");
     assert_eq!(stored.source_type, RegistrationSourceType::Invite);
-    assert_eq!(stored.source_id, "invite:ABCD2345");
+    assert_eq!(stored.source_id, format!("invite:{invite}"));
     assert_eq!(stored.referrer_id, Some(referrer.id));
     assert_eq!(stored.utm.campaign, "spring");
     assert_eq!(stored.client_id.as_deref(), Some("web"));
@@ -2068,6 +2206,9 @@ pub async fn test_password_reset_completes_once(backend: &dyn StorageBackend) {
         profile.id,
         "r@sid.example.com".into(),
         "R@sid.example.com".into(),
+        sid_core::models::BoundPage::own(
+            "https://sid.example.com/account/reset/new".parse().unwrap(),
+        ),
         [0xA7; 32],
     );
     reset.sealed_token = b"sealed".to_vec();
@@ -2156,6 +2297,9 @@ pub async fn test_password_reset_completes_once(backend: &dyn StorageBackend) {
         profile.id,
         "r@sid.example.com".into(),
         "r@sid.example.com".into(),
+        sid_core::models::BoundPage::own(
+            "https://sid.example.com/account/reset/new".parse().unwrap(),
+        ),
         [0xB8; 32],
     );
     expired.expires_at = Timestamp::now() - Duration::from_secs(1);
@@ -2216,6 +2360,9 @@ pub async fn test_password_reset_ends_and_fences_old_sign_ins(backend: &dyn Stor
             profile.id,
             "f@sid.example.com".into(),
             "f@sid.example.com".into(),
+            sid_core::models::BoundPage::own(
+                "https://sid.example.com/account/reset/new".parse().unwrap(),
+            ),
             [0xC9; 32],
         );
         backend
@@ -2568,7 +2715,10 @@ pub async fn test_scim_outbound_roundtrip(backend: &dyn StorageBackend) {
     );
 }
 
-/// Notification preferences are stored per profile and replaced on save.
+/// Notification preferences are stored per profile and replaced on a save
+/// made over the ones that were read; one made over others writes nothing.
+/// Bug prevented: of two changes read from the same preferences, the later
+/// save undoing the earlier.
 pub async fn test_notification_preferences_roundtrip(backend: &dyn StorageBackend) {
     use sid_core::models::notification::NotificationPreferences;
 
@@ -2585,62 +2735,35 @@ pub async fn test_notification_preferences_roundtrip(backend: &dyn StorageBacken
             .is_none()
     );
 
-    let mut prefs = NotificationPreferences::defaults(profile.id);
-    backend
-        .save_notification_preferences(&prefs, test_audit())
-        .await
-        .unwrap();
-    assert_eq!(
+    let stored = async || {
         backend
             .get_notification_preferences(profile.id)
             .await
             .unwrap()
             .expect("stored")
-            .categories,
-        prefs.categories
-    );
-
-    prefs.categories.retain(|c| c.category.is_mandatory());
-    backend
-        .save_notification_preferences(&prefs, test_audit())
-        .await
-        .unwrap();
-    assert_eq!(
+    };
+    let save = async |prefs: &_, replaced: Option<&_>| {
         backend
-            .get_notification_preferences(profile.id)
+            .save_notification_preferences(prefs, replaced, test_audit())
             .await
             .unwrap()
-            .unwrap()
-            .categories,
-        prefs.categories
-    );
-}
+    };
 
-/// Of concurrent registrations on a single-use invite exactly one gets it.
-pub async fn test_invite_single_use_under_concurrency(backend: &dyn StorageBackend) {
-    let admin = create_test_profile("inviter_race");
-    backend.create_profile(&admin, test_audit()).await.unwrap();
-    let once = test_invite(admin.id, 1);
-    backend
-        .create_invites(std::slice::from_ref(&once), test_audit())
-        .await
-        .unwrap();
+    let mut prefs = NotificationPreferences::defaults(profile.id);
+    let first = prefs.clone();
+    assert!(save(&prefs, None).await);
+    let read = stored().await;
+    assert_eq!(read.categories, prefs.categories);
 
-    let (a, b, c, d) = tokio::join!(
-        backend.try_use_invite(once.id, test_audit()),
-        backend.try_use_invite(once.id, test_audit()),
-        backend.try_use_invite(once.id, test_audit()),
-        backend.try_use_invite(once.id, test_audit()),
-    );
-    let winners = [a, b, c, d]
-        .into_iter()
-        .map(|r| r.unwrap())
-        .filter(Option::is_some)
-        .count();
+    prefs.categories.retain(|c| c.category.is_mandatory());
+    assert!(!save(&prefs, None).await, "others are stored by now");
+    assert_eq!(stored().await, read);
+    assert!(save(&prefs, Some(&read)).await);
+    let changed = stored().await;
+    assert_eq!(changed.categories, prefs.categories);
 
-    assert_eq!(winners, 1);
-    let stored = backend.get_invite(once.id).await.unwrap().unwrap();
-    assert_eq!(stored.use_count, 1);
+    assert!(!save(&first, Some(&read)).await, "replaced meanwhile");
+    assert_eq!(stored().await, changed);
 }
 
 pub async fn test_session_delete_by_profile(backend: &dyn StorageBackend) {
@@ -3805,6 +3928,9 @@ pub async fn test_magic_link_crud(backend: &dyn StorageBackend) {
         // A spelling the key folds: the stored one is kept as given.
         destination: format!("M.L+{}@sid.example.com", id.simple()),
         token_hash: format!("hash_{}", id),
+        page: sid_core::models::BoundPage::own(
+            "https://sid.example.com/account/verify".parse().unwrap(),
+        ),
         sealed_token: vec![0xA5, 0x00, 0x5A],
         consumed: false,
         created_at: Timestamp::now(),
@@ -3875,6 +4001,9 @@ pub async fn test_reset_session_create_never_replaces(backend: &dyn StorageBacke
         profile.id,
         "r@sid.example.com".into(),
         "r@sid.example.com".into(),
+        sid_core::models::BoundPage::own(
+            "https://sid.example.com/account/reset/new".parse().unwrap(),
+        ),
         [0xDA; 32],
     );
     backend

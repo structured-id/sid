@@ -22,14 +22,14 @@ impl Recorded {
 
 #[async_trait]
 impl AuthMailDelivery for Recorded {
-    async fn deliver(&self, mail: &OwedMail) -> Result<String, MailError> {
+    async fn deliver(&self, mail: &OwedMail) -> Result<Option<String>, MailError> {
         self.sent.lock().unwrap().push((
             mail.message,
             mail.destination.clone(),
             mail.secret.expose_secret().to_owned(),
             mail.expires_minutes,
         ));
-        Ok(uuid::Uuid::now_v7().to_string())
+        Ok(Some(uuid::Uuid::now_v7().to_string()))
     }
 }
 
@@ -142,8 +142,10 @@ async fn resets() -> (
     (resets, store, profile.id)
 }
 
-fn reset_page() -> url::Url {
-    url::Url::parse("https://id.sid.example.com/account/reset/new").unwrap()
+/// The installation's own page a reset is bound to.
+fn reset_page() -> sid_core::models::BoundPage {
+    let page = url::Url::parse("https://id.sid.example.com/account/reset/new").unwrap();
+    sid_core::models::BoundPage::own(page)
 }
 
 /// The token a reset link carries, on the configured page.
@@ -164,13 +166,19 @@ fn link_token(link: &str) -> String {
 async fn reset_mail_sends_the_bound_link() {
     let (resets, store, profile) = resets().await;
     let session = resets
-        .request(profile, "key@sid.example.com", "Key@sid.example.com")
+        .request(
+            profile,
+            "key@sid.example.com",
+            "Key@sid.example.com",
+            reset_page(),
+        )
         .await
         .unwrap();
     let work = owed(&store, PASSWORD_RESET_EMAIL_KIND).await.remove(0);
     assert_eq!(work.payload, session.0.as_bytes().to_vec());
     let recorded = Recorded::sending();
-    let mail = ResetMail::new(resets, reset_page(), recorded.clone());
+    let pages = crate::test_support::action_pages(store.clone());
+    let mail = ResetMail::new(resets, pages, recorded.clone());
 
     for _ in 0..2 {
         let outcome = mail.handle(&work).await;
@@ -200,7 +208,12 @@ async fn reset_mail_sends_the_bound_link() {
 async fn verified_reset_mail_sends_nothing() {
     let (resets, store, profile) = resets().await;
     let session = resets
-        .request(profile, "v@sid.example.com", "v@sid.example.com")
+        .request(
+            profile,
+            "v@sid.example.com",
+            "v@sid.example.com",
+            reset_page(),
+        )
         .await
         .unwrap();
     let work = owed(&store, PASSWORD_RESET_EMAIL_KIND).await.remove(0);
@@ -214,7 +227,33 @@ async fn verified_reset_mail_sends_nothing() {
             .unwrap()
     );
     let recorded = Recorded::sending();
-    let mail = ResetMail::new(resets, reset_page(), recorded.clone());
+    let pages = crate::test_support::action_pages(store.clone());
+    let mail = ResetMail::new(resets, pages, recorded.clone());
+
+    assert!(matches!(mail.handle(&work).await, WorkOutcome::Done(_)));
+    assert!(recorded.sent().is_empty());
+}
+
+/// A reset whose page the installation no longer serves ends without a mail:
+/// its token goes neither there nor to the page in force. Bug prevented: a
+/// link sent to an address the installation was moved away from.
+#[tokio::test]
+async fn a_reset_for_a_page_no_longer_served_sends_nothing() {
+    let (resets, store, profile) = resets().await;
+    let page = url::Url::parse("https://moved.example.org/account/reset/new").unwrap();
+    resets
+        .request(
+            profile,
+            "m@sid.example.com",
+            "m@sid.example.com",
+            sid_core::models::BoundPage::own(page),
+        )
+        .await
+        .unwrap();
+    let work = owed(&store, PASSWORD_RESET_EMAIL_KIND).await.remove(0);
+    let recorded = Recorded::sending();
+    let pages = crate::test_support::action_pages(store.clone());
+    let mail = ResetMail::new(resets, pages, recorded.clone());
 
     assert!(matches!(mail.handle(&work).await, WorkOutcome::Done(_)));
     assert!(recorded.sent().is_empty());
@@ -225,7 +264,12 @@ async fn verified_reset_mail_sends_nothing() {
 async fn expired_reset_is_not_delivered() {
     let (resets, store, profile) = resets().await;
     let session = resets
-        .request(profile, "e@sid.example.com", "e@sid.example.com")
+        .request(
+            profile,
+            "e@sid.example.com",
+            "e@sid.example.com",
+            reset_page(),
+        )
         .await
         .unwrap();
     let expires_at = store

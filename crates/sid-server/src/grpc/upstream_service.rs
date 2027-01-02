@@ -262,7 +262,7 @@ impl UpstreamService for UpstreamServiceImpl {
     ) -> Result<Response<HandleUpstreamCallbackResponse>, Status> {
         // Who completes the sign-in decides how its credential is delivered;
         // a browser off the sign-in page completes nothing.
-        let ceremony = self.auth.upstream_ceremony(&request)?;
+        let ceremony = self.auth.upstream_ceremony(&request).await?;
         let req = request.into_inner();
 
         if req.code.is_empty() {

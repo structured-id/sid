@@ -53,6 +53,19 @@ fn insert_error(what: &str, e: sqlx::Error) -> SidError {
     }
 }
 
+/// The notification preferences of `profile_id` stored as `categories`.
+fn stored_preferences(
+    profile_id: ProfileId,
+    (categories, updated_at): (serde_json::Value, PgTime),
+) -> SidResult<sid_core::models::notification::NotificationPreferences> {
+    Ok(sid_core::models::notification::NotificationPreferences {
+        profile_id,
+        categories: serde_json::from_value(categories)
+            .map_err(|e| SidError::Storage(format!("notification preferences: {e}")))?,
+        updated_at: updated_at.jiff(),
+    })
+}
+
 /// Insert `entry` into the outbound DLQ within `tx`; an existing id is
 /// `Conflict`.
 async fn insert_dlq_entry(
@@ -186,17 +199,20 @@ async fn stored_enrollment_policy(
 /// policy lock, decide it by the policy stored now and spend its invite
 /// when the mode asks for one, recording that use in the invite's audit
 /// chain as `registration`'s actor; returns the source that same policy
-/// records and the invite spent, whose redemption the registration writes
-/// once its Profile exists. A refusal writes nothing.
+/// records (`given`, when the registration names its own) and the invite
+/// spent, whose redemption the registration writes once its Profile exists.
+/// A refusal writes nothing.
 async fn admit_registration(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     gate: &sid_core::models::EnrollmentGate,
+    given: Option<&sid_core::models::RegistrationSource>,
     registration: &sid_core::models::AuditEntry,
 ) -> SidResult<(
     Option<sid_core::models::RegistrationSource>,
     Option<sid_core::models::InviteId>,
 )> {
     use sid_core::enrollment::EnrollmentDenialReason;
+    use sid_core::models::PresentedInvite;
     sqlx::query(crate::LOCK_ENROLLMENT_POLICY_FOR_REGISTRATION_SQL)
         .execute(&mut **tx)
         .await
@@ -205,22 +221,37 @@ async fn admit_registration(
     let admission = gate
         .admit(stored)
         .map_err(SidError::RegistrationRestricted)?;
-    let Some(code) = admission.invite else {
-        return Ok((admission.source(), None));
+    let Some(presented) = admission.invite else {
+        return Ok((admission.source(given, None), None));
     };
-    // One use, only of a live invite: the condition and the increment are
-    // one statement, so concurrent registrations never overspend it.
-    let spent: Option<(sid_core::models::InviteId,)> = sqlx::query_as(
-        "UPDATE invites SET use_count = use_count + 1
-         WHERE UPPER(code) = $1 AND active = true
-           AND (max_uses = 0 OR use_count < max_uses)
-           AND (expires_at IS NULL OR expires_at > NOW())
-         RETURNING id",
-    )
-    .bind(code.trim().to_uppercase())
-    .fetch_optional(&mut **tx)
-    .await
-    .map_err(|e| SidError::Storage(format!("spend invite: {e}")))?;
+    // One use, only of a live invite and only by the one it is addressed to:
+    // the condition and the increment are one statement, so concurrent
+    // registrations never overspend it.
+    let spend = match presented {
+        PresentedInvite::Code(code) => sqlx::query_as(
+            "UPDATE invites SET use_count = use_count + 1
+             WHERE UPPER(code) = $1 AND addressee IS NOT DISTINCT FROM $2 AND active = true
+               AND (max_uses = 0 OR use_count < max_uses)
+               AND (expires_at IS NULL OR expires_at > NOW())
+             RETURNING id",
+        )
+        .bind(code.trim().to_uppercase()),
+        PresentedInvite::ConfirmedMailbox(id) | PresentedInvite::ConfirmedHolder(id) => {
+            sqlx::query_as(
+                "UPDATE invites SET use_count = use_count + 1
+                 WHERE id = $1 AND addressee IS NOT DISTINCT FROM $2 AND active = true
+                   AND (max_uses = 0 OR use_count < max_uses)
+                   AND (expires_at IS NULL OR expires_at > NOW())
+                 RETURNING id",
+            )
+            .bind(*id)
+        }
+    };
+    let spent: Option<(sid_core::models::InviteId,)> = spend
+        .bind(presented.addressee_kind())
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(|e| SidError::Storage(format!("spend invite: {e}")))?;
     let Some((invite,)) = spent else {
         return Err(SidError::RegistrationRestricted(
             EnrollmentDenialReason::InviteInvalid,
@@ -234,7 +265,7 @@ async fn admit_registration(
     )
     .await
     .map_err(|e| SidError::Storage(format!("Audit log failed: {e}")))?;
-    Ok((admission.source(), Some(invite)))
+    Ok((admission.source(given, Some(invite)), Some(invite)))
 }
 
 /// Whether the policy stored now tracks registration sources, read in `tx`
@@ -249,6 +280,53 @@ async fn policy_tracks_source(tx: &mut sqlx::PgConnection) -> SidResult<bool> {
         sid_core::models::security_policy::CE_ENROLLMENT_TRACK_SOURCE,
         |p| p.track_source,
     ))
+}
+
+/// Insert `invite` in `tx` with what its application attached, if anything;
+/// an existing id or code is a `Conflict`.
+async fn insert_invite(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    invite: &Invite,
+    payload: Option<&sid_core::models::ApplicationPayload>,
+) -> SidResult<()> {
+    let count = |what: &str, n: u32| {
+        i32::try_from(n).map_err(|e| SidError::Validation(format!("invite {what}: {e}")))
+    };
+    let metadata = serde_json::to_value(&invite.metadata)
+        .map_err(|e| SidError::Validation(format!("invite metadata: {e}")))?;
+    let (by_profile, by_machine) = match invite.created_by {
+        sid_core::models::InviteCreator::Profile(id) => (Some(id), None),
+        sid_core::models::InviteCreator::MachineUser(id) => (None, Some(id)),
+    };
+    sqlx::query(
+        "INSERT INTO invites (id, code, created_by, created_by_machine, created_by_name, metadata, max_uses, use_count, expires_at, active, page_url, application_id, created_at, page_registration, receiver_organization, receiver_site, addressee, addressee_mailbox, display_inviter, display_destination, application_payload)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)",
+    )
+    .bind(invite.id)
+    .bind(&invite.code)
+    .bind(by_profile)
+    .bind(by_machine)
+    .bind(&invite.created_by_name)
+    .bind(metadata)
+    .bind(count("max uses", invite.max_uses)?)
+    .bind(count("use count", invite.use_count)?)
+    .bind(invite.expires_at.pg())
+    .bind(invite.active)
+    .bind(invite.page.as_ref().map(|p| p.url.as_str()))
+    .bind(invite.page.as_ref().and_then(|p| p.application()))
+    .bind(invite.created_at.pg())
+    .bind(invite.page.as_ref().and_then(|p| p.registration()))
+    .bind(invite.receiver.map(|r| r.columns().0))
+    .bind(invite.receiver.map(|r| r.columns().1))
+    .bind(invite.addressee.as_ref().map(|a| a.kind()))
+    .bind(invite.addressee.as_ref().and_then(|a| a.sealed_mailbox()))
+    .bind(invite.display.as_ref().map(|d| &d.inviter_name))
+    .bind(invite.display.as_ref().map(|d| &d.destination_name))
+    .bind(payload.map(|p| p.as_bytes()))
+    .execute(&mut **tx)
+    .await
+    .map_err(|e| insert_error("invite", e))?;
+    Ok(())
 }
 
 /// Revoke the active consents of `profile_id` in `tx` and return how many.
@@ -338,7 +416,9 @@ pub struct PostgresBackend {
 macro_rules! invite_columns {
     () => {
         "id, code, created_by, created_by_machine, created_by_name, metadata, max_uses, \
-         use_count, expires_at, active, created_at"
+         use_count, expires_at, active, page_url, application_id, page_registration, \
+         receiver_organization, receiver_site, addressee, addressee_mailbox, display_inviter, \
+         display_destination, created_at"
     };
 }
 
@@ -3100,6 +3180,9 @@ impl GrantStore for PostgresBackend {
 
         session::write(&mut tx, session).await?;
         refresh_token::insert(&mut tx, refresh_token).await?;
+        if let Some(invite) = session.invitation {
+            accepted_invitation::accept(&mut tx, session.profile_id, invite).await?;
+        }
 
         Self::audit_in_tx(&mut tx, &format!("profile:{}", session.profile_id), audit).await?;
         tx.commit()
@@ -3299,7 +3382,8 @@ impl StorageBackend for PostgresBackend {
         let mut spent_invite = None;
         let source = match (enrollment, source_recording) {
             (Some(gate), _) => {
-                let (admitted, invite) = admit_registration(&mut tx, gate, &audit.audit).await?;
+                let (admitted, invite) =
+                    admit_registration(&mut tx, gate, source.as_ref(), &audit.audit).await?;
                 decided_source = admitted;
                 spent_invite = invite;
                 &decided_source
@@ -4770,6 +4854,10 @@ impl StorageBackend for PostgresBackend {
         kind: sid_core::models::SystemIntegration,
     ) -> SidResult<Option<sid_core::models::Application>> {
         self.system_application_impl(kind).await
+    }
+
+    async fn active_application_pages(&self) -> SidResult<Vec<sid_core::models::ApplicationPages>> {
+        self.active_application_pages_impl().await
     }
 
     async fn list_applications_by_project(
@@ -9754,17 +9842,21 @@ impl StorageBackend for PostgresBackend {
             .map_err(|e| SidError::Storage(e.to_string()))?;
         sqlx::query(
             "INSERT INTO magic_link_sessions
-                 (id, email, destination, token_hash, sealed_token, consumed, created_at, expires_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+                 (id, email, destination, page_url, application_id, token_hash, sealed_token,
+                  consumed, created_at, expires_at, page_registration)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
         )
         .bind(session.id)
         .bind(&session.email)
         .bind(&session.destination)
+        .bind(session.page.url.as_str())
+        .bind(session.page.application())
         .bind(&session.token_hash)
         .bind(&session.sealed_token)
         .bind(session.consumed)
         .bind(session.created_at.pg())
         .bind(session.expires_at.pg())
+        .bind(session.page.registration())
         .execute(&mut *tx)
         .await
         .map_err(|e| insert_error("magic link", e))?;
@@ -9783,11 +9875,11 @@ impl StorageBackend for PostgresBackend {
         .fetch_optional(&self.pool)
         .await
         .map_err(|e| SidError::Storage(format!("Query failed: {}", e)))?;
-        Ok(row.map(|r| r.into_domain()))
+        row.map(|r| r.into_domain()).transpose()
     }
 
     async fn export_magic_link_sessions(&self) -> SidResult<Vec<MagicLinkSession>> {
-        Ok(sqlx::query_as::<_, crate::pg_row::MagicLinkRow>(
+        sqlx::query_as::<_, crate::pg_row::MagicLinkRow>(
             "SELECT * FROM magic_link_sessions ORDER BY id",
         )
         .fetch_all(&self.pool)
@@ -9795,7 +9887,7 @@ impl StorageBackend for PostgresBackend {
         .map_err(|e| SidError::Storage(format!("Query failed: {e}")))?
         .into_iter()
         .map(|r| r.into_domain())
-        .collect())
+        .collect()
     }
 
     async fn consume_magic_link_session(
@@ -9846,7 +9938,7 @@ impl StorageBackend for PostgresBackend {
         tx.commit()
             .await
             .map_err(|e| SidError::Storage(e.to_string()))?;
-        Ok(row.map(|r| r.into_domain()))
+        row.map(|r| r.into_domain()).transpose()
     }
 
     async fn delete_expired_magic_link_sessions(&self, audit: MutationContext) -> SidResult<u64> {
@@ -10667,44 +10759,74 @@ impl StorageBackend for PostgresBackend {
         let Some(first) = invites.first() else {
             return Ok(());
         };
-        let count = |what: &str, n: u32| {
-            i32::try_from(n).map_err(|e| SidError::Validation(format!("invite {what}: {e}")))
-        };
         let mut tx = self
             .pool
             .begin()
             .await
             .map_err(|e| SidError::Storage(e.to_string()))?;
         for invite in invites {
-            let metadata = serde_json::to_value(&invite.metadata)
-                .map_err(|e| SidError::Validation(format!("invite metadata: {e}")))?;
-            let (by_profile, by_machine) = match invite.created_by {
-                sid_core::models::InviteCreator::Profile(id) => (Some(id), None),
-                sid_core::models::InviteCreator::MachineUser(id) => (None, Some(id)),
-            };
-            sqlx::query(
-                "INSERT INTO invites (id, code, created_by, created_by_machine, created_by_name, metadata, max_uses, use_count, expires_at, active, created_at)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
-            ).bind(invite.id)
-            .bind(&invite.code)
-            .bind(by_profile)
-            .bind(by_machine)
-            .bind(&invite.created_by_name)
-            .bind(metadata)
-            .bind(count("max uses", invite.max_uses)?)
-            .bind(count("use count", invite.use_count)?)
-            .bind(invite.expires_at.pg())
-            .bind(invite.active)
-            .bind(invite.created_at.pg())
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| insert_error("invite", e))?;
+            insert_invite(&mut tx, invite, None).await?;
         }
         Self::audit_in_tx(&mut tx, &format!("invite:{}", first.id), audit).await?;
         tx.commit()
             .await
             .map_err(|e| SidError::Storage(e.to_string()))?;
         Ok(())
+    }
+
+    async fn create_invite_with_payload(
+        &self,
+        invite: &Invite,
+        payload: &sid_core::models::ApplicationPayload,
+        ctx: MutationContext,
+    ) -> SidResult<()> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| SidError::Storage(e.to_string()))?;
+        insert_invite(&mut tx, invite, Some(payload)).await?;
+        Self::audit_in_tx(&mut tx, &format!("invite:{}", invite.id), ctx).await?;
+        tx.commit()
+            .await
+            .map_err(|e| SidError::Storage(e.to_string()))
+    }
+
+    async fn invitation_standing(
+        &self,
+        profile: ProfileId,
+        id: InviteId,
+    ) -> SidResult<sid_core::models::InvitationStanding> {
+        self.standing_of_invitation(profile, id).await
+    }
+
+    async fn accepted_invitation(
+        &self,
+        profile: ProfileId,
+        id: InviteId,
+    ) -> SidResult<
+        Option<(
+            sid_core::models::AcceptedInvitation,
+            Option<sid_core::models::ApplicationPayload>,
+        )>,
+    > {
+        self.read_accepted_invitation(profile, id).await
+    }
+
+    async fn export_invitation_results(&self) -> SidResult<sid_core::models::InvitationResults> {
+        self.all_invitation_results().await
+    }
+
+    async fn import_accepted_invitation(
+        &self,
+        accepted: &sid_core::models::AcceptedInvitation,
+        ctx: MutationContext,
+    ) -> SidResult<bool> {
+        self.store_accepted_invitation(accepted, ctx).await
+    }
+
+    async fn purge_invitation_results(&self, now: Timestamp) -> SidResult<u64> {
+        self.drop_ended_invitation_results(now).await
     }
 
     async fn get_invite(&self, id: InviteId) -> SidResult<Option<Invite>> {
@@ -10845,37 +10967,140 @@ impl StorageBackend for PostgresBackend {
         Ok(true)
     }
 
-    async fn try_use_invite(
+    async fn receive_invitation(
         &self,
-        id: InviteId,
-        audit: MutationContext,
-    ) -> SidResult<Option<Invite>> {
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .map_err(|e| SidError::Storage(e.to_string()))?;
-        let row = sqlx::query_as::<_, crate::pg_row::InviteRow>(concat!(
-            "UPDATE invites SET use_count = use_count + 1
-             WHERE id = $1 AND active = true
-               AND (max_uses = 0 OR use_count < max_uses)
-               AND (expires_at IS NULL OR expires_at > NOW())
-             RETURNING ",
-            invite_columns!()
-        ))
-        .bind(id)
-        .fetch_optional(&mut *tx)
+        received: &sid_core::models::ReceivedInvitation,
+        ctx: MutationContext,
+    ) -> SidResult<bool> {
+        let storage = |e: sqlx::Error| SidError::Storage(format!("receive invitation: {e}"));
+        let mut tx = self.pool.begin().await.map_err(storage)?;
+        let stored = sqlx::query(
+            "INSERT INTO received_invitations (profile_id, invite_id, received_at, dismissed)
+             VALUES ($1, $2, $3, $4) ON CONFLICT (profile_id, invite_id) DO NOTHING",
+        )
+        .bind(received.profile_id)
+        .bind(received.invite_id)
+        .bind(received.received_at.pg())
+        .bind(received.dismissed)
+        .execute(&mut *tx)
         .await
-        .map_err(|e| SidError::Storage(format!("Try use invite failed: {e}")))?;
-        // No use, nothing recorded: the transaction is dropped uncommitted.
-        let Some(row) = row else {
-            return Ok(None);
-        };
-        Self::audit_in_tx(&mut tx, &format!("invite:{id}"), audit).await?;
-        tx.commit()
+        .map_err(|e| insert_error("received invitation", e))?;
+        if stored.rows_affected() == 0 {
+            return Ok(false);
+        }
+        Self::audit_in_tx(&mut tx, &format!("invite:{}", received.invite_id), ctx).await?;
+        tx.commit().await.map_err(storage)?;
+        Ok(true)
+    }
+
+    async fn list_received_invitations(
+        &self,
+        profile: ProfileId,
+        offset: u64,
+        limit: u64,
+    ) -> SidResult<Vec<(sid_core::models::ReceivedInvitation, Invite)>> {
+        use sqlx::{FromRow as _, Row as _};
+        let storage = |e: sqlx::Error| SidError::Storage(format!("list received invitations: {e}"));
+        let rows = sqlx::query(concat!(
+            "SELECT r.received_at, ",
+            invite_columns!(),
+            " FROM received_invitations r JOIN invites ON invites.id = r.invite_id
+              WHERE r.profile_id = $1 AND NOT r.dismissed AND ",
+            invite_status_sql!(),
+            " = 'active' ORDER BY r.received_at DESC, r.invite_id DESC LIMIT $2 OFFSET $3"
+        ))
+        .bind(profile)
+        .bind(i64::try_from(limit).map_err(|e| SidError::Storage(e.to_string()))?)
+        .bind(i64::try_from(offset).map_err(|e| SidError::Storage(e.to_string()))?)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(storage)?;
+        rows.iter()
+            .map(|row| {
+                let received_at: PgTime = row.try_get("received_at").map_err(storage)?;
+                let invite = crate::pg_row::InviteRow::from_row(row)
+                    .map_err(storage)?
+                    .into_domain()?;
+                let received = sid_core::models::ReceivedInvitation {
+                    invite_id: invite.id,
+                    profile_id: profile,
+                    received_at: received_at.jiff(),
+                    dismissed: false,
+                };
+                Ok((received, invite))
+            })
+            .collect()
+    }
+
+    async fn dismiss_received_invitation(
+        &self,
+        profile: ProfileId,
+        id: InviteId,
+        ctx: MutationContext,
+    ) -> SidResult<bool> {
+        let storage =
+            |e: sqlx::Error| SidError::Storage(format!("dismiss received invitation: {e}"));
+        let mut tx = self.pool.begin().await.map_err(storage)?;
+        let changed = sqlx::query(
+            "UPDATE received_invitations SET dismissed = true
+             WHERE profile_id = $1 AND invite_id = $2 AND NOT dismissed",
+        )
+        .bind(profile)
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .map_err(storage)?;
+        if changed.rows_affected() == 0 {
+            // Dismissed before, or never delivered.
+            return sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM received_invitations
+                                WHERE profile_id = $1 AND invite_id = $2)",
+            )
+            .bind(profile)
+            .bind(id)
+            .fetch_one(&mut *tx)
             .await
-            .map_err(|e| SidError::Storage(e.to_string()))?;
-        row.into_domain().map(Some)
+            .map_err(storage);
+        }
+        Self::audit_in_tx(&mut tx, &format!("profile:{profile}"), ctx).await?;
+        tx.commit().await.map_err(storage)?;
+        Ok(true)
+    }
+
+    async fn export_received_invitations(
+        &self,
+    ) -> SidResult<Vec<sid_core::models::ReceivedInvitation>> {
+        let rows: Vec<(ProfileId, InviteId, PgTime, bool)> = sqlx::query_as(
+            "SELECT profile_id, invite_id, received_at, dismissed FROM received_invitations
+             ORDER BY profile_id, invite_id",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| SidError::Storage(format!("export received invitations: {e}")))?;
+        Ok(rows
+            .into_iter()
+            .map(|(profile_id, invite_id, received_at, dismissed)| {
+                sid_core::models::ReceivedInvitation {
+                    invite_id,
+                    profile_id,
+                    received_at: received_at.jiff(),
+                    dismissed,
+                }
+            })
+            .collect())
+    }
+
+    async fn purge_ended_received_invitations(&self) -> SidResult<u64> {
+        let purged = sqlx::query(concat!(
+            "DELETE FROM received_invitations WHERE invite_id IN
+             (SELECT id FROM invites WHERE ",
+            invite_status_sql!(),
+            " <> 'active')"
+        ))
+        .execute(&self.pool)
+        .await
+        .map_err(|e| SidError::Storage(format!("purge received invitations: {e}")))?;
+        Ok(purged.rows_affected())
     }
 
     async fn revoke_invite(&self, id: InviteId, audit: MutationContext) -> SidResult<()> {
@@ -10894,6 +11119,35 @@ impl StorageBackend for PostgresBackend {
             .await
             .map_err(|e| SidError::Storage(e.to_string()))?;
         Ok(())
+    }
+
+    async fn keep_invite_receiver(
+        &self,
+        id: InviteId,
+        receiver: sid_core::models::InviteReceiver,
+        ctx: MutationContext,
+    ) -> SidResult<Option<sid_core::models::InviteReceiver>> {
+        let storage = |e: sqlx::Error| SidError::Storage(format!("keep invite receiver: {e}"));
+        let (organization, site) = receiver.columns();
+        let mut tx = self.pool.begin().await.map_err(storage)?;
+        let kept = sqlx::query(
+            "UPDATE invites SET receiver_organization = $2, receiver_site = $3
+             WHERE id = $1 AND receiver_site IS NULL",
+        )
+        .bind(id)
+        .bind(organization)
+        .bind(site)
+        .execute(&mut *tx)
+        .await
+        .map_err(storage)?;
+        if kept.rows_affected() == 0 {
+            // Kept before, or no such invite.
+            drop(tx);
+            return Ok(self.get_invite(id).await?.and_then(|i| i.receiver));
+        }
+        Self::audit_in_tx(&mut tx, &format!("invite:{id}"), ctx).await?;
+        tx.commit().await.map_err(storage)?;
+        Ok(Some(receiver))
     }
 
     // === REGISTRATION SOURCE OPERATIONS ===
@@ -11021,46 +11275,56 @@ impl StorageBackend for PostgresBackend {
         Ok(removed)
     }
 
+    // === PUSH SUBSCRIPTIONS ===
+
+    async fn set_push_subscription(
+        &self,
+        subscription: &sid_core::models::PushSubscription,
+        ctx: MutationContext,
+    ) -> SidResult<bool> {
+        self.set_push_subscription_impl(subscription, ctx).await
+    }
+
+    async fn list_push_subscriptions(
+        &self,
+        profile: ProfileId,
+    ) -> SidResult<Vec<sid_core::models::PushSubscription>> {
+        self.list_push_subscriptions_impl(profile).await
+    }
+
+    async fn remove_push_subscription(
+        &self,
+        profile: ProfileId,
+        endpoint: sid_core::models::PushEndpointDigest,
+        ctx: MutationContext,
+    ) -> SidResult<bool> {
+        self.remove_push_subscription_impl(profile, endpoint, ctx)
+            .await
+    }
+
     // === NOTIFICATION PREFERENCES ===
 
     async fn get_notification_preferences(
         &self,
         profile_id: ProfileId,
     ) -> SidResult<Option<sid_core::models::notification::NotificationPreferences>> {
-        let row: Option<(serde_json::Value, PgTime)> = sqlx::query_as(
+        sqlx::query_as(
             "SELECT preferences, updated_at FROM notification_preferences WHERE profile_id = $1",
         )
         .bind(profile_id)
         .fetch_optional(&self.pool)
         .await
-        .map_err(|e| SidError::Storage(format!("Get notification preferences failed: {}", e)))?;
-
-        match row {
-            Some((prefs_json, updated_at)) => {
-                let categories: Vec<sid_core::models::notification::CategoryPreference> =
-                    serde_json::from_value(prefs_json).map_err(|e| {
-                        SidError::Storage(format!(
-                            "Failed to deserialize notification preferences: {}",
-                            e
-                        ))
-                    })?;
-                Ok(Some(
-                    sid_core::models::notification::NotificationPreferences {
-                        profile_id,
-                        categories,
-                        updated_at: updated_at.jiff(),
-                    },
-                ))
-            }
-            None => Ok(None),
-        }
+        .map_err(|e| SidError::Storage(format!("Get notification preferences failed: {}", e)))?
+        .map(|row| stored_preferences(profile_id, row))
+        .transpose()
     }
 
     async fn save_notification_preferences(
         &self,
         preferences: &sid_core::models::notification::NotificationPreferences,
+        replaced: Option<&sid_core::models::notification::NotificationPreferences>,
         audit: MutationContext,
-    ) -> SidResult<()> {
+    ) -> SidResult<bool> {
         let mut tx = self
             .pool
             .begin()
@@ -11073,17 +11337,39 @@ impl StorageBackend for PostgresBackend {
             ))
         })?;
 
-        sqlx::query(
-            "INSERT INTO notification_preferences (profile_id, preferences, updated_at) \
-             VALUES ($1, $2, $3) \
-             ON CONFLICT (profile_id) DO UPDATE SET preferences = $2, updated_at = $3",
+        let held = sqlx::query_as(
+            "SELECT preferences, updated_at FROM notification_preferences WHERE profile_id = $1 \
+             FOR UPDATE",
         )
         .bind(preferences.profile_id)
-        .bind(&prefs_json)
-        .bind(preferences.updated_at.pg())
-        .execute(&mut *tx)
+        .fetch_optional(&mut *tx)
         .await
-        .map_err(|e| SidError::Storage(format!("Save notification preferences failed: {}", e)))?;
+        .map_err(|e| SidError::Storage(format!("Read notification preferences failed: {}", e)))?
+        .map(|row| stored_preferences(preferences.profile_id, row))
+        .transpose()?;
+        if held.as_ref() != replaced {
+            return Ok(false);
+        }
+        // No row to lock: of two first saves the later finds the earlier's.
+        let statement = if held.is_some() {
+            "UPDATE notification_preferences SET preferences = $2, updated_at = $3 \
+             WHERE profile_id = $1"
+        } else {
+            "INSERT INTO notification_preferences (profile_id, preferences, updated_at) \
+             VALUES ($1, $2, $3) ON CONFLICT (profile_id) DO NOTHING"
+        };
+        let saved = sqlx::query(statement)
+            .bind(preferences.profile_id)
+            .bind(&prefs_json)
+            .bind(preferences.updated_at.pg())
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| {
+                SidError::Storage(format!("Save notification preferences failed: {}", e))
+            })?;
+        if saved.rows_affected() == 0 {
+            return Ok(false);
+        }
 
         Self::audit_in_tx(
             &mut tx,
@@ -11094,7 +11380,7 @@ impl StorageBackend for PostgresBackend {
         tx.commit()
             .await
             .map_err(|e| SidError::Storage(e.to_string()))?;
-        Ok(())
+        Ok(true)
     }
 
     // === INTEGRITY VERIFICATION ===
@@ -11267,14 +11553,17 @@ impl StorageBackend for PostgresBackend {
             .map_err(|e| SidError::Storage(e.to_string()))?;
         sqlx::query(
             "INSERT INTO password_reset_sessions
-                (id, profile_id, email, destination, token_hash, sealed_token, status,
-                 created_at, expires_at, verified_at, completed_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+                (id, profile_id, email, destination, page_url, application_id, token_hash,
+                 sealed_token, status, created_at, expires_at, verified_at, completed_at,
+                 page_registration)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
         )
         .bind(session.id.0)
         .bind(session.profile_id)
         .bind(&session.email)
         .bind(&session.destination)
+        .bind(session.page.url.as_str())
+        .bind(session.page.application())
         .bind(session.token_hash.as_slice())
         .bind(&session.sealed_token)
         .bind(session.status.as_str())
@@ -11282,6 +11571,7 @@ impl StorageBackend for PostgresBackend {
         .bind(session.expires_at.pg())
         .bind(session.verified_at.pg())
         .bind(session.completed_at.pg())
+        .bind(session.page.registration())
         .execute(&mut *tx)
         .await
         .map_err(|e| insert_error("reset session", e))?;
@@ -11496,8 +11786,9 @@ impl StorageBackend for PostgresBackend {
         &self,
     ) -> SidResult<Option<sid_core::models::EmailProviderConfig>> {
         let row = sqlx::query_as::<_, crate::pg_row::EmailProviderConfigRow>(
-            "SELECT smtp_host, smtp_port, from_address, from_display_name, reply_to,
-                    encryption, auth_type, username, password_enc,
+            "SELECT provider, smtp_host, smtp_port, encryption,
+                    from_address, from_display_name, reply_to,
+                    auth_type, username, password_enc,
                     oauth2_provider, oauth2_tenant_id, oauth2_client_id,
                     oauth2_client_secret, oauth2_service_account_key, oauth2_token_endpoint
              FROM email_provider_config LIMIT 1",
@@ -11537,6 +11828,20 @@ impl StorageBackend for PostgresBackend {
         } else {
             (None, None, None, None, None, None)
         };
+        // Only an administrator's own server is stored; a known provider's
+        // is this release's.
+        let (host, port, encryption) = match &config.server {
+            sid_core::models::MailServer::Custom {
+                host,
+                port,
+                encryption,
+            } => (
+                Some(host),
+                Some(i32::from(*port)),
+                Some(encryption.as_str()),
+            ),
+            _ => (None, None, None),
+        };
         let mut tx = self
             .pool
             .begin()
@@ -11548,11 +11853,12 @@ impl StorageBackend for PostgresBackend {
                  encryption, auth_type, username, password_enc,
                  oauth2_provider, oauth2_tenant_id, oauth2_client_id,
                  oauth2_client_secret, oauth2_service_account_key, oauth2_token_endpoint,
-                 updated_at)
+                 provider, updated_at)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
-                     $11, $12, $13, $14, $15, $16, NOW())
+                     $11, $12, $13, $14, $15, $16, $17, NOW())
              ON CONFLICT (id) DO UPDATE SET
-                smtp_host                  = EXCLUDED.smtp_host,
+                provider                   = EXCLUDED.provider,
+                smtp_host                 = EXCLUDED.smtp_host,
                 smtp_port                  = EXCLUDED.smtp_port,
                 from_address               = EXCLUDED.from_address,
                 from_display_name          = EXCLUDED.from_display_name,
@@ -11570,12 +11876,12 @@ impl StorageBackend for PostgresBackend {
                 updated_at                 = NOW()",
         )
         .bind(singleton_id)
-        .bind(&config.smtp_host)
-        .bind(config.smtp_port as i32)
+        .bind(host)
+        .bind(port)
         .bind(&config.from_address)
         .bind(&config.from_display_name)
         .bind(&config.reply_to)
-        .bind(config.encryption.as_str())
+        .bind(encryption)
         .bind(config.auth_type.as_str())
         .bind(&config.username)
         .bind(config.password.expose_secret())
@@ -11585,6 +11891,7 @@ impl StorageBackend for PostgresBackend {
         .bind(oauth2_client_secret)
         .bind(oauth2_service_account_key)
         .bind(oauth2_token_endpoint)
+        .bind(config.server.provider())
         .execute(&mut *tx)
         .await
         .map_err(|e| SidError::Storage(format!("Upsert email_provider_config failed: {}", e)))?;
@@ -11638,6 +11945,7 @@ impl AccessRequestRow {
     }
 }
 
+mod accepted_invitation;
 mod application;
 mod assignment_set;
 mod audit_retention;
@@ -11672,6 +11980,7 @@ mod password_history;
 mod principal_store;
 mod principal_transfer;
 mod provisioning_connector;
+mod push_subscription;
 mod refresh_token;
 mod session;
 mod session_grants;

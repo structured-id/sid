@@ -58,6 +58,8 @@ jsonwebtoken = { workspace = true, optional = true }
 # resolver (`platform-ca-dns`).
 sha2 = { workspace = true, optional = true }
 hickory-resolver = { workspace = true, optional = true }
+# The draw between a domain's listeners by their weight (`platform-ca-dns`).
+rand = { workspace = true, optional = true }
 
 [features]
 # Each backend is its own capability: a consumer of one never builds or
@@ -145,6 +147,7 @@ platform-ca = [
 platform-ca-dns = [
     "platform-ca",
     "dep:hickory-resolver",
+    "dep:rand",
     "hickory-resolver/dnssec-aws-lc-rs",
 ]
 
@@ -182,4 +185,6 @@ uuid = { workspace = true }
 # An empty set of services stands in for the embedder's own.
 tonic = { workspace = true, features = ["router", "transport", "codegen"] }
 http-body-util = "0.1"
+# The TLS identities of the installations the tests call.
+rcgen = "0.14"
 tower = { workspace = true, features = ["util"] }

@@ -53,6 +53,11 @@ impl AuthenticatedService {
     pub fn may(&self, action: &str) -> bool {
         self.scopes.iter().any(|s| s == action)
     }
+
+    /// The scopes the token was issued for.
+    pub fn scopes(&self) -> &[String] {
+        &self.scopes
+    }
 }
 
 /// The service the `presented` token authenticates at the API `tokens`

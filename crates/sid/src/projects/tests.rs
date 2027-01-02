@@ -165,6 +165,126 @@ pub(super) async fn installation_over(
     (projects, admin, created.id, storage)
 }
 
+/// Following the page tokens reads every project and every application of a
+/// project once; a token no listing issued is refused on its field. Bug
+/// prevented: an installation with more of them than one page holds showing
+/// only the first page, with nothing saying there are more.
+#[tokio::test]
+async fn listings_are_read_page_by_page_to_the_end() {
+    use crate::test_support::{keys, operation};
+    let (projects, admin, project, storage) = installation_over(keys()).await;
+    for name in ["One", "Two", "Three"] {
+        projects
+            .create_project(
+                &admin,
+                operation(storage.as_ref(), &format!("project {name}")).await,
+                CreateProjectRequest {
+                    name: name.into(),
+                    description: String::new(),
+                    owner_profile_id: None,
+                },
+            )
+            .await
+            .unwrap();
+        projects
+            .create_application(
+                &admin,
+                operation(storage.as_ref(), &format!("application {name}")).await,
+                CreateApplicationRequest {
+                    project_id: project.clone(),
+                    name: name.into(),
+                    client: Some(web_client(v1::IdTokenSigningAlgorithm::Unspecified)),
+                    resource: None,
+                    org_id: None,
+                    operated_by_organization: false,
+                    pages: None,
+                },
+            )
+            .await
+            .unwrap();
+    }
+
+    let mut applications = Vec::new();
+    let mut page_token = String::new();
+    loop {
+        let page = projects
+            .list_applications(
+                &admin,
+                ListApplicationsRequest {
+                    project_id: project.clone(),
+                    page_size: 2,
+                    page_token,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(page.applications.len() <= 2);
+        applications.extend(page.applications.into_iter().map(|a| a.name));
+        page_token = page.next_page_token;
+        if page_token.is_empty() {
+            break;
+        }
+    }
+    applications.sort();
+    assert_eq!(applications, ["One", "Three", "Two"]);
+
+    let whole = projects
+        .list_projects(&admin, ListProjectsRequest::default())
+        .await
+        .unwrap();
+    let mut read = Vec::new();
+    let mut page_token = String::new();
+    loop {
+        let page = projects
+            .list_projects(
+                &admin,
+                ListProjectsRequest {
+                    page_size: 1,
+                    page_token,
+                },
+            )
+            .await
+            .unwrap();
+        read.extend(page.projects);
+        page_token = page.next_page_token;
+        if page_token.is_empty() {
+            break;
+        }
+    }
+    assert!(read.len() >= 4);
+    assert_eq!(read, whole.projects);
+
+    let refused = [
+        projects
+            .list_applications(
+                &admin,
+                ListApplicationsRequest {
+                    project_id: project,
+                    page_size: 2,
+                    page_token: "-1".into(),
+                },
+            )
+            .await
+            .unwrap_err(),
+        projects
+            .list_projects(
+                &admin,
+                ListProjectsRequest {
+                    page_size: 2,
+                    page_token: "x".into(),
+                },
+            )
+            .await
+            .unwrap_err(),
+    ];
+    for refused in refused {
+        match refused {
+            ProjectError::InvalidField { field, .. } => assert_eq!(field, "page_token"),
+            other => panic!("refused as {other:?}"),
+        }
+    }
+}
+
 /// A web client's settings agreeing `algorithm` for its ID tokens.
 pub(super) fn web_client(algorithm: v1::IdTokenSigningAlgorithm) -> ClientRoleSettings {
     ClientRoleSettings {
@@ -196,6 +316,7 @@ async fn an_administrator_states_who_operates_an_application() {
                 resource: None,
                 org_id: None,
                 operated_by_organization: true,
+                pages: None,
             },
         )
         .await
@@ -211,6 +332,7 @@ async fn an_administrator_states_who_operates_an_application() {
             id: created.id.clone(),
             name: name.map(Into::into),
             operated_by_organization: operated,
+            ..Default::default()
         };
         let (projects, admin, storage) = (&projects, &admin, &storage);
         async move {
@@ -244,6 +366,7 @@ async fn an_administrator_states_who_operates_an_application() {
         id: ApplicationId::generate(),
         system: Some(model::SystemIntegration::Account),
         operated_by_organization: true,
+        pages: None,
         ..storage.get_application(id).await.unwrap().unwrap()
     };
     storage
@@ -263,6 +386,7 @@ async fn an_administrator_states_who_operates_an_application() {
                 id: Some(system.id.into()),
                 name: None,
                 operated_by_organization: Some(false),
+                ..Default::default()
             },
         )
         .await;
@@ -297,6 +421,7 @@ async fn a_client_agrees_only_an_algorithm_its_issuer_signs() {
                     operation(storage.as_ref(), name).await,
                     CreateApplicationRequest {
                         operated_by_organization: false,
+                        pages: None,
                         project_id: project,
                         name: name.into(),
                         client: Some(web_client(algorithm)),
@@ -346,6 +471,7 @@ async fn a_client_agrees_only_an_algorithm_its_issuer_signs() {
                 resource: None,
                 org_id: None,
                 operated_by_organization: false,
+                pages: None,
             },
         )
         .await;
@@ -389,6 +515,7 @@ async fn a_client_agrees_only_an_algorithm_its_issuer_signs() {
             operation(storage.as_ref(), "default").await,
             CreateApplicationRequest {
                 operated_by_organization: false,
+                pages: None,
                 project_id: project,
                 name: "default".into(),
                 client: Some(web_client(Alg::Unspecified)),

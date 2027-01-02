@@ -10,7 +10,7 @@ use sid_core::models::machine_user::CredentialStatus;
 use sid_core::models::{
     AccessRequest, AccessRequestStatus, ActionConfig, ActionOnError, ActionPoint, ActionType,
     AnomalyEventId, AnomalyEventRecord, ConnectorCredentialKind, ConnectorState, FlowAction,
-    FlowType, Invite, InviteCreator, InviteId, InviteRedemption, IpReputation,
+    FlowType, Invite, InviteCreator, InviteDisplay, InviteId, InviteRedemption, IpReputation,
     PasswordResetSession, PrincipalBindingId, PrincipalId, PrincipalType, ProfileId,
     ProvisioningConnector, ProvisioningCredential, ProvisioningDirection, QuarantinedPrincipal,
     RegistrationSource, ResetSessionStatus, StoredPrincipal, StoredUserHandle, WebAuthnUserHandle,
@@ -541,6 +541,9 @@ pub async fn test_sign_in_records_move_as_stored(backend: &dyn StorageBackend) {
         profile.id,
         "records@sid.example.com".into(),
         "records@sid.example.com".into(),
+        sid_core::models::BoundPage::own(
+            "https://sid.example.com/account/reset/new".parse().unwrap(),
+        ),
         [0xEB; 32],
     );
     reset.status = ResetSessionStatus::Completed;
@@ -594,6 +597,13 @@ pub async fn test_enrollment_records_move_as_stored(backend: &dyn StorageBackend
         use_count: 1,
         expires_at: None,
         active: true,
+        page: None,
+        receiver: None,
+        display: Some(InviteDisplay {
+            inviter_name: "Олекса".into(),
+            destination_name: "Sunday 'lunch'".into(),
+        }),
+        addressee: Some(sid_core::models::InviteAddressee::Mailbox(vec![3; 40])),
         created_at: instant(),
     };
     backend
@@ -645,11 +655,11 @@ pub async fn test_enrollment_records_move_as_stored(backend: &dyn StorageBackend
             .get_invite(invite.id)
             .await
             .unwrap()
-            .map(|i| i.use_count),
-        Some(1)
+            .map(|i| (i.use_count, i.addressee, i.display)),
+        Some((1, invite.addressee, invite.display))
     );
 
-    let mut source = RegistrationSource::from_invite(&invite.code, Some("app".into()));
+    let mut source = RegistrationSource::from_invite(invite.id, Some("app".into()));
     source.referrer_id = Some(creator.id);
     source.created_at = instant();
     assert!(

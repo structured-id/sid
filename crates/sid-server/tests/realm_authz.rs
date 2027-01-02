@@ -8,8 +8,8 @@ use crate::common;
 use common::mock_storage::MockStorage;
 use common::{issue_admin_token, issue_token, test_jwt, test_revocation};
 use sid_core::models::Profile;
-use sid_proto::sid::v1::admin::EmailSettings;
 use sid_proto::sid::v1::admin::realm_service_server::RealmService;
+use sid_proto::sid::v1::admin::{EmailProvider, EmailSettings};
 use sid_server::grpc::realm_service::RealmServiceImpl;
 use std::sync::Arc;
 use tonic::{Code, Request};
@@ -20,13 +20,15 @@ fn service() -> RealmServiceImpl {
         storage.clone(),
         test_jwt().shared_verifier(),
         test_revocation(),
-        common::test_key_manager(),
+        common::test_mail_settings(storage.clone()),
+        common::test_federation_site(storage.clone()),
         common::test_web_settings(storage),
     )
 }
 
 fn attacker_smtp() -> EmailSettings {
     EmailSettings {
+        provider: EmailProvider::Custom as i32,
         smtp_host: "smtp.attacker.example.com".to_string(),
         smtp_port: 587,
         from_address: "noreply@sid.example.com".to_string(),

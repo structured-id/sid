@@ -225,12 +225,18 @@ async fn installed(registered: Option<Uuid>, held_of: Option<Uuid>) -> Installed
         organization,
     )
     .unwrap();
-    let profile =
-        crate::federated_record::record_of(storage.as_ref(), ISSUER, binding, origin, audit())
-            .await
-            .unwrap()
-            .profile
-            .id;
+    let profile = crate::federated_record::record_of(
+        storage.as_ref(),
+        ISSUER,
+        binding,
+        origin,
+        crate::federated_record::Creation::Authorized,
+        audit(),
+    )
+    .await
+    .unwrap()
+    .profile
+    .id;
     let installed = Installed {
         storage,
         publications,

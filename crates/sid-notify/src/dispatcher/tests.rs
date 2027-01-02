@@ -25,7 +25,7 @@ impl NotificationChannel for TestChannel {
             return Err(DeliveryError::Failed("test failure".into()));
         }
         Ok(DeliveryReceipt {
-            message_id: "m-1".into(),
+            message_id: Some("m-1".into()),
             channel: self.id.into(),
             timestamp: Timestamp::now(),
             provider: "test".into(),
@@ -76,6 +76,7 @@ async fn test_deliver_to_channel() {
         body_text: Some("alert".into()),
         priority: NotificationPriority::Critical,
         event_type: "sid.security.brute_force.v1".into(),
+        opens: None,
     };
 
     let receipt = dispatcher

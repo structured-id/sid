@@ -173,6 +173,7 @@ impl InstallationA {
                 operation(self.storage.as_ref(), key).await,
                 CreateApplicationRequest {
                     operated_by_organization: false,
+                    pages: None,
                     project_id: self.project.clone(),
                     name: "Site B".into(),
                     client: Some(client),
@@ -252,6 +253,48 @@ async fn a_site_is_registered_from_its_statement() {
             .client_id,
         client.client_id
     );
+}
+
+// A federation site registers no pages, when created or later: its accounts
+// are its own organization's. Bug prevented: another organization's frontend
+// receiving the reset links of this installation's accounts.
+#[tokio::test]
+async fn a_site_registers_no_pages() {
+    let b = site_b(site_id(7)).await;
+    let a = installation_a().await;
+    let pages = Some(v1::ApplicationPages {
+        frontend_url: "https://b.example.com/".into(),
+        password_reset_path: "/reset".into(),
+        ..Default::default()
+    });
+    let create = CreateApplicationRequest {
+        project_id: a.project.clone(),
+        name: "Site B".into(),
+        client: Some(site_settings(&b.statement)),
+        pages: pages.clone(),
+        ..Default::default()
+    };
+    let context = operation(a.storage.as_ref(), "with-pages").await;
+    let refused = a.projects.create_application(&a.admin, context, create);
+    assert!(matches!(
+        refused.await,
+        Err(ProjectError::InvalidField { field, .. }) if field == "pages"
+    ));
+
+    let registered = a
+        .register("without-pages", site_settings(&b.statement), None)
+        .await
+        .unwrap();
+    let edit = UpdateApplicationRequest {
+        id: registered.response.application.unwrap().id,
+        pages,
+        ..Default::default()
+    };
+    let context = operation(a.storage.as_ref(), "add-pages").await;
+    assert!(matches!(
+        a.projects.update_application(&a.admin, context, edit).await,
+        Err(ProjectError::InvalidField { field, .. }) if field == "pages"
+    ));
 }
 
 // Two registrations for one organization are two clients under the one
@@ -344,6 +387,7 @@ async fn what_the_statement_does_not_settle_is_refused() {
             operation(a.storage.as_ref(), "with-resource").await,
             CreateApplicationRequest {
                 operated_by_organization: false,
+                pages: None,
                 project_id: a.project.clone(),
                 name: "Site B".into(),
                 client: Some(site_settings(&b.statement)),
@@ -385,6 +429,7 @@ async fn a_site_is_operated_by_its_own_organization() {
     let create = |key: &'static str, client: Option<ClientRoleSettings>| {
         let request = CreateApplicationRequest {
             operated_by_organization: true,
+            pages: None,
             project_id: a.project.clone(),
             name: "Site B".into(),
             resource: client.is_none().then(|| ResourceRoleSettings {
@@ -422,6 +467,7 @@ async fn a_site_is_operated_by_its_own_organization() {
                 id: site.id,
                 name: None,
                 operated_by_organization: Some(true),
+                ..Default::default()
             },
         )
         .await;
@@ -1043,6 +1089,7 @@ async fn an_installation_without_a_registrar_refuses_sites() {
             operation(a.storage.as_ref(), "plain").await,
             CreateApplicationRequest {
                 operated_by_organization: false,
+                pages: None,
                 project_id: a.project.clone(),
                 name: "Site B".into(),
                 client: Some(site_settings(&b.statement)),

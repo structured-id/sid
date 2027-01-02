@@ -82,6 +82,21 @@ pub(crate) mod pg_time {
 /// The portable snapshot: over the storage traits, any backend.
 pub mod snapshot;
 
+/// A stored push endpoint digest.
+#[cfg(any(
+    feature = "storage-pg",
+    feature = "storage-sqlite",
+    feature = "storage-coordinode",
+    feature = "storage-coordinode-network"
+))]
+pub(crate) fn push_endpoint(
+    stored: &[u8],
+) -> sid_core::Result<sid_core::models::PushEndpointDigest> {
+    <[u8; 32]>::try_from(stored)
+        .map(Into::into)
+        .map_err(|_| sid_core::Error::Storage("a push endpoint digest is not 32 bytes".into()))
+}
+
 #[cfg(any(feature = "storage-pg", feature = "storage-sqlite"))]
 mod ceremony_key;
 
@@ -108,6 +123,13 @@ pub mod key_versions;
     feature = "storage-coordinode-network"
 ))]
 mod policy_evidence;
+#[cfg(any(
+    feature = "storage-pg",
+    feature = "storage-sqlite",
+    feature = "storage-coordinode",
+    feature = "storage-coordinode-network"
+))]
+mod stored_page;
 
 /// `config` as the SQL stores keep it: its times at the microseconds their
 /// timestamp columns hold, so the content in `data` and the record read
@@ -457,6 +479,19 @@ fn transfer_repeat<T: PartialEq>(stored: &T, wanted: &T, what: &str) -> sid_core
             "another {what} is stored under the exported one's key"
         )))
     }
+}
+
+/// An application's stored data as the model holds it; the schema keeps it
+/// within the model's bound.
+#[cfg(any(
+    feature = "storage-pg",
+    feature = "storage-sqlite",
+    feature = "storage-coordinode",
+    feature = "storage-coordinode-network"
+))]
+fn stored_payload(bytes: Vec<u8>) -> sid_core::Result<sid_core::models::ApplicationPayload> {
+    sid_core::models::ApplicationPayload::new(bytes)
+        .ok_or_else(|| sid_core::Error::Storage("a stored application payload is too long".into()))
 }
 
 /// The time before which an IP reputation entry counts as stale for a decay

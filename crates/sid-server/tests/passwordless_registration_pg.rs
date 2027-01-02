@@ -2,8 +2,8 @@
 //! Passwordless self-registration through the AuthService over PostgreSQL:
 //! an email code confirms the address, the registration's context (a cookie
 //! with its CSRF token for the sign-in page, a bearer for a native client)
-//! admits only its own first passkey, and the account then signs in with
-//! that passkey.
+//! admits only its own first factor, and the account then signs in with it.
+//! An address an invitation was mailed to is confirmed the same way.
 //!
 //! Requires sid-test-postgres on port 54399.
 
@@ -24,7 +24,7 @@ use tonic::{Code, Request, Response, Status};
 use tonic_types::StatusExt;
 
 /// The relying party the test installation's passkeys are scoped to.
-const WEBAUTHN_ORIGIN: &str = "https://sid.example.com";
+const WEBAUTHN_ORIGIN: &str = common::SIGN_IN_ORIGIN;
 const RP: &str = "sid.example.com";
 
 /// An address no other scenario uses: the scenarios share one installation.
@@ -40,10 +40,9 @@ struct Installation {
 }
 
 fn installation(storage: Arc<dyn StorageBackend>) -> Installation {
-    let auth = common::auth_service_over(
+    let auth = common::auth_service_with_passkeys_at_its_page(
         storage.clone(),
         Arc::new(sid_plugin::cache::InMemoryCacheBackend::new()),
-        None,
     );
     let codes = sid_authn::otp::OtpService::new(
         storage.clone(),
@@ -127,11 +126,22 @@ impl Installation {
         client: Client,
         principal: &str,
     ) -> Result<StartEmailRegistrationResponse, Status> {
+        self.start_invited(client, principal, None).await
+    }
+
+    /// [`Self::start`] presenting `invite_code`.
+    async fn start_invited(
+        &self,
+        client: Client,
+        principal: &str,
+        invite_code: Option<&str>,
+    ) -> Result<StartEmailRegistrationResponse, Status> {
         self.auth
             .start_email_registration(from(
                 client,
                 StartEmailRegistrationRequest {
                     principal: principal.to_string(),
+                    invite_code: invite_code.map(str::to_owned),
                     ..Default::default()
                 },
             ))
@@ -203,10 +213,18 @@ impl Installation {
     async fn open(&self, client: Client, principal: &str) -> Context {
         let started = self.start(client, principal).await.expect("admitted");
         let code = self.mailed_code(&started).await;
-        let verified = self
-            .verify(client, &started, &code)
-            .await
-            .expect("verified");
+        self.confirm(client, &started, &code).await
+    }
+
+    /// The context `client` gets for the registration `started` began, once
+    /// it is confirmed with `code`.
+    async fn confirm(
+        &self,
+        client: Client,
+        started: &StartEmailRegistrationResponse,
+        code: &str,
+    ) -> Context {
+        let verified = self.verify(client, started, code).await.expect("verified");
         let metadata = verified.metadata().clone();
         let body = verified.into_inner();
         match client {
@@ -351,6 +369,8 @@ async fn passwordless_registration() {
             .await
             .unwrap();
         common::assign_administrator(storage.as_ref(), administrator.id).await;
+        // First: it asserts that no mail is owed yet.
+        a_page_no_passkey_can_be_made_at_sends_no_code(installation(storage.clone())).await;
         the_page_registers_a_passkey_account_that_then_signs_in(installation(storage.clone()))
             .await;
         a_native_client_registers_with_its_bearer(installation(storage.clone())).await;
@@ -363,9 +383,62 @@ async fn passwordless_registration() {
         the_context_opens_no_account_call(installation(storage.clone())).await;
         a_lost_finish_reply_answers_the_same_passkey(installation(storage.clone())).await;
         an_address_taken_meanwhile_commits_nothing(installation(storage.clone())).await;
-        concurrent_finishes_commit_once(installation(storage)).await;
+        concurrent_finishes_commit_once(installation(storage.clone())).await;
+        for mode in [EnrollmentMode::InviteOnly, EnrollmentMode::Open] {
+            store_mode(storage.as_ref(), mode).await;
+            for client in [Client::Page, Client::Native] {
+                for factor in [Factor::Passkey, Factor::Password] {
+                    an_invited_address_is_confirmed_by_its_own_code(
+                        installation(storage.clone()),
+                        administrator.id,
+                        mode,
+                        client,
+                        factor,
+                    )
+                    .await;
+                }
+            }
+        }
+        store_mode(storage.as_ref(), EnrollmentMode::InviteOnly).await;
+        an_ended_invitation_registers_nobody(installation(storage.clone()), administrator.id).await;
+        a_page_that_drops_the_context_spends_no_code(installation(storage), administrator.id).await;
     })
     .await;
+}
+
+/// A page whose origin admits no passkey ceremony is refused before a code
+/// is sent: an application's own page, and one sending two origins.
+/// Bug prevented: a user who confirms the mailed code and then cannot create
+/// the passkey the registration ends with.
+async fn a_page_no_passkey_can_be_made_at_sends_no_code(i: Installation) {
+    for origins in [
+        vec!["https://app.example.net"],
+        vec![common::SIGN_IN_ORIGIN, "https://app.example.net"],
+    ] {
+        let mut request = Request::new(StartEmailRegistrationRequest {
+            principal: address("elsewhere"),
+            ..Default::default()
+        });
+        for origin in &origins {
+            request
+                .metadata_mut()
+                .append("origin", origin.parse().unwrap());
+        }
+        let refused = i.auth.start_email_registration(request).await.unwrap_err();
+        assert_eq!(refused.code(), Code::FailedPrecondition, "{origins:?}");
+        assert_eq!(reason(&refused), "FEATURE_NOT_CONFIGURED", "{origins:?}");
+    }
+    let owed = i
+        .storage
+        .claim_work(
+            &[WorkKind::new(sid_authn::otp::OTP_EMAIL_KIND).unwrap()],
+            "test",
+            1000,
+            Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+    assert!(owed.is_empty(), "no code is mailed");
 }
 
 /// The page's whole registration: the code confirms the address, the
@@ -582,6 +655,314 @@ async fn the_context_needs_its_csrf_token_and_the_page(i: Installation) {
         .await
         .unwrap();
     assert!(i.holder(&principal).await.is_some());
+}
+
+/// The first factor a registration ends with.
+#[derive(Debug, Clone, Copy)]
+enum Factor {
+    Passkey,
+    Password,
+}
+
+const PASSWORD: &[u8] = b"Str0ngP@ssword1";
+
+/// An invitation by `creator` for one use, stored as mailed to `mailbox`.
+async fn mailed_invite(
+    i: &Installation,
+    creator: sid_core::models::ProfileId,
+    mailbox: &str,
+) -> sid_core::models::Invite {
+    let id = sid_core::models::InviteId::generate();
+    let sealed = sid_authn::sealed_secret::seal(
+        common::test_key_manager().as_ref(),
+        &format!("invite.mailbox:{id}"),
+        mailbox.as_bytes(),
+    )
+    .await
+    .unwrap();
+    let invite = sid_core::models::Invite {
+        id,
+        code: sid_core::models::generate_invite_code(),
+        created_by: sid_core::models::InviteCreator::Profile(creator),
+        created_by_name: "Admin".into(),
+        metadata: Default::default(),
+        max_uses: 1,
+        use_count: 0,
+        expires_at: None,
+        active: true,
+        page: None,
+        receiver: None,
+        display: None,
+        addressee: Some(sid_core::models::InviteAddressee::Mailbox(sealed)),
+        created_at: jiff::Timestamp::now(),
+    };
+    i.storage
+        .create_invites(
+            std::slice::from_ref(&invite),
+            AuditEntry::system("test", "invite").into(),
+        )
+        .await
+        .unwrap();
+    invite
+}
+
+impl Installation {
+    async fn uses(&self, invite: &sid_core::models::Invite) -> u32 {
+        let stored = self.storage.get_invite(invite.id).await.unwrap().unwrap();
+        stored.use_count
+    }
+
+    /// Start a password registration of `principal`, in `context` or as an
+    /// ordinary one of `client`, and answer it: the finish to send.
+    async fn password_start(
+        &self,
+        client: Client,
+        context: Option<&Context>,
+        principal: &str,
+        invite_code: Option<&str>,
+    ) -> Result<OpaqueZkppRegistrationFinishRequest, Status> {
+        let started = common::zkpp_client::start(PASSWORD);
+        let message = OpaqueZkppRegistrationStartRequest {
+            principal: principal.to_owned(),
+            registration_request: started.request.clone(),
+            invite_code: invite_code.map(str::to_owned),
+            ..Default::default()
+        };
+        let request = match context {
+            Some(context) => context.request(message),
+            None => from(client, message),
+        };
+        let answer = self
+            .auth
+            .opaque_zkpp_registration_start(request)
+            .await?
+            .into_inner();
+        Ok(OpaqueZkppRegistrationFinishRequest {
+            operation_id: answer.history.expect("its operation").operation_id,
+            registration_record: common::zkpp_client::finish(
+                started,
+                PASSWORD,
+                &answer.registration_response,
+            ),
+            proof: None,
+        })
+    }
+
+    async fn password_finish(
+        &self,
+        request: Request<OpaqueZkppRegistrationFinishRequest>,
+    ) -> Result<OpaqueZkppRegistrationFinishResponse, Status> {
+        self.auth
+            .opaque_zkpp_registration_finish(request)
+            .await
+            .map(Response::into_inner)
+    }
+}
+
+/// The code of a mailed invitation and the exact address it went to, which
+/// whoever the mail was forwarded to holds, register nothing: a password is
+/// refused for the unconfirmed address. The address is confirmed by the code
+/// of a mail of its own, entered in the registration that asked for it and
+/// in no other; only that registration's context takes the first factor,
+/// once. Until then nothing is registered and the invitation is unspent;
+/// after it the account's address is confirmed, and where the invitation is
+/// what admits, a second registration begun meanwhile ends.
+async fn an_invited_address_is_confirmed_by_its_own_code(
+    i: Installation,
+    creator: sid_core::models::ProfileId,
+    mode: EnrollmentMode,
+    client: Client,
+    factor: Factor,
+) {
+    let principal = address("invited");
+    let invite = mailed_invite(&i, creator, &principal).await;
+    let code = Some(invite.code.as_str());
+    let forwarded = i
+        .password_start(client, None, &principal, code)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        reason(&forwarded),
+        "REGISTRATION_RESTRICTED",
+        "{forwarded:?}"
+    );
+
+    let own = i.start_invited(client, &principal, code).await.unwrap();
+    let own_code = i.mailed_code(&own).await;
+    let other = i.start_invited(client, &principal, code).await.unwrap();
+    let other_code = i.mailed_code(&other).await;
+    i.verify(client, &other, &own_code)
+        .await
+        .expect_err("a code of another registration");
+    let context = i.confirm(client, &own, &own_code).await;
+    i.verify(client, &own, &own_code)
+        .await
+        .expect_err("a used code");
+    assert!(i.holder(&principal).await.is_none());
+    assert_eq!(i.uses(&invite).await, 0);
+
+    match factor {
+        Factor::Passkey => {
+            let mut key = SoftAuthenticator::new(WEBAUTHN_ORIGIN, RP);
+            let start = i.passkey_start(&context).await.unwrap();
+            let credential = key.register(&start.options);
+            let first = i
+                .passkey_finish(&context, credential.clone())
+                .await
+                .expect("the account commits");
+            let again = i.passkey_finish(&context, credential).await.unwrap();
+            assert_eq!(again.credential_id, first.credential_id);
+        }
+        Factor::Password => {
+            let elsewhere = address("elsewhere");
+            let refused = i
+                .password_start(client, Some(&context), &elsewhere, None)
+                .await
+                .unwrap_err();
+            assert_eq!(refused.code(), Code::InvalidArgument, "{refused:?}");
+            let finish = i
+                .password_start(client, Some(&context), &principal, None)
+                .await
+                .unwrap();
+            let without = i
+                .password_finish(from(client, finish.clone()))
+                .await
+                .unwrap_err();
+            assert_eq!(without.code(), Code::FailedPrecondition, "{without:?}");
+            assert_eq!(i.uses(&invite).await, 0);
+            let first = i
+                .password_finish(context.request(finish.clone()))
+                .await
+                .expect("the account commits");
+            let again = i.password_finish(context.request(finish)).await.unwrap();
+            assert_eq!(again, first);
+        }
+    }
+
+    let profile = i.holder(&principal).await.expect("registered");
+    let contact = i
+        .storage
+        .get_primary_profile_email(profile)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(contact.verified);
+    // An open installation admits the registration itself and spends none.
+    let spent = u32::from(mode == EnrollmentMode::InviteOnly);
+    assert_eq!(i.uses(&invite).await, spent);
+    if mode == EnrollmentMode::InviteOnly {
+        let late = i.verify(client, &other, &other_code).await.unwrap_err();
+        assert_eq!(reason(&late), "REGISTRATION_RESTRICTED", "{late:?}");
+    }
+}
+
+/// An invitation revoked after its addressee confirmed the address, and one
+/// shown with another address, register nobody where an invitation is
+/// needed; the revoked one's registration stops at its next step.
+async fn an_ended_invitation_registers_nobody(
+    i: Installation,
+    creator: sid_core::models::ProfileId,
+) {
+    let principal = address("revoked");
+    let invite = mailed_invite(&i, creator, &principal).await;
+    let code = Some(invite.code.as_str());
+    let uninvited = i
+        .start_invited(Client::Page, &address("uninvited"), code)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        reason(&uninvited),
+        "REGISTRATION_RESTRICTED",
+        "{uninvited:?}"
+    );
+
+    let started = i
+        .start_invited(Client::Page, &principal, code)
+        .await
+        .unwrap();
+    let mailed = i.mailed_code(&started).await;
+    let context = i.confirm(Client::Page, &started, &mailed).await;
+    let finish = i
+        .password_start(Client::Page, Some(&context), &principal, None)
+        .await
+        .unwrap();
+    i.storage
+        .revoke_invite(invite.id, AuditEntry::system("test", "revoke").into())
+        .await
+        .unwrap();
+    for refused in [
+        i.password_finish(context.request(finish))
+            .await
+            .unwrap_err(),
+        i.passkey_start(&context).await.unwrap_err(),
+    ] {
+        assert_eq!(reason(&refused), "REGISTRATION_RESTRICTED", "{refused:?}");
+    }
+    assert!(i.holder(&principal).await.is_none());
+}
+
+/// At an application's page on another site than the public URL the browser
+/// keeps no cookie, so the addressee of a mailed invitation is refused there
+/// before a code is mailed, and a code already mailed stays unspent: it still
+/// confirms the address at the installation's own page. Bug prevented: a code
+/// spent for a registration whose next step finds no context.
+async fn a_page_that_drops_the_context_spends_no_code(
+    i: Installation,
+    creator: sid_core::models::ProfileId,
+) {
+    use sid_core::models::{Application, ApplicationId, ApplicationPages, PagePurpose, ProjectId};
+    const ELSEWHERE: &str = "https://shop.example.net";
+    let now = jiff::Timestamp::now();
+    let paths = [(PagePurpose::Invitation, "/invited".to_owned())];
+    let app = Application {
+        id: ApplicationId::generate(),
+        project_id: ProjectId::SYSTEM,
+        name: "Shop".into(),
+        system: None,
+        operated_by_organization: false,
+        pages: Some(ApplicationPages::register(ELSEWHERE, paths, None).unwrap()),
+        revision: 0,
+        created_at: now,
+        updated_at: now,
+    };
+    i.storage
+        .create_application(&app, None, None, AuditEntry::system("test", "pages").into())
+        .await
+        .unwrap();
+    let principal = address("dropped");
+    let invite = mailed_invite(&i, creator, &principal).await;
+    let elsewhere = |mut request: Request<_>| {
+        let origin = ELSEWHERE.parse().unwrap();
+        request.metadata_mut().insert("origin", origin);
+        request
+    };
+    let asked = StartEmailRegistrationRequest {
+        principal: principal.clone(),
+        invite_code: Some(invite.code.clone()),
+        ..Default::default()
+    };
+    let refused = i
+        .auth
+        .start_email_registration(elsewhere(Request::new(asked)))
+        .await
+        .unwrap_err();
+    assert_eq!(reason(&refused), "FEATURE_NOT_CONFIGURED", "{refused:?}");
+
+    let started = i
+        .start_invited(Client::Page, &principal, Some(&invite.code))
+        .await
+        .unwrap();
+    let code = i.mailed_code(&started).await;
+    let mut request = Request::new(VerifyEmailRegistrationRequest {
+        otp_session_id: started.otp_session_id.clone(),
+        code: code.clone(),
+    });
+    request
+        .metadata_mut()
+        .insert("origin", ELSEWHERE.parse().unwrap());
+    let refused = i.auth.verify_email_registration(request).await.unwrap_err();
+    assert_eq!(reason(&refused), "FEATURE_NOT_CONFIGURED", "{refused:?}");
+    i.confirm(Client::Page, &started, &code).await;
 }
 
 /// The context is no session: as a bearer it authenticates no account call,

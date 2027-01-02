@@ -110,6 +110,7 @@ async fn orders_api(svc: &TestServices, scopes: Option<&[&str]>) {
         name: "Orders API".into(),
         system: None,
         operated_by_organization: false,
+        pages: None,
         revision: 0,
         created_at: now,
         updated_at: now,

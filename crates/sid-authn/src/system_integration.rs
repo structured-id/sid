@@ -51,6 +51,9 @@ pub const MAGIC_LINK_PATH: &str = "/verify";
 /// The path under the account URL of the page an emailed reset link opens.
 pub const PASSWORD_RESET_PATH: &str = "/reset/new";
 
+/// The path under the account URL of the registration page.
+pub const REGISTRATION_PATH: &str = "/register";
+
 /// Attempts at storing a changed client before giving up to a concurrent
 /// writer that keeps changing it.
 const UPDATE_ATTEMPTS: usize = 3;
@@ -94,6 +97,11 @@ impl AccountPages {
     /// The account UI's page an emailed password reset link opens.
     pub fn password_reset_page(&self) -> url::Url {
         self.page(PASSWORD_RESET_PATH)
+    }
+
+    /// The account UI's registration page, which an invite link opens too.
+    pub fn registration_page(&self) -> url::Url {
+        self.page(REGISTRATION_PATH)
     }
 
     fn page(&self, path: &str) -> url::Url {
@@ -380,6 +388,7 @@ fn new_integration(
         system: Some(SystemIntegration::Account),
         // The installation's own account pages and API.
         operated_by_organization: true,
+        pages: None,
         revision: 0,
         created_at: now,
         updated_at: now,

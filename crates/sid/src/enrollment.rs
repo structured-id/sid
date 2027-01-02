@@ -8,25 +8,29 @@ use std::sync::Arc;
 
 use prost::Message;
 use sid_authn::caller::{Caller, CallerError};
+use sid_authn::delegated_auth::DelegatedGrant;
 use sid_authn::operation::{CommandError, Effect, KeyedCommand, OperationError};
 use sid_core::Error as SidError;
 use sid_core::models::{
-    AuditEntry, EnrollmentMode, EnrollmentPolicy, Invite, InviteCreator, InviteFilter, InviteId,
-    InviteStatus, MachineUserId, MutationContext, OperationContext, ProfileId, SecurityPolicy,
-    generate_invite_code,
+    ApplicationPayload, AuditEntry, BoundPage, EnrollmentMode, EnrollmentPolicy, Invite,
+    InviteAddressee, InviteCreator, InviteDisplay, InviteFilter, InviteId, InviteStatus,
+    MAX_APPLICATION_PAYLOAD, MAX_INVITE_LABEL, MachineUserId, MutationContext, NewWork,
+    OperationContext, PagePurpose, PrincipalType, ProfileId, SecurityPolicy, generate_invite_code,
+    is_full_domain, validate_corporate_login,
 };
 use sid_plugin::storage::StorageBackend;
 use sid_proto::keyed::admin::enrollment_service as keyed;
 use sid_proto::sid::v1::admin as v1;
 use tracing::info;
 
+use crate::action_pages::{ActionPages, PageError};
+use crate::email_provider::MailSettings;
+use crate::invitation_notice::InvitationNotices;
+use crate::paging::{next_page, page_limit, page_offset};
 use crate::wire::{FieldError, stored_id, to_timestamp, wire_id};
 
 /// Invites one bulk request creates at most.
 const MAX_BULK_INVITES: u32 = 100;
-/// Invites one listing page holds by default, and at most.
-const DEFAULT_PAGE_SIZE: u64 = 50;
-const MAX_PAGE_SIZE: u64 = 500;
 
 /// The largest use limit an invite stores (a signed 32-bit column).
 pub const MAX_INVITE_USES: u32 = i32::MAX as u32;
@@ -80,20 +84,7 @@ pub fn validated(mut policy: EnrollmentPolicy) -> Result<EnrollmentPolicy, Refus
     let mut domains = Vec::with_capacity(policy.allowed_domains.len());
     for domain in &policy.allowed_domains {
         let domain = domain.trim().to_ascii_lowercase();
-        // Host name syntax, RFC 1035 §2.3.1 as relaxed by RFC 1123 §2.1
-        // (labels may start with a digit); an IDN appears in its A-label form.
-        let valid = !domain.is_empty()
-            && domain.len() <= 253
-            && domain.split('.').all(|label| {
-                !label.is_empty()
-                    && label.len() <= 63
-                    && !label.starts_with('-')
-                    && !label.ends_with('-')
-                    && label
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-            });
-        if !valid {
+        if !sid_core::models::is_host_name(&domain) {
             return Err(Refusal::BadDomain(domain));
         }
         if !domains.contains(&domain) {
@@ -132,6 +123,16 @@ pub enum EnrollmentError {
     InvalidField { field: &'static str, reason: String },
     #[error("invite {0} not found")]
     InviteNotFound(InviteId),
+    /// The sign-in accepted no invitation, or its result is no longer given
+    /// back: the same answer for every cause.
+    #[error("this sign-in accepted no invitation")]
+    NothingAccepted,
+    /// The named part of the installation the delivery needs is not set up.
+    #[error("{0} is not configured")]
+    NotConfigured(&'static str),
+    /// No page opens the link of the invite a request asks for.
+    #[error(transparent)]
+    Page(#[from] PageError),
     /// The installation's federation site could not invite.
     #[error(transparent)]
     Site(#[from] crate::federation_site::FederationSiteError),
@@ -213,6 +214,30 @@ impl Inviter {
     }
 }
 
+/// The data `req` attaches for its application, checked before anything is
+/// created: only an application can read it back, and it is bounded.
+fn application_payload(
+    req: &v1::CreateInviteRequest,
+) -> Result<Option<ApplicationPayload>, EnrollmentError> {
+    let Some(bytes) = &req.application_payload else {
+        return Ok(None);
+    };
+    if req.application_id.is_none() {
+        return Err(invalid_field(
+            "application_payload",
+            "only an invite to an application carries its data",
+        ));
+    }
+    ApplicationPayload::new(bytes.clone())
+        .map(Some)
+        .ok_or_else(|| {
+            invalid_field(
+                "application_payload",
+                format!("longer than {MAX_APPLICATION_PAYLOAD} bytes"),
+            )
+        })
+}
+
 /// An invite expiry: a valid timestamp in the future, never replaced by
 /// another value.
 fn invite_expiry(
@@ -245,42 +270,26 @@ fn invite_filter(status: i32, search: &str) -> Result<InviteFilter, EnrollmentEr
     })
 }
 
-/// The offset a page token names: empty is the first page; any other token
-/// is one this engine issued, bounded to i64 (the stores take a BIGINT).
-fn page_offset(token: &str) -> Result<u64, EnrollmentError> {
-    if token.is_empty() {
-        return Ok(0);
-    }
-    token
-        .parse::<i64>()
-        .ok()
-        .and_then(|o| u64::try_from(o).ok())
-        .ok_or_else(|| invalid_field("page_token", "not a token this service issued"))
-}
-
-/// AIP-158: a page size above the maximum is coerced to it.
-fn page_limit(size: u32) -> u64 {
-    match u64::from(size) {
-        0 => DEFAULT_PAGE_SIZE,
-        n => n.min(MAX_PAGE_SIZE),
-    }
-}
-
-/// The token of the page after `offset`: a full page may have a next one; an
-/// offset past BIGINT has none.
-fn next_page(offset: u64, limit: u64, returned: usize) -> String {
-    offset
-        .checked_add(limit)
-        .filter(|next| returned as u64 == limit && i64::try_from(*next).is_ok())
-        .map(|next| next.to_string())
-        .unwrap_or_default()
-}
-
 /// The enrollment of one installation.
 pub struct Enrollment {
     storage: Arc<dyn StorageBackend>,
     /// The public projection that follows the policy, when the host serves one.
     public: Option<Arc<crate::public_settings::PublicSettings>>,
+    /// The pages invite links open; `None` where invites are codes only.
+    pages: Option<Arc<ActionPages>>,
+    /// What delivers invites to the mailboxes inviters name; `None` where the
+    /// host sends no mail.
+    mail: Option<InviteMail>,
+    /// What notices invites to holders of usernames kept elsewhere, set once
+    /// its host is assembled; unset where the build names no platform.
+    notices: std::sync::OnceLock<Arc<InvitationNotices>>,
+}
+
+/// What an invite mailed to its receiver needs when it is created.
+struct InviteMail {
+    /// Seals the address until an attempt sends the mail.
+    keys: Arc<dyn sid_keys::KeyManager>,
+    provider: MailSettings,
 }
 
 impl Enrollment {
@@ -288,7 +297,40 @@ impl Enrollment {
         Self {
             storage,
             public: None,
+            pages: None,
+            mail: None,
+            notices: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Take invites for usernames other installations hold, noticed through
+    /// `notices`; set once, a later call keeps the first. The host's
+    /// [`crate::invitation_delivery::InvitationDelivery`] is given them too.
+    pub fn notice_through(&self, notices: Arc<InvitationNotices>) {
+        if self.notices.set(notices).is_err() {
+            tracing::debug!("the invitation notices were already set");
+        }
+    }
+
+    /// The same enrollment, delivering an invite to whom its inviter names:
+    /// a mailbox through `provider`, a username's holder in its account as
+    /// well, either sealed with `keys` until then.
+    /// The host runs [`crate::invitation_delivery::InvitationDelivery`].
+    #[must_use]
+    pub fn with_mail(
+        mut self,
+        keys: Arc<dyn sid_keys::KeyManager>,
+        provider: MailSettings,
+    ) -> Self {
+        self.mail = Some(InviteMail { keys, provider });
+        self
+    }
+
+    /// The same enrollment, its invites carrying links to `pages`.
+    #[must_use]
+    pub fn with_pages(mut self, pages: Arc<ActionPages>) -> Self {
+        self.pages = Some(pages);
+        self
     }
 
     /// The same enrollment, serving `public` each policy it commits at once
@@ -476,8 +518,9 @@ impl Enrollment {
         operation: OperationContext,
         req: v1::CreateInviteRequest,
     ) -> Result<v1::Invite, EnrollmentError> {
+        let payload = application_payload(&req)?;
         let command = inviter.command::<keyed::CreateInvite>(operation, &req);
-        command
+        let mut created = command
             .execute(&*self.storage, || async {
                 let (max_uses, expires_at) = self
                     .invite_terms(
@@ -487,7 +530,7 @@ impl Enrollment {
                         req.never_expires,
                     )
                     .await?;
-                let invite = Invite {
+                let mut invite = Invite {
                     id: InviteId::generate(),
                     code: generate_invite_code(),
                     created_by: inviter.creator(),
@@ -497,20 +540,254 @@ impl Enrollment {
                     use_count: 0,
                     expires_at,
                     active: true,
+                    page: self.invite_page(req.application_id.as_ref()).await?,
+                    display: shown_labels(req.display.as_ref())?,
+                    receiver: None,
+                    addressee: None,
                     created_at: jiff::Timestamp::now(),
                 };
-                let response = invite_to_proto(&invite);
-                let ctx =
+                let response = invite_to_proto(&invite, None);
+                let mut ctx =
                     MutationContext::from(inviter.audit("invite.create", invite.id.to_string()))
                         .with_operation(command.completion(response.encode_to_vec()));
-                self.storage
-                    .create_invites(std::slice::from_ref(&invite), ctx)
-                    .await?;
+                if let Some(destination) = &req.destination {
+                    let (addressee, delivery) = self.delivery(&invite, destination).await?;
+                    invite.addressee = Some(addressee);
+                    if let Some(delivery) = delivery {
+                        ctx = ctx.with_work(delivery);
+                    }
+                }
+                match &payload {
+                    Some(payload) => {
+                        self.storage
+                            .create_invite_with_payload(&invite, payload, ctx)
+                            .await?;
+                    }
+                    None => {
+                        self.storage
+                            .create_invites(std::slice::from_ref(&invite), ctx)
+                            .await?;
+                    }
+                }
                 info!("Created invite {}", invite.id);
                 Ok(response)
             })
             .await
-            .map_err(CommandError::refusal)
+            .map_err(CommandError::refusal)?;
+        self.link_created(std::slice::from_mut(&mut created))
+            .await?;
+        Ok(created)
+    }
+
+    /// What the user of `grant` accepted in the sign-in it comes from, with
+    /// the data the application attached, as that application knows the user.
+    pub async fn accepted_invitation(
+        &self,
+        grant: &DelegatedGrant,
+    ) -> Result<v1::AcceptedInvitation, EnrollmentError> {
+        let invitation = self
+            .storage
+            .get_session(grant.session)
+            .await?
+            .and_then(|session| session.invitation)
+            .ok_or(EnrollmentError::NothingAccepted)?;
+        let (accepted, payload) = self
+            .storage
+            .accepted_invitation(grant.profile, invitation)
+            .await?
+            .ok_or(EnrollmentError::NothingAccepted)?;
+        Ok(v1::AcceptedInvitation {
+            invite_id: Some(accepted.invite_id.into()),
+            subject: grant.subject.clone(),
+            application_payload: payload.map(ApplicationPayload::into_bytes),
+        })
+    }
+
+    /// Whether this installation is enrolled as a site of the federation: by
+    /// its stored enrollment, whatever this process was started to reach.
+    async fn is_member(&self) -> Result<bool, EnrollmentError> {
+        Ok(self.storage.site_enrollment().await?.is_some())
+    }
+
+    /// Whom `destination` addresses `invite` to, and the work delivering it
+    /// there; no work when nobody holds the username it names, whose invite
+    /// is then used by nobody. Refused for what the request and this
+    /// installation alone decide, never for who is or is not reached.
+    async fn delivery(
+        &self,
+        invite: &Invite,
+        destination: &v1::InviteDestination,
+    ) -> Result<(InviteAddressee, Option<NewWork>), EnrollmentError> {
+        use v1::invite_destination::To;
+        let to = destination
+            .to
+            .as_ref()
+            .ok_or(EnrollmentError::MissingField("destination.to"))?;
+        // An invitation is delivered as its link.
+        if invite.page.is_none() {
+            return Err(PageError::NotRegistered(PagePurpose::Invitation).into());
+        }
+        match to {
+            To::Email(address) => {
+                let refused = |reason: String| invalid_field("destination.email", reason);
+                let mailbox = sid_authn::normalize::normalize_principal(address)
+                    .map_err(|e| refused(e.to_string()))?
+                    .email
+                    .ok_or_else(|| refused("not an email address".to_owned()))?
+                    .delivery;
+                let Some(mail) = &self.mail else {
+                    return Err(EnrollmentError::NotConfigured("email_provider"));
+                };
+                // Decided here for the invitation's whole life: a member of
+                // the federation leaves the address to its authority, and
+                // never mails it itself when that fails; any other
+                // installation mails it and looks nothing up.
+                let federated = self.is_member().await?;
+                if federated {
+                    if !self.notices.get().is_some_and(|n| n.reaches_sites()) {
+                        return Err(EnrollmentError::NotConfigured("federation"));
+                    }
+                    let domain = mailbox.rsplit_once('@').map(|(_, domain)| domain);
+                    if !domain.is_some_and(is_full_domain) {
+                        return Err(refused("not an address at a full domain".to_owned()));
+                    }
+                } else if !mail.provider.configured().await? {
+                    return Err(EnrollmentError::NotConfigured("email_provider"));
+                }
+                let sealing = |e| internal("seal an invitation's address", e);
+                let sealed =
+                    crate::invited_mailbox::sealed(mail.keys.as_ref(), invite.id, &mailbox)
+                        .await
+                        .map_err(sealing)?;
+                // Whose mailbox it is here is settled with the invitation too:
+                // no attempt at the delivery resolves it to anyone else.
+                let (addressee, holder) = if federated {
+                    (InviteAddressee::FederatedMailbox(sealed), None)
+                } else {
+                    let holder =
+                        crate::invitation_delivery::mailbox_holder(self.storage.as_ref(), &mailbox)
+                            .await?;
+                    (InviteAddressee::Mailbox(sealed), holder)
+                };
+                let delivery =
+                    crate::invitation_delivery::to_mailbox(mail.keys.as_ref(), invite, holder)
+                        .await
+                        .map_err(sealing)?;
+                Ok((addressee, Some(delivery)))
+            }
+            To::LocalUsername(name) => {
+                let refused = |reason: String| invalid_field("destination.local_username", reason);
+                let name = sid_authn::normalize::normalize_principal(name)
+                    .map_err(|e| refused(e.to_string()))?;
+                // A qualified name is another authority's: never guessed
+                // to be the local one spelled alike.
+                if name.principal_type != sid_authn::normalize::LoginPrincipalType::Username
+                    || name.normalized.contains('#')
+                {
+                    return Err(refused("not a username of this installation".to_owned()));
+                }
+                let Some(mail) = &self.mail else {
+                    return Err(EnrollmentError::NotConfigured("invitation_delivery"));
+                };
+                let by_mail = mail.provider.configured().await?;
+                let holder = self
+                    .storage
+                    .get_principal_by_value(PrincipalType::Username, &name.normalized)
+                    .await?
+                    .and_then(|principal| principal.assigned_profile_id);
+                let Some(holder) = holder else {
+                    // The inviter is answered as for a name someone holds.
+                    info!("invite {} names a username nobody holds", invite.id);
+                    return Ok((InviteAddressee::LocalHolder, None));
+                };
+                crate::invitation_delivery::to_holder(
+                    mail.keys.as_ref(),
+                    invite,
+                    holder,
+                    name.normalized,
+                    by_mail,
+                )
+                .await
+                .map(|delivery| (InviteAddressee::LocalHolder, Some(delivery)))
+                .map_err(|e| internal("seal an invitation's receiver", e))
+            }
+            To::FederatedUsername(name) => {
+                let refused =
+                    |reason: String| invalid_field("destination.federated_username", reason);
+                let name = sid_authn::normalize::normalize_principal(name)
+                    .map_err(|e| refused(e.to_string()))?;
+                if name.principal_type != sid_authn::normalize::LoginPrincipalType::Username {
+                    return Err(refused("not a username".to_owned()));
+                }
+                let (Some(mail), Some(notices)) = (&self.mail, self.notices.get()) else {
+                    return Err(EnrollmentError::NotConfigured("federation"));
+                };
+                if !self.is_member().await? {
+                    return Err(EnrollmentError::NotConfigured("federation"));
+                }
+                let name = name.normalized;
+                // A name with a domain is its domain's own, never the
+                // platform's name spelled alike.
+                if name.contains('#') {
+                    let (_, domain) =
+                        validate_corporate_login(&name).map_err(|e| refused(e.to_string()))?;
+                    if !is_full_domain(domain) {
+                        return Err(refused("not a username of a full domain".to_owned()));
+                    }
+                    if !notices.reaches_sites() {
+                        return Err(EnrollmentError::NotConfigured("federation"));
+                    }
+                }
+                crate::invitation_delivery::to_authority(mail.keys.as_ref(), invite, name)
+                    .await
+                    .map(|delivery| (InviteAddressee::FederatedHolder, Some(delivery)))
+                    .map_err(|e| internal("seal an invitation's receiver", e))
+            }
+        }
+    }
+
+    /// Put into `created`, invites of one creation, the links they have now.
+    /// The recorded answer of a creation holds none: a retry must not hand
+    /// out the link of a page ended since.
+    async fn link_created(&self, created: &mut [v1::Invite]) -> Result<(), EnrollmentError> {
+        let Some(first) = created.first() else {
+            return Ok(());
+        };
+        let mut invite = self.stored_invite(first.id.as_ref()).await?;
+        if self.link(&invite).await?.is_none() {
+            return Ok(());
+        }
+        // They share the page of the creation and differ in their codes.
+        for answered in created {
+            invite.code.clone_from(&answered.code);
+            answered.link = invite.link().map(String::from);
+        }
+        Ok(())
+    }
+
+    /// The link of `invite` while its page may still receive it.
+    async fn link(&self, invite: &Invite) -> Result<Option<url::Url>, EnrollmentError> {
+        match &self.pages {
+            Some(pages) => Ok(pages.invite_link(invite).await?),
+            None => Ok(None),
+        }
+    }
+
+    /// The page an invite a request creates opens: its application's, or the
+    /// installation's own.
+    async fn invite_page(
+        &self,
+        application: Option<&sid_proto::sid::v1::ids::ApplicationId>,
+    ) -> Result<Option<BoundPage>, EnrollmentError> {
+        let application = match application {
+            Some(id) => Some(wire_id(Some(id), "application_id")?),
+            None => None,
+        };
+        match (&self.pages, application) {
+            (Some(pages), application) => Ok(pages.for_invite(application).await?),
+            (None, None) => Ok(None),
+            (None, Some(_)) => Err(PageError::NotRegistered(PagePurpose::Invitation).into()),
+        }
     }
 
     /// Invite one visitor who came through the installation's entry
@@ -558,9 +835,9 @@ impl Enrollment {
         &self,
         req: v1::GetInviteRequest,
     ) -> Result<v1::Invite, EnrollmentError> {
-        Ok(invite_to_proto(
-            &self.stored_invite(req.invite_id.as_ref()).await?,
-        ))
+        let invite = self.stored_invite(req.invite_id.as_ref()).await?;
+        let link = self.link(&invite).await?;
+        Ok(invite_to_proto(&invite, link))
     }
 
     pub async fn list_invite_redemptions(
@@ -603,9 +880,27 @@ impl Enrollment {
         let filter = invite_filter(req.status, &req.search)?;
         let invites = self.storage.list_invites(&filter, offset, limit).await?;
         let total_count = self.storage.count_invites(&filter).await?;
+        // Invites share few pages: each is checked once.
+        let mut pages: Vec<(&BoundPage, bool)> = Vec::new();
+        let mut answered = Vec::with_capacity(invites.len());
+        for invite in &invites {
+            let open = match &invite.page {
+                None => false,
+                Some(page) => match pages.iter().find(|(known, _)| *known == page) {
+                    Some((_, open)) => *open,
+                    None => {
+                        let open = self.link(invite).await?.is_some();
+                        pages.push((page, open));
+                        open
+                    }
+                },
+            };
+            let link = if open { invite.link() } else { None };
+            answered.push(invite_to_proto(invite, link));
+        }
         Ok(v1::ListInvitesResponse {
             next_page_token: next_page(offset, limit, invites.len()),
-            invites: invites.iter().map(invite_to_proto).collect(),
+            invites: answered,
             // The field is uint32: a larger count is reported as its maximum
             // rather than wrapped to a small number.
             total_count: u32::try_from(total_count).unwrap_or(u32::MAX),
@@ -647,7 +942,7 @@ impl Enrollment {
             ));
         }
         let command = inviter.command::<keyed::BulkCreateInvites>(operation, &req);
-        command
+        let mut created = command
             .execute(&*self.storage, || async {
                 let (max_uses, expires_at) = self
                     .invite_terms(
@@ -658,6 +953,7 @@ impl Enrollment {
                     )
                     .await?;
                 let created_by_name = self.inviter_name(inviter).await?;
+                let page = self.invite_page(req.application_id.as_ref()).await?;
                 let now = jiff::Timestamp::now();
                 let invites: Vec<Invite> = (0..count)
                     .map(|_| Invite {
@@ -670,11 +966,15 @@ impl Enrollment {
                         use_count: 0,
                         expires_at,
                         active: true,
+                        page: page.clone(),
+                        display: None,
+                        receiver: None,
+                        addressee: None,
                         created_at: now,
                     })
                     .collect();
                 let response = v1::BulkCreateInvitesResponse {
-                    invites: invites.iter().map(invite_to_proto).collect(),
+                    invites: invites.iter().map(|i| invite_to_proto(i, None)).collect(),
                 };
                 let ids: Vec<String> = invites.iter().map(|i| i.id.to_string()).collect();
                 let ctx = MutationContext::from(inviter.audit("invite.bulk_create", ids.join(",")))
@@ -684,7 +984,9 @@ impl Enrollment {
                 Ok(response)
             })
             .await
-            .map_err(CommandError::refusal)
+            .map_err(CommandError::refusal)?;
+        self.link_created(&mut created.invites).await?;
+        Ok(created)
     }
 
     /// Registrations by source and the top referrers over the last
@@ -812,8 +1114,30 @@ fn source_type_to_proto(
 }
 
 /// `invite` as the API returns it: `created_by` names only a Profile creator,
-/// a machine user creator has its own field.
-fn invite_to_proto(invite: &Invite) -> v1::Invite {
+/// a machine user creator has its own field. `link` is its link while it has
+/// one.
+/// The labels a request has the invited user shown.
+fn shown_labels(
+    display: Option<&sid_proto::sid::v1::common::InviteDisplay>,
+) -> Result<Option<InviteDisplay>, EnrollmentError> {
+    display
+        .map(|labels| {
+            InviteDisplay::new(labels.inviter_name.clone(), labels.destination_name.clone())
+                .map_err(|label| {
+                    let field = match label {
+                        "inviter_name" => "display.inviter_name",
+                        _ => "display.destination_name",
+                    };
+                    invalid_field(
+                        field,
+                        format!("not plain text of 1 to {MAX_INVITE_LABEL} bytes"),
+                    )
+                })
+        })
+        .transpose()
+}
+
+fn invite_to_proto(invite: &Invite, link: Option<url::Url>) -> v1::Invite {
     use v1::invite::CreatedBy;
     let created_by = match invite.created_by {
         InviteCreator::Profile(id) => CreatedBy::CreatedByProfileId(id.into()),
@@ -831,6 +1155,12 @@ fn invite_to_proto(invite: &Invite) -> v1::Invite {
         active: invite.active,
         status: invite_status_to_proto(&invite.status()) as i32,
         created_at: Some(to_timestamp(invite.created_at)),
+        application_id: invite
+            .page
+            .as_ref()
+            .and_then(BoundPage::application)
+            .map(Into::into),
+        link: link.map(String::from),
     }
 }
 

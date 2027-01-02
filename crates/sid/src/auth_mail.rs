@@ -23,13 +23,15 @@ use sid_authn::otp::OTP_EMAIL_KIND;
 use sid_authn::password_reset::{PasswordResetError, PasswordResetService};
 use sid_authn::work_runner::{RetrySchedule, WorkHandler, WorkOutcome};
 use sid_core::models::{
-    ClaimedWork, EndedWork, MAGIC_LINK_EMAIL_KIND, NewWork, PASSWORD_RESET_EMAIL_KIND,
-    ResetSessionId, WorkKind,
+    BoundPage, ClaimedWork, EndedWork, MAGIC_LINK_EMAIL_KIND, NewWork, PASSWORD_RESET_EMAIL_KIND,
+    PagePurpose, ResetSessionId, WorkKind,
 };
+
+use crate::action_pages::ActionPages;
 
 /// How long an ended authentication mail keeps its record (its outcome, a
 /// failure to review): the record holds only session and issue ids, and its
-/// session is long gone by then.
+/// session is long gone by then; an invitation's also its sealed address.
 pub const MAIL_RECORD_RETENTION: SignedDuration = SignedDuration::from_hours(7 * 24);
 
 /// Drop the authentication mails that ended (sent, failed, expired) more than
@@ -45,6 +47,7 @@ pub async fn purge_ended_mail(
         MAGIC_LINK_EMAIL_KIND,
         OTP_EMAIL_KIND,
         PASSWORD_RESET_EMAIL_KIND,
+        crate::invitation_delivery::INVITE_DELIVERY_KIND,
     ] {
         let kind = WorkKind::new(kind).expect("the mail kinds are valid");
         dropped += store
@@ -54,25 +57,42 @@ pub async fn purge_ended_mail(
     Ok(dropped)
 }
 
+/// How the mail of a link to `page` ends unsent: its page may no longer
+/// receive it, and no other page stands in; or that cannot be read now.
+/// `None`: it may be sent.
+async fn ended_page(
+    pages: &ActionPages,
+    purpose: PagePurpose,
+    page: &BoundPage,
+) -> Option<WorkOutcome> {
+    match pages.admits(purpose, page).await {
+        Ok(true) => None,
+        Ok(false) => Some(WorkOutcome::Done(Some(
+            "the page the link opens is no longer registered".into(),
+        ))),
+        Err(e) => Some(WorkOutcome::Retry(format!("read the link's page: {e}"))),
+    }
+}
+
 /// Emails requested sign-in links.
 pub struct MagicLinkMail {
     kind: WorkKind,
     links: Arc<MagicLinkService>,
-    /// The account UI page the link opens.
-    page: url::Url,
+    /// Whether the page a link was bound to may still receive it.
+    pages: Arc<ActionPages>,
     delivery: Arc<dyn AuthMailDelivery>,
 }
 
 impl MagicLinkMail {
     pub fn new(
         links: Arc<MagicLinkService>,
-        page: url::Url,
+        pages: Arc<ActionPages>,
         delivery: Arc<dyn AuthMailDelivery>,
     ) -> Self {
         Self {
             kind: WorkKind::new(MAGIC_LINK_EMAIL_KIND).expect("a valid work kind"),
             links,
-            page,
+            pages,
             delivery,
         }
     }
@@ -102,11 +122,14 @@ impl WorkHandler for MagicLinkMail {
             Err(e @ MagicLinkError::Sealed(_)) => return WorkOutcome::Permanent(e.to_string()),
             Err(e) => return WorkOutcome::Retry(format!("read the link: {e}")),
         };
+        if let Some(ended) = ended_page(&self.pages, PagePurpose::MagicLink, &pending.page).await {
+            return ended;
+        }
         send(
             self.delivery.as_ref(),
             OwedMail::link(
                 AuthMessage::MagicLink,
-                &self.page,
+                &pending.page.url,
                 id,
                 pending.token.expose_secret(),
                 pending.destination,
@@ -121,21 +144,21 @@ impl WorkHandler for MagicLinkMail {
 pub struct ResetMail {
     kind: WorkKind,
     resets: Arc<PasswordResetService>,
-    /// The account UI page the link opens.
-    page: url::Url,
+    /// Whether the page a link was bound to may still receive it.
+    pages: Arc<ActionPages>,
     delivery: Arc<dyn AuthMailDelivery>,
 }
 
 impl ResetMail {
     pub fn new(
         resets: Arc<PasswordResetService>,
-        page: url::Url,
+        pages: Arc<ActionPages>,
         delivery: Arc<dyn AuthMailDelivery>,
     ) -> Self {
         Self {
             kind: WorkKind::new(PASSWORD_RESET_EMAIL_KIND).expect("a valid work kind"),
             resets,
-            page,
+            pages,
             delivery,
         }
     }
@@ -169,11 +192,16 @@ impl WorkHandler for ResetMail {
             Err(e @ PasswordResetError::Sealed(_)) => return WorkOutcome::Permanent(e.to_string()),
             Err(e) => return WorkOutcome::Retry(format!("read the reset: {e}")),
         };
+        if let Some(ended) =
+            ended_page(&self.pages, PagePurpose::PasswordReset, &pending.page).await
+        {
+            return ended;
+        }
         send(
             self.delivery.as_ref(),
             OwedMail::link(
                 AuthMessage::PasswordReset,
-                &self.page,
+                &pending.page.url,
                 id,
                 pending.token.expose_secret(),
                 pending.destination,

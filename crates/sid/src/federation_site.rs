@@ -25,8 +25,9 @@ use sid_authn::instance_secret::{self, InstanceSecretError};
 use sid_authn::work_runner::{RetrySchedule, WorkHandler, WorkOutcome};
 use sid_core::Error as SidError;
 use sid_core::models::{
-    AdmissionPublication, AuditEntry, ComparisonReason, InstanceSecret, IssuerAuthority,
-    LoginSettings, MutationContext, OrgId, PendingComparison, PlatformAdmissions, SiteEnrollment,
+    AdmissionPublication, AuditEntry, ComparisonReason, InstanceSecret, InviteReceiver,
+    IssuerAuthority, LoginSettings, MutationContext, OrgId, PendingComparison, PlatformAdmissions,
+    ProfileId, SiteEnrollment,
 };
 use sid_core::models::{ClaimedWork, NewWork, SITE_ADMISSION_PUBLICATION_KIND, WorkKind};
 use sid_fed::admission::{Admission, sealed};
@@ -36,6 +37,7 @@ use sid_fed::passport_path::AcceptedParticipant;
 use sid_fed::recipient::{PresentedIdentities, RecipientError};
 use sid_fed::site_key::{SiteKey, SiteKeyError};
 use sid_keys::KeyManager;
+use sid_plugin::federated_sites::AnsweredSite;
 use sid_plugin::registration_invitation::{InvitationError, InvitationTransport, IssuedInvitation};
 use sid_plugin::site_admission::{AdmissionPublisher, PublishError, Published};
 use sid_plugin::storage::StorageBackend;
@@ -43,6 +45,20 @@ use sid_plugin::storage::StorageBackend;
 /// How long a site's request for a registration invitation is good for: it is
 /// handed to the platform at once, not kept.
 const INVITATION_VALIDITY: Duration = Duration::from_secs(5 * 60);
+
+/// How long a site's invitation notice stands: it is handed over at once, and
+/// each attempt signs a new one.
+const NOTICE_VALIDITY: Duration = Duration::from_secs(5 * 60);
+
+/// `name` as a notice may carry it: one line, no longer than a notice takes;
+/// none when nothing is left of it.
+fn shown_name(name: &str) -> Option<String> {
+    let line: String = name.chars().filter(|c| !c.is_control()).collect();
+    let line = line.trim();
+    let end = line.floor_char_boundary(sid_fed::invitation_notice::MAX_SHOWN_NAME);
+    let shown = line[..end].trim_end();
+    (!shown.is_empty()).then(|| shown.to_owned())
+}
 
 /// How long a site's freshness question stands: it is answered at once. Well
 /// within what a source accepts, so clocks that differ a little agree on it.
@@ -152,6 +168,13 @@ pub enum FederationSiteError {
     /// a statement was asked for one its certificate does not list.
     #[error("{0} is not an entry of this site")]
     NotAnEntry(String),
+    /// No certified entry of this installation serves the domain.
+    #[error("{0} is not served here")]
+    NotServed(String),
+    /// The domain is this installation's, and no one certified entry can be
+    /// named for it: its address lapsed, or several could be meant.
+    #[error("no one certified entry can be named for {0}")]
+    EntryUndetermined(String),
     /// The installation holds no enrollment yet.
     #[error("this installation is not enrolled as a site")]
     NotEnrolled,
@@ -219,6 +242,86 @@ pub struct EnrollmentRequest {
     pub mounts: Vec<Mount>,
 }
 
+/// An entry of this site with the certificate that lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CertifiedEntry {
+    pub mount: Mount,
+    /// The site's certificate (DER).
+    pub certificate: Vec<u8>,
+    /// The certificates above it (DER), its issuer first.
+    pub chain: Vec<Vec<u8>>,
+}
+
+/// The invitations other installations' sites sent to the accounts here, with
+/// the site that states which of them it delivered to whom.
+pub struct DeliveredInvitations {
+    noticed: Arc<dyn crate::account::NoticedInvitations>,
+    site: FederationSite,
+}
+
+impl DeliveredInvitations {
+    pub fn new(noticed: Arc<dyn crate::account::NoticedInvitations>, site: FederationSite) -> Self {
+        Self { noticed, site }
+    }
+
+    /// The invitation `organization`'s `site` `requested`, when it was
+    /// delivered to `holder`.
+    pub async fn invitation(
+        &self,
+        (organization, site): (uuid::Uuid, uuid::Uuid),
+        requested: &sid_core::models::RequestedInvitation,
+        holder: ProfileId,
+    ) -> Result<Option<crate::account::DeliveredInvitation>, SidError> {
+        let from = crate::account::InvitingSite {
+            organization,
+            site,
+            invitation: requested.invitation,
+        };
+        self.noticed.delivered_to(&from, holder).await
+    }
+
+    /// The site's confirmation, for the signed request of the site `from`
+    /// (its organization and itself), that the invitation it `requested` was
+    /// delivered to `holder`, who presents `binding` there; none when it was
+    /// not. Whether the holder lets that site know is the caller's to
+    /// establish.
+    pub async fn confirmation(
+        &self,
+        from: (uuid::Uuid, uuid::Uuid),
+        requested: &sid_core::models::RequestedInvitation,
+        holder: ProfileId,
+        binding: uuid::Uuid,
+    ) -> Result<Option<sid_core::models::InvitationConfirmation>, FederationSiteError> {
+        if self.invitation(from, requested, holder).await?.is_none() {
+            return Ok(None);
+        }
+        let signed = self
+            .site
+            .invitation_confirmation(requested, binding)
+            .await?;
+        Ok(Some(sid_core::models::InvitationConfirmation::Site(signed)))
+    }
+}
+
+/// The domains the platform hosting an installation assigned to it.
+#[async_trait::async_trait]
+pub trait AssignedDomains: Send + Sync {
+    /// Whether `domain`, a whole lowercase domain, is assigned to the
+    /// installation now. An assignment that cannot be read is an error, never
+    /// an absent one.
+    async fn serves(&self, domain: &str) -> Result<bool, SidError>;
+}
+
+/// The shared host an installation is served on among others.
+#[derive(Clone)]
+pub struct SharedHost {
+    /// Its exact origin: the installation's issuers are entered at their
+    /// addressed mounts there.
+    pub origin: url::Origin,
+    /// The domains assigned to this installation of it.
+    pub domains: Arc<dyn AssignedDomains>,
+}
+
 /// The site of one installation.
 pub struct FederationSite {
     storage: Arc<dyn StorageBackend>,
@@ -226,9 +329,57 @@ pub struct FederationSite {
     identities: Arc<dyn PresentedIdentities>,
     /// The organization this installation serves.
     organization: OrgId,
-    /// The exact origin of the shared host this installation is served on,
-    /// when it is: its issuers are entered at their addressed mounts there.
-    shared: Option<url::Origin>,
+    /// The shared host this installation is served on, when it is.
+    shared: Option<SharedHost>,
+}
+
+/// Which of the certified `mounts` serves `domain`: exactly the one it is
+/// `bound` to, or, unbound, the only one there is, at exactly that host.
+/// Any other unbound domain is not served; a lapsed binding, or a host that
+/// is one of several entries', names none.
+fn entry_for(
+    domain: &str,
+    bound: Option<&str>,
+    mounts: &[Mount],
+) -> Result<Mount, FederationSiteError> {
+    let undetermined = || FederationSiteError::EntryUndetermined(domain.to_owned());
+    match (bound, mounts) {
+        (Some(bound), _) => mounts
+            .iter()
+            .find(|m| m.as_str() == bound)
+            .cloned()
+            .ok_or_else(undetermined),
+        (None, mounts) if !mounts.iter().any(|m| m.host() == domain) => {
+            Err(FederationSiteError::NotServed(domain.to_owned()))
+        }
+        (None, [only]) => Ok(only.clone()),
+        (None, _) => Err(undetermined()),
+    }
+}
+
+/// Who states something at `now` under the certificate `held`, `accepted`
+/// then, as the site entered at `mount`: no longer than the certificate and
+/// its path stand.
+fn stated_by(
+    held: SiteEnrollment,
+    accepted: &AcceptedParticipant,
+    mount: &Mount,
+    now: SystemTime,
+) -> Result<sid_fed::site_statement::StatedBy, FederationSiteError> {
+    let not_after = (now + NOTICE_VALIDITY)
+        .min(accepted.until)
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .ok()
+        .and_then(|elapsed| i64::try_from(elapsed.as_secs()).ok())
+        .ok_or_else(|| FederationSiteError::Key("a time outside the epoch".into()))?;
+    Ok(sid_fed::site_statement::StatedBy {
+        organization: accepted.participant.organization.into_uuid(),
+        site: accepted.participant.site.into_uuid(),
+        mount: mount.clone(),
+        not_after,
+        certificate: held.certificate,
+        chain: held.chain,
+    })
 }
 
 impl FederationSite {
@@ -247,12 +398,11 @@ impl FederationSite {
         }
     }
 
-    /// The site of an installation served on the shared host at `origin`,
-    /// as the hosting runtime reads it from the platform's approved
-    /// references: it is entered at its issuers' addressed mounts there.
+    /// The site of an installation served on the shared host `host`, as the
+    /// hosting runtime reads it from the platform's approved references.
     #[must_use]
-    pub fn served_on(mut self, origin: url::Origin) -> Self {
-        self.shared = Some(origin);
+    pub fn served_on(mut self, host: SharedHost) -> Self {
+        self.shared = Some(host);
         self
     }
 
@@ -272,7 +422,7 @@ impl FederationSite {
     /// The addresses this installation is entered at: the admitted mounts
     /// of the issuers it serves for its own organization, on the shared host
     /// when it is served there, else their exact URLs.
-    async fn served(&self) -> Result<Vec<Mount>, FederationSiteError> {
+    async fn served(&self) -> Result<Vec<Mount>, SidError> {
         let mut mounts = Vec::new();
         for issuer in self.storage.list_oidc_issuers().await? {
             if issuer.authority != IssuerAuthority::Local
@@ -284,12 +434,66 @@ impl FederationSite {
             // is no entry another installation can be sent to.
             if let Some(mount) = Mount::parse(&sid_authn::issuer::entry_mount(
                 &issuer,
-                self.shared.as_ref(),
+                self.shared.as_ref().map(|host| &host.origin),
             )) {
                 mounts.push(mount);
             }
         }
         Ok(mounts)
+    }
+
+    /// The addresses this installation may bind domains to: those it is
+    /// entered at. None on a shared host, whose platform assigns the domains.
+    pub(crate) async fn own_entries(&self) -> Result<Option<Vec<Mount>>, SidError> {
+        match self.shared {
+            Some(_) => Ok(None),
+            None => self.served().await.map(Some),
+        }
+    }
+
+    /// The certified entry that serves `domain` now. A domain bound to an
+    /// address is served there or not at all: once the certificate or the
+    /// installation no longer has that address, no other takes its place.
+    /// Any other domain is served only by an installation with one entry, at
+    /// exactly that host. On a shared host the platform's assignment alone
+    /// answers, whatever the installation stores, and the one certified entry
+    /// serves it: the host's own name belongs to no single installation.
+    pub async fn entry_serving(&self, domain: &str) -> Result<CertifiedEntry, FederationSiteError> {
+        let not_served = || FederationSiteError::NotServed(domain.to_owned());
+        if let Some(host) = &self.shared
+            && !host.domains.serves(domain).await?
+        {
+            return Err(not_served());
+        }
+        let held = self
+            .storage
+            .site_enrollment()
+            .await?
+            .ok_or_else(not_served)?;
+        let accepted = self
+            .accept(&held.certificate, &held.chain, SystemTime::now())
+            .await?;
+        let mounts = &accepted.participant.mounts;
+        let mount = if self.shared.is_some() {
+            match mounts.as_slice() {
+                [only] => only.clone(),
+                _ => return Err(FederationSiteError::EntryUndetermined(domain.to_owned())),
+            }
+        } else {
+            let bound = self
+                .storage
+                .web_settings()
+                .await?
+                .into_iter()
+                .flat_map(|settings| settings.served_domains)
+                .find(|served| served.domain == domain);
+            entry_for(domain, bound.as_ref().map(|b| b.mount.as_str()), mounts)?
+        };
+        Ok(CertifiedEntry {
+            mount,
+            certificate: held.certificate,
+            chain: held.chain,
+        })
     }
 
     /// What to take to the platform to enroll this site, for an
@@ -581,6 +785,176 @@ impl FederationSite {
         Ok(platform.issue(&signed).await?)
     }
 
+    /// The site's signed notice of `invite` for whom `to` names, to be taken
+    /// by the site entered at `receiver` alone, or by the platform when there
+    /// is none; `application` is the one the
+    /// invite leads to. They are shown the site's name, or its host
+    /// while it has none. The holder returns through the site's first
+    /// certified entry, whichever issuer the application belongs to.
+    pub async fn invitation_notice(
+        &self,
+        invite: &sid_core::models::Invite,
+        receiver: Option<&Mount>,
+        to: sid_fed::invitation_notice::Invited,
+        application: Option<&str>,
+    ) -> Result<Vec<u8>, FederationSiteError> {
+        use sid_fed::invitation_notice::{NOTICE, Notice};
+        use sid_fed::site_statement::sealed;
+        let now = SystemTime::now();
+        let held = self
+            .storage
+            .site_enrollment()
+            .await?
+            .ok_or(FederationSiteError::NotEnrolled)?;
+        let accepted = self.accept(&held.certificate, &held.chain, now).await?;
+        let mount = accepted
+            .participant
+            .mounts
+            .first()
+            .ok_or(FederationSiteError::NotEnrolled)?;
+        let name = self
+            .storage
+            .web_settings()
+            .await?
+            .and_then(|settings| settings.site_name);
+        let host = url::Url::parse(mount.as_str())
+            .ok()
+            .and_then(|url| url.host_str().map(str::to_owned))
+            .unwrap_or_else(|| mount.to_string());
+        let notice = Notice {
+            by: stated_by(held, &accepted, mount, now)?,
+            invitation: invite.id.into_uuid(),
+            receiver: receiver.cloned(),
+            to,
+            inviter: name.as_deref().and_then(shown_name).unwrap_or(host),
+            application: application.and_then(shown_name),
+            display: invite.display.clone(),
+            ends_at: invite.expires_at.map(jiff::Timestamp::as_second),
+        };
+        let key = self.key().await?;
+        sealed(NOTICE, &notice.payload(), |input| {
+            Ok::<_, FederationSiteError>(key.sign(input))
+        })
+    }
+
+    /// The site's signed receipt that it took the signed notice `sent` at its
+    /// entry `mount`. It is the same whomever the notice names, known here or
+    /// not.
+    pub async fn invitation_receipt(
+        &self,
+        sent: &[u8],
+        mount: &Mount,
+    ) -> Result<Vec<u8>, FederationSiteError> {
+        use sid_fed::invitation_notice::{RECEIPT, Receipt, statement_digest};
+        use sid_fed::site_statement::sealed;
+        let now = SystemTime::now();
+        let held = self
+            .storage
+            .site_enrollment()
+            .await?
+            .ok_or(FederationSiteError::NotEnrolled)?;
+        let accepted = self.accept(&held.certificate, &held.chain, now).await?;
+        if !accepted.participant.admits(mount) {
+            return Err(FederationSiteError::NotAnEntry(mount.to_string()));
+        }
+        let receipt = Receipt {
+            by: stated_by(held, &accepted, mount, now)?,
+            notice: statement_digest(sent),
+        };
+        let key = self.key().await?;
+        sealed(RECEIPT, &receipt.payload(), |input| {
+            Ok::<_, FederationSiteError>(key.sign(input))
+        })
+    }
+
+    /// The site's signed statement that it delivered the invitation
+    /// `requested` names to the holder of `binding`, for exactly the signed
+    /// request that named it. Whether it was delivered is the caller's to
+    /// establish ([`DeliveredInvitations`]).
+    async fn invitation_confirmation(
+        &self,
+        requested: &sid_core::models::RequestedInvitation,
+        binding: uuid::Uuid,
+    ) -> Result<Vec<u8>, FederationSiteError> {
+        use sid_fed::invitation_notice::{CONFIRMATION, Confirmation};
+        use sid_fed::site_statement::sealed;
+        let now = SystemTime::now();
+        let held = self
+            .storage
+            .site_enrollment()
+            .await?
+            .ok_or(FederationSiteError::NotEnrolled)?;
+        let accepted = self.accept(&held.certificate, &held.chain, now).await?;
+        let mount = accepted
+            .participant
+            .mounts
+            .first()
+            .ok_or(FederationSiteError::NotEnrolled)?;
+        let confirmation = Confirmation {
+            by: stated_by(held, &accepted, mount, now)?,
+            invitation: requested.invitation,
+            binding,
+            request: requested.request,
+        };
+        let key = self.key().await?;
+        sealed(CONFIRMATION, &confirmation.payload(), |input| {
+            Ok::<_, FederationSiteError>(key.sign(input))
+        })
+    }
+
+    /// The site another installation `answered` with, verified now: its
+    /// participant certificate under this installation's status policy, and
+    /// the entry as one that certificate lists. An answer naming any other
+    /// address is nobody's.
+    pub async fn verified_site(
+        &self,
+        answered: &AnsweredSite,
+    ) -> Result<(InviteReceiver, Mount), FederationSiteError> {
+        let policy = crate::login_settings::in_force(self.storage.as_ref())
+            .await?
+            .status_policy;
+        let accepted = self
+            .identities
+            .accept_participant(
+                &answered.certificate,
+                &answered.chain,
+                &policy,
+                SystemTime::now(),
+            )
+            .await
+            .map_err(FederationSiteError::Refused)?;
+        let mount = Mount::parse(&answered.mount)
+            .filter(|mount| accepted.participant.admits(mount))
+            .ok_or_else(|| FederationSiteError::NotAnEntry(answered.mount.clone()))?;
+        let site = InviteReceiver::Site {
+            organization: accepted.participant.organization.into_uuid(),
+            site: accepted.participant.site.into_uuid(),
+        };
+        Ok((site, mount))
+    }
+
+    /// The site that took the notice `sent` to its entry `mount`, by its
+    /// signed `receipt`.
+    pub async fn receipt_signer(
+        &self,
+        receipt: &[u8],
+        sent: &[u8],
+        mount: &Mount,
+    ) -> Result<InviteReceiver, FederationSiteError> {
+        let policy = crate::login_settings::in_force(self.storage.as_ref())
+            .await?
+            .status_policy;
+        let took = self
+            .identities
+            .accept_invitation_receipt(receipt, (sent, mount), &policy, SystemTime::now())
+            .await
+            .map_err(FederationSiteError::Refused)?;
+        Ok(InviteReceiver::Site {
+            organization: took.organization,
+            site: took.site,
+        })
+    }
+
     /// Whether a site certificate is held: only an enrolled site signs what
     /// an entry requires of the identity it brings back.
     pub async fn is_enrolled(&self) -> Result<bool, FederationSiteError> {
@@ -626,6 +1000,7 @@ impl FederationSite {
             not_after: entry.not_after.as_second(),
             claims,
             held_disclosure: None,
+            invitation: entry.invitation.map(sid_core::models::InviteId::into_uuid),
         };
         // Identity alone names no answer to hold, and an answer without the
         // material a required claim asks for is not offered: its reference
@@ -649,6 +1024,7 @@ impl FederationSite {
         })?;
         Ok(sid_authn::federated_entry::SignedRequest {
             statement: signed,
+            digest: statement.digest(),
             condition: statement.held_disclosure.map(|_| payload),
         })
     }
@@ -962,4 +1338,4 @@ impl WorkHandler for AdmissionPublications {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

@@ -80,6 +80,36 @@ fn test_resource_scope_round_trip() {
     }
 }
 
+/// An application scope names exactly its application, never a resource, and
+/// like a resource scope counts on that one target only, even when what it
+/// names is malformed; no scope and any other scope do not.
+#[test]
+fn test_application_scope_round_trip() {
+    let application = crate::models::ApplicationId::generate();
+    let mut assignment = RoleAssignment::new(
+        RoleAssignmentPrincipal::MachineUser(MachineUserId::generate()),
+        RoleId::generate(),
+    )
+    .on_application(application);
+    assert_eq!(
+        assignment.scope.as_deref(),
+        Some(format!("application:{application}").as_str())
+    );
+    assert_eq!(assignment.application_scope(), Some(application));
+    assert_eq!(assignment.resource_scope(), None);
+
+    for (scope, one_target) in [
+        (Some("application:not-an-id"), true),
+        (Some("oauth_resource:not-an-id"), true),
+        (Some("project:abc"), false),
+        (None, false),
+    ] {
+        assignment.scope = scope.map(str::to_owned);
+        assert_eq!(assignment.application_scope(), None, "{scope:?}");
+        assert_eq!(assignment.on_one_target(), one_target, "{scope:?}");
+    }
+}
+
 // ── Role tests ────────────────────────────────────────────────
 
 #[test]

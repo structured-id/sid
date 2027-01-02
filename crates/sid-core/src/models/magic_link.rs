@@ -5,6 +5,8 @@ use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use super::BoundPage;
+
 /// Magic link token expiry in seconds (15 minutes).
 pub const MAGIC_LINK_EXPIRY_SECS: i64 = 900;
 
@@ -30,6 +32,8 @@ pub struct MagicLinkSession {
     /// The mailbox the link is sent to, bound at the request: the address
     /// as the account bound it, never another spelling of `email`.
     pub destination: String,
+    /// The page the link opens.
+    pub page: BoundPage,
     /// Argon2 hash of the URL-safe token.
     pub token_hash: String,
     /// The token sealed to this session, kept only for its email delivery
@@ -43,10 +47,12 @@ pub struct MagicLinkSession {
 }
 
 impl MagicLinkSession {
-    /// A link signing in by the key `email`, sent to `destination`.
+    /// A link signing in by the key `email`, sent to `destination` and
+    /// opening `page`.
     pub fn new(
         email: impl Into<String>,
         destination: impl Into<String>,
+        page: BoundPage,
         token_hash: String,
     ) -> Self {
         let now = Timestamp::now();
@@ -54,6 +60,7 @@ impl MagicLinkSession {
             id: Uuid::now_v7(),
             email: email.into(),
             destination: destination.into(),
+            page,
             token_hash,
             sealed_token: Vec::new(),
             consumed: false,

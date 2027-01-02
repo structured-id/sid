@@ -140,16 +140,60 @@ fn test_security_alerts_is_mandatory() {
     assert!(!NotificationCategory::Marketing.is_mandatory());
 }
 
+/// Every category and channel is read back from the name it is written as.
+/// Bug prevented: a stored or requested choice refused under its own name.
 #[test]
-fn test_all_categories() {
-    let all = NotificationCategory::all();
-    assert_eq!(all.len(), 4);
+fn test_names_are_read_back() {
+    for category in NotificationCategory::all() {
+        assert_eq!(
+            NotificationCategory::parse(category.as_str()),
+            Some(category)
+        );
+    }
+    assert_eq!(NotificationCategory::parse("Marketing"), None);
+    for channel in [
+        NotificationChannel::Email,
+        NotificationChannel::Sms,
+        NotificationChannel::WebPush,
+        NotificationChannel::AppPush,
+        NotificationChannel::Webhook,
+    ] {
+        assert_eq!(NotificationChannel::parse(channel.as_str()), Some(channel));
+    }
+    assert_eq!(NotificationChannel::parse(""), None);
+}
+
+/// Choices stored before a category existed keep what they say and take the
+/// default for it.
+/// Bug prevented: an account that once changed a setting silently getting no
+/// notification of a category added later.
+#[test]
+fn test_a_missing_choice_takes_the_default() {
+    let profile = ProfileId::generate();
+    let mut stored = NotificationPreferences::defaults(profile);
+    stored
+        .categories
+        .retain(|c| c.category == NotificationCategory::LoginNotifications);
+    stored.categories[0].enabled = false;
+    let applied = NotificationPreferences::in_force(profile, Some(stored));
+    assert_eq!(applied.categories.len(), NotificationCategory::all().len());
+    assert!(!applied.should_deliver(
+        &NotificationCategory::LoginNotifications,
+        NotificationChannel::WebPush
+    ));
+    for channel in [NotificationChannel::WebPush, NotificationChannel::Email] {
+        assert!(applied.should_deliver(&NotificationCategory::Invitations, channel));
+    }
 }
 
 #[test]
 fn test_default_preferences() {
     let prefs = NotificationPreferences::defaults(ProfileId::generate());
-    assert_eq!(prefs.categories.len(), 4);
+    // One choice for every category.
+    for category in NotificationCategory::all() {
+        let chosen = prefs.categories.iter().filter(|c| c.category == category);
+        assert_eq!(chosen.count(), 1, "{category}");
+    }
 
     // Security alerts: email + push, mandatory
     let security = prefs
@@ -225,7 +269,7 @@ fn test_preferences_serde_roundtrip() {
     let prefs = NotificationPreferences::defaults(ProfileId::generate());
     let json = serde_json::to_string(&prefs).unwrap();
     let parsed: NotificationPreferences = serde_json::from_str(&json).unwrap();
-    assert_eq!(parsed.categories.len(), 4);
+    assert_eq!(parsed.categories.len(), prefs.categories.len());
     assert_eq!(parsed.profile_id, prefs.profile_id);
 }
 

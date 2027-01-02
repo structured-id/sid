@@ -18,19 +18,19 @@ const ISSUER: &str = "https://b.sid.example.com";
 
 /// An installation serving its organization under [`ISSUER`], holding the
 /// platform set.
-struct Installed {
-    storage: Arc<dyn StorageBackend>,
+pub(crate) struct Installed {
+    pub(crate) storage: Arc<dyn StorageBackend>,
     /// What the store's changes recorded.
     audit: sid_storage::sqlite::SqliteAuditLog,
-    recipient: Arc<Recipient>,
-    site: FederationSite,
-    organization: OrgId,
+    pub(crate) recipient: Arc<Recipient>,
+    pub(crate) site: FederationSite,
+    pub(crate) organization: OrgId,
     admin: Caller,
     /// The address the installation is entered at: its issuer's exact URL.
-    mount: String,
+    pub(crate) mount: String,
 }
 
-async fn installed() -> Installed {
+pub(crate) async fn installed() -> Installed {
     let backend = storage().await;
     let audit = sid_storage::sqlite::SqliteAuditLog::new(backend.pool().clone());
     let storage: Arc<dyn StorageBackend> = backend;
@@ -91,9 +91,20 @@ impl Installed {
         let request = self.site.enrollment_request(&self.admin).await.unwrap();
         enroll(organization, site_id(), &request.public_key, mounts)
     }
+
+    /// Enroll the installation at its mount.
+    pub(crate) async fn enrolled(&self) {
+        let certificate = self
+            .certificate(self.organization.into_uuid(), &[self.mount.as_str()])
+            .await;
+        self.site
+            .hold(&self.admin, certificate, vec![])
+            .await
+            .unwrap();
+    }
 }
 
-fn site_id() -> Uuid {
+pub(crate) fn site_id() -> Uuid {
     Uuid::from_u128(0x0192_f3a4_0000_7000_8000_0000_0000_0c0c)
 }
 
@@ -153,6 +164,7 @@ async fn an_enrolled_site_signs_its_entry_disclosure_request() {
         ClaimRequest::required("given_name", ClaimType::Data),
     ];
     let deadline = jiff::Timestamp::now() + jiff::SignedDuration::from_secs(600);
+    let invitation = sid_core::models::InviteId::generate();
     let entry = sid_authn::federated_entry::SignedEntry::<sid_fed::held_disclosure::HeldAnswer> {
         issuer: "https://central.sid.example.com",
         client_id: "b-installation",
@@ -163,6 +175,7 @@ async fn an_enrolled_site_signs_its_entry_disclosure_request() {
         not_after: deadline,
         claims: &claims,
         held_answer: None,
+        invitation: Some(invitation),
     };
     assert!(!i.site.is_enrolled().await.unwrap());
     assert!(matches!(
@@ -202,6 +215,11 @@ async fn an_enrolled_site_signs_its_entry_disclosure_request() {
     assert_eq!(verified.organization, i.organization.into_uuid());
     assert_eq!(verified.site, site_id());
     assert_eq!(verified.not_after, deadline.as_second());
+    assert_eq!(
+        verified.invitation,
+        Some(invitation.into_uuid()),
+        "the invitation the visitor arrived with"
+    );
     let asked: Vec<(&str, ClaimLevel)> = verified
         .claims
         .iter()
@@ -361,6 +379,7 @@ async fn a_direct_entry_is_served_only_with_its_sites_signed_request() {
                     not_after: jiff::Timestamp::now() + jiff::SignedDuration::from_secs(300),
                     claims,
                     held_answer: None,
+                    invitation: None,
                 })
                 .await
                 .unwrap()
@@ -523,6 +542,7 @@ fn approve(choices: Vec<(&str, ClaimSharing)>) -> crate::oauth::consent::Submitt
             .collect(),
         presented: Vec::new(),
         attested: Vec::new(),
+        link_invitation: false,
     }
 }
 
@@ -539,6 +559,7 @@ fn client_opened(
             choices,
             presented,
             attested,
+            link_invitation,
         } if presented.is_empty() && attested.is_empty() => {
             let chosen = |name: &str| {
                 choices
@@ -563,6 +584,7 @@ fn client_opened(
                 choices,
                 presented,
                 attested,
+                link_invitation,
             }
         }
         other => other,
@@ -925,6 +947,7 @@ async fn a_source_answers_only_a_question_its_client_may_ask() {
                 name: client_id.into(),
                 system: None,
                 operated_by_organization: false,
+                pages: None,
                 revision: 0,
                 created_at: now,
                 updated_at: now,
@@ -1186,30 +1209,14 @@ async fn a_source_answers_only_a_question_its_client_may_ask() {
     );
 }
 
-// At the source of a direct entry, a site's signed request is what the
-// holder reviews, requires and presents, on both outcomes of an
-// authorization. Without a prior consent the request is held for review
-// with exactly the signed claims (a scope adds none); an approval of the
-// required given name continues into a code whose proof discloses it; the
-// next request is answered at once from that consent with the same
-// disclosure. A holder who refuses the required claim gets access_denied
-// and no Binding is allocated for the site. Bug prevented: the
-// continuation losing the site's request and refusing every approved
-// entry, a required claim refused before the holder could decide, or a
-// Binding made for an entry the holder refused.
-#[tokio::test]
-async fn a_direct_entry_follows_the_holders_decision_on_its_sites_request() {
-    use sid_core::models::consent::{ClaimRequest, ClaimType};
-    use sid_core::models::{AuthorizationStatus, Profile, Session};
-    let i = installed().await;
-    let certificate = i
-        .certificate(i.organization.into_uuid(), &[i.mount.as_str()])
-        .await;
-    i.site.hold(&i.admin, certificate, vec![]).await.unwrap();
+/// The source's issuer serving the organization of `i`'s enrolled site, a
+/// foreign recipient to an installation of another organization, and the
+/// site's client there, registered with the resource its codes are for.
+pub(super) async fn registered_client(
+    i: &Installed,
+) -> (sid_core::models::OidcIssuer, sid_core::models::OAuth2Client) {
     let mount = Mount::parse(&i.mount).unwrap();
     let admission = i.site.admission(&i.admin, &mount).await.unwrap();
-    // The source's issuer serving the site's organization, at an
-    // installation of another organization: a foreign recipient.
     let issuer = sid_authn::issuer::ensure_local_issuer(
         i.storage.as_ref(),
         keys().as_ref(),
@@ -1218,7 +1225,6 @@ async fn a_direct_entry_follows_the_holders_decision_on_its_sites_request() {
     )
     .await
     .unwrap();
-    // The site's client, registered with the resource its codes are for.
     i.storage
         .ensure_system_project(AuditEntry::system("test", "project").into())
         .await
@@ -1230,6 +1236,7 @@ async fn a_direct_entry_follows_the_holders_decision_on_its_sites_request() {
         name: "Site B".into(),
         system: None,
         operated_by_organization: false,
+        pages: None,
         revision: 0,
         created_at: now,
         updated_at: now,
@@ -1281,6 +1288,30 @@ async fn a_direct_entry_follows_the_holders_decision_on_its_sites_request() {
         )
         .await
         .ok();
+    (issuer, client)
+}
+
+// At the source of a direct entry, a site's signed request is what the
+// holder reviews, requires and presents, on both outcomes of an
+// authorization. Without a prior consent the request is held for review
+// with exactly the signed claims (a scope adds none); an approval of the
+// required given name continues into a code whose proof discloses it; the
+// next request is answered at once from that consent with the same
+// disclosure. A holder who refuses the required claim gets access_denied
+// and no Binding is allocated for the site. Bug prevented: the
+// continuation losing the site's request and refusing every approved
+// entry, a required claim refused before the holder could decide, or a
+// Binding made for an entry the holder refused.
+#[tokio::test]
+async fn a_direct_entry_follows_the_holders_decision_on_its_sites_request() {
+    use sid_core::models::consent::{ClaimRequest, ClaimType};
+    use sid_core::models::{AuthorizationStatus, Profile, Session};
+    let i = installed().await;
+    let certificate = i
+        .certificate(i.organization.into_uuid(), &[i.mount.as_str()])
+        .await;
+    i.site.hold(&i.admin, certificate, vec![]).await.unwrap();
+    let (issuer, client) = registered_client(&i).await;
     let presented = Arc::new(RecordedPresentations::new(i.storage.clone()));
     let oauth = crate::test_support::oauth(
         i.storage.clone(),
@@ -1342,6 +1373,7 @@ async fn a_direct_entry_follows_the_holders_decision_on_its_sites_request() {
                         not_after: jiff::Timestamp::now() + jiff::SignedDuration::from_secs(300),
                         claims: &claims,
                         held_answer: held.as_ref(),
+                        invitation: None,
                     })
                     .await
                     .unwrap();
@@ -1393,12 +1425,13 @@ async fn a_direct_entry_follows_the_holders_decision_on_its_sites_request() {
     // The holder's decision on the review page, as the consent page makes
     // it: reviewed, then submitted with the review's CSRF value. An approval
     // presents the shared values the review opened for the site, as the
-    // page checks and sends them.
+    // page checks and sends them. Boxed: this test makes many decisions, and
+    // its own frame would hold each of them.
     let decide = |operation: sid_core::models::AuthorizationOperationId,
                   session: Session,
                   decision: crate::oauth::consent::SubmittedDecision| {
         let (oauth, sign_in, issuer) = (&oauth, &sign_in, &issuer);
-        async move {
+        Box::pin(async move {
             let review = oauth
                 .review_consent(
                     sign_in,
@@ -1425,7 +1458,7 @@ async fn a_direct_entry_follows_the_holders_decision_on_its_sites_request() {
                 )
                 .await
                 .map(|_| ())
-        }
+        })
     };
     let owed = |authorized: crate::oauth::authorization::Authorized| match authorized {
         crate::oauth::authorization::Authorized::ConsentOwed(operation) => *operation,
@@ -2124,6 +2157,7 @@ async fn a_direct_entry_follows_the_holders_decision_on_its_sites_request() {
             choices,
             presented: Vec::new(),
             attested: Vec::new(),
+            link_invitation: false,
         },
     )
     .await
@@ -2156,10 +2190,11 @@ async fn a_direct_entry_follows_the_holders_decision_on_its_sites_request() {
     // claim and presented only that; the replacement commits one revision
     // on, and X's next entry presents the given name of that revision.
     // Y is its own application of the organization.
+    let app = i.storage.get_application(client.application_id).await;
     let app_y = sid_core::models::Application {
         id: sid_core::models::ApplicationId::generate(),
         name: "Site B, Y".into(),
-        ..app.clone()
+        ..app.unwrap().unwrap()
     };
     let mut y = client.clone();
     y.client_id = format!("{}-y", client.client_id);
@@ -2177,9 +2212,9 @@ async fn a_direct_entry_follows_the_holders_decision_on_its_sites_request() {
         .set_resource_access(
             &sid_core::models::ResourceAccess {
                 client_id: y.client_id.clone(),
-                resource_id: resource.id,
+                resource_id: client.default_resource.unwrap(),
                 scopes: vec![],
-                created_at: now,
+                created_at: jiff::Timestamp::now(),
             },
             AuditEntry::system("test", "access y").into(),
         )
@@ -2791,6 +2826,7 @@ async fn a_direct_entry_follows_the_holders_decision_on_its_sites_request() {
                         .cloned()
                         .collect(),
                     attested: vec![substituted],
+                    link_invitation: false,
                 },
             },
         )
@@ -2819,6 +2855,7 @@ async fn a_direct_entry_follows_the_holders_decision_on_its_sites_request() {
                         choices,
                         presented: Vec::new(),
                         attested: Vec::new(),
+                        link_invitation: false,
                     },
                 ),
             },
@@ -3411,5 +3448,7 @@ async fn a_withdrawn_site_states_nothing() {
     }
 }
 
+mod confirmed_invitation;
 mod invitation;
 mod publication;
+mod served_domains;

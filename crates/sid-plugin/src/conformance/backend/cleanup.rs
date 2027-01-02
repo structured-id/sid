@@ -146,6 +146,9 @@ pub async fn test_delete_expired_magic_link_sessions(backend: &dyn StorageBacken
             email: format!("ml-{}@sid.example.com", id.simple()),
             destination: format!("ml-{}@sid.example.com", id.simple()),
             token_hash: format!("hash_{id}"),
+            page: sid_core::models::BoundPage::own(
+                "https://sid.example.com/account/verify".parse().unwrap(),
+            ),
             sealed_token: vec![1],
             consumed: false,
             created_at: Timestamp::now() - Duration::from_hours(2),
@@ -197,6 +200,9 @@ pub async fn test_delete_expired_reset_sessions(backend: &dyn StorageBackend) {
             profile.id,
             "r@sid.example.com".into(),
             "r@sid.example.com".into(),
+            sid_core::models::BoundPage::own(
+                "https://sid.example.com/account/reset/new".parse().unwrap(),
+            ),
             hash,
         )
     };

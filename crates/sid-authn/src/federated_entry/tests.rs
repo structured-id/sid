@@ -265,6 +265,9 @@ async fn begin(entry: &FederatedEntry, request: &EntryRequest) -> Browser {
 #[derive(Default)]
 struct Recorder(std::sync::Mutex<Vec<String>>);
 
+/// The digest the recorder names every request by.
+const SIGNED: [u8; 32] = [6; 32];
+
 #[async_trait::async_trait]
 impl EntrySigner for Recorder {
     // This recorder's held answer is the condition it keeps, as given.
@@ -276,7 +279,7 @@ impl EntrySigner for Recorder {
     ) -> Result<SignedRequest, String> {
         let signed = json!({
             "payload": format!(
-                "{}|{}|{}|{}|{}|{}|{}|{}",
+                "{}|{}|{}|{}|{}|{}|{}|{}|{:?}",
                 entry.issuer,
                 entry.client_id,
                 entry.redirect_uri,
@@ -284,7 +287,8 @@ impl EntrySigner for Recorder {
                 entry.state,
                 entry.code_challenge,
                 entry.not_after.as_second(),
-                entry.claims.len()
+                entry.claims.len(),
+                entry.invitation
             ),
             "signatures": [],
         });
@@ -292,6 +296,7 @@ impl EntrySigner for Recorder {
         // A held answer offered is kept as the entry's condition, as given.
         Ok(SignedRequest {
             statement: serde_json::to_vec(&signed).unwrap(),
+            digest: SIGNED,
             condition: entry.held_answer.map(<[u8]>::to_vec),
         })
     }
@@ -315,6 +320,7 @@ async fn a_site_entry_carries_its_signed_disclosure_request() {
                 "given_name",
                 sid_core::models::consent::ClaimType::Data,
             )],
+            invitation: Some(sid_core::models::InviteId::generate()),
             ..EntryRequest::default()
         },
     ] {
@@ -338,6 +344,7 @@ async fn a_site_entry_carries_its_signed_disclosure_request() {
         assert_eq!(parts[4], query["state"]);
         assert_eq!(parts[5], query["code_challenge"]);
         assert_eq!(parts[7], request.claims.len().to_string());
+        assert_eq!(parts[8], format!("{:?}", request.invitation));
     }
     assert_eq!(recorder.0.lock().unwrap().len(), 2);
 
@@ -372,6 +379,8 @@ async fn an_entry_returns_the_subject_and_its_evidence() {
         max_age: Some(Duration::from_secs(300)),
         // The continued use too, never sent to the issuer.
         use_scope: Some([3; 32]),
+        // For the requesting site's signer alone: this entry has none.
+        invitation: Some(sid_core::models::InviteId::generate()),
         claims: vec![sid_core::models::consent::ClaimRequest::required(
             "given_name",
             sid_core::models::consent::ClaimType::Data,
@@ -476,6 +485,52 @@ async fn a_presentation_claim_that_is_not_an_object_fails_the_entry() {
     }
 }
 
+// The return hands over the confirmation of the invitation its entry named,
+// in the form it came, with the digest of the request the site signed for
+// this entry; a retry gets the same, and a value of neither form fails the
+// entry. Bug prevented: a confirmation the caller cannot hold to this very
+// sign-in, or one lost when the return is repeated.
+#[tokio::test]
+async fn a_return_hands_over_the_invitations_confirmation() {
+    use sid_core::models::{InvitationConfirmation, InviteId};
+    let issuer = TestIssuer::start().await;
+    let entry = entry(&issuer);
+    let recorder = Recorder::default();
+    let invitation = InviteId::generate();
+    let request = EntryRequest {
+        invitation: Some(invitation),
+        ..EntryRequest::default()
+    };
+    let begin = || async {
+        Browser::of(
+            entry
+                .start(REDIRECT, CONTINUATION, &request, Some(&recorder), None)
+                .await
+                .unwrap(),
+        )
+    };
+    for confirmation in [
+        InvitationConfirmation::Issuer(invitation),
+        InvitationConfirmation::Site(br#"{"payload":"e30","signatures":[]}"#.to_vec()),
+    ] {
+        let browser = begin().await;
+        issuer.issue_for(
+            &browser.url,
+            json!({ INVITATION_CONFIRMATION_CLAIM: confirmation.claim().unwrap() }),
+        );
+        let returned = browser.complete(&entry, "c", REDIRECT).await.unwrap();
+        assert_eq!(returned.invitation_confirmation, Some(confirmation));
+        assert_eq!(returned.signed, Some(SIGNED));
+        let again = browser.complete(&entry, "c", REDIRECT).await.unwrap();
+        assert_eq!(again, returned);
+    }
+
+    let browser = begin().await;
+    issuer.issue_for(&browser.url, json!({ INVITATION_CONFIRMATION_CLAIM: 1 }));
+    let refused = browser.complete(&entry, "c", REDIRECT).await;
+    assert!(matches!(refused, Err(EntryError::Token(_))), "{refused:?}");
+}
+
 // A return names what its entry asked the issuer for, so the caller can tell
 // a return to its own stronger request from the first one and never asks
 // again in a loop.
@@ -487,14 +542,13 @@ async fn a_return_names_what_its_entry_requested() {
         EntryRequest::default(),
         EntryRequest {
             acr: Some(AuthLevel::Standard),
-            max_age: None,
-            claims: Vec::new(),
-            use_scope: None,
+            ..EntryRequest::default()
         },
         EntryRequest {
             acr: Some(AuthLevel::Elevated),
             max_age: Some(Duration::from_secs(0)),
             use_scope: Some([4; 32]),
+            invitation: Some(sid_core::models::InviteId::generate()),
             claims: vec![sid_core::models::consent::ClaimRequest::optional(
                 "phone_number",
                 sid_core::models::consent::ClaimType::Data,
@@ -640,10 +694,8 @@ async fn auth_time_is_required() {
     let entry = entry(&issuer);
     for request in [
         EntryRequest {
-            acr: None,
             max_age: Some(Duration::from_secs(60)),
-            claims: Vec::new(),
-            use_scope: None,
+            ..EntryRequest::default()
         },
         EntryRequest::default(),
     ] {
@@ -690,6 +742,7 @@ async fn an_exchange_of_unknown_outcome_is_never_repeated() {
         acr: Some(AuthLevel::Elevated),
         max_age: Some(Duration::from_secs(120)),
         use_scope: Some([5; 32]),
+        invitation: Some(sid_core::models::InviteId::generate()),
         claims: vec![sid_core::models::consent::ClaimRequest::required(
             "given_name",
             sid_core::models::consent::ClaimType::Data,
@@ -1116,6 +1169,7 @@ async fn an_exchange_whose_owner_stopped_is_ambiguous_after_its_lease() {
             "given_name",
             sid_core::models::consent::ClaimType::Data,
         )],
+        invitation: Some(sid_core::models::InviteId::generate()),
         ..EntryRequest::default()
     };
     let browser = begin(&entry, &asked).await;

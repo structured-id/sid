@@ -9,10 +9,12 @@ use async_trait::async_trait;
 use secrecy::ExposeSecret;
 use sid_core::models::event::event_types;
 use sid_plugin::notification::{
-    NotificationChannel, NotificationPriority, Recipient, RenderedMessage,
+    NotificationChannel, NotificationPriority, Recipient, RenderedMessage, html,
 };
 
 use sid_authn::auth_mail::{AuthMailDelivery, AuthMessage, MailError, OwedMail};
+
+use crate::invitation_delivery::{InvitationMail, InvitationMailer, standard_text};
 
 /// The channel a mail goes out on, asked at every attempt: a provider the
 /// host changes applies to the next attempt.
@@ -49,12 +51,13 @@ impl StandardMail {
     pub fn over(channel: Arc<dyn NotificationChannel>) -> Self {
         Self::new(Arc::new(HostChannel(channel)))
     }
-}
 
-#[async_trait]
-impl AuthMailDelivery for StandardMail {
-    async fn deliver(&self, mail: &OwedMail) -> Result<String, MailError> {
-        let message = render(mail);
+    /// Send `message` to `mailbox`; the provider's message id, if any.
+    async fn send_to(
+        &self,
+        mailbox: &str,
+        message: &RenderedMessage,
+    ) -> Result<Option<String>, MailError> {
         let channel = self
             .transport
             .channel()
@@ -62,13 +65,44 @@ impl AuthMailDelivery for StandardMail {
             .map_err(MailError::Unavailable)?;
         let recipient = Recipient {
             profile_id: String::new(),
-            email: Some(mail.destination.clone()),
+            email: Some(mailbox.to_owned()),
             phone: None,
             web_push: None,
             device_token: None,
             locale: "en".into(),
         };
-        Ok(channel.deliver(&recipient, &message).await?.message_id)
+        Ok(channel.deliver(&recipient, message).await?.message_id)
+    }
+}
+
+#[async_trait]
+impl AuthMailDelivery for StandardMail {
+    async fn deliver(&self, mail: &OwedMail) -> Result<Option<String>, MailError> {
+        self.send_to(&mail.destination, &render(mail)).await
+    }
+}
+
+#[async_trait]
+impl InvitationMailer for StandardMail {
+    async fn invite(&self, mail: &InvitationMail) -> Result<Option<String>, MailError> {
+        let (subject, body, body_text) = standard_text(mail);
+        let message = RenderedMessage {
+            subject: Some(subject),
+            body,
+            body_text: Some(body_text),
+            priority: NotificationPriority::Transactional,
+            event_type: event_types::INVITATION_OWED.to_owned(),
+            opens: None,
+        };
+        self.send_to(&mail.mailbox, &message).await
+    }
+
+    async fn send(
+        &self,
+        mailbox: &str,
+        message: &RenderedMessage,
+    ) -> Result<Option<String>, MailError> {
+        self.send_to(mailbox, message).await
     }
 }
 
@@ -129,6 +163,7 @@ pub(super) fn render(mail: &OwedMail) -> RenderedMessage {
         body_text: Some(body_text),
         priority: NotificationPriority::Transactional,
         event_type: event_type.to_owned(),
+        opens: None,
     }
 }
 
@@ -150,23 +185,6 @@ fn code(code: &str, minutes: i64, purpose: &str) -> (String, String, String, &'s
         ),
         event_types::OTP_REQUESTED,
     )
-}
-
-/// `text` as HTML text or a quoted attribute value: a link's query joins
-/// its pairs with `&`, which HTML reads as the start of a reference.
-fn html(text: &str) -> String {
-    let mut escaped = String::with_capacity(text.len());
-    for c in text.chars() {
-        match c {
-            '&' => escaped.push_str("&amp;"),
-            '<' => escaped.push_str("&lt;"),
-            '>' => escaped.push_str("&gt;"),
-            '"' => escaped.push_str("&quot;"),
-            '\'' => escaped.push_str("&#39;"),
-            c => escaped.push(c),
-        }
-    }
-    escaped
 }
 
 #[cfg(test)]

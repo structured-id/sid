@@ -193,7 +193,7 @@ impl NotificationChannel for WebhookChannel {
         }
 
         Ok(DeliveryReceipt {
-            message_id: delivery_id,
+            message_id: Some(delivery_id),
             channel: "webhook".into(),
             timestamp: Timestamp::now(),
             provider: format!("webhook:{}", active_endpoints.len()),

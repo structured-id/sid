@@ -20,7 +20,8 @@ use sid_authn::federated_entry::{
 use sid_core::models::entry_connection::credential_context;
 use sid_core::models::{
     AuditEntry, ClientCredential, ClientRegistration, ConnectionOwner, EntryConnection,
-    EntryHandle, IssuerHandle, OidcIssuer,
+    EntryHandle, Invite, InviteCreator, InviteId, IssuerHandle, OidcIssuer, ProfileId,
+    generate_invite_code,
 };
 use sid_fed::recipient::{ClassicalVerdict, Recipient};
 use sid_fed::test_support::{enroll, hold_platform};
@@ -28,8 +29,12 @@ use sid_keys::KeyManager;
 use sid_plugin::StorageBackend;
 use sid_proto::google::api::HttpBody;
 use sid_proto::sid::v1::federated_entry_service_server::FederatedEntryService;
+use sid_proto::sid::v1::federation::OpenInvitationRequest;
+use sid_proto::sid::v1::federation::invitation_return_service_server::InvitationReturnService;
+use sid_proto::sid::v1::ids as pb;
 use sid_proto::sid::v1::{CompleteFederatedEntryRequest, StartFederatedEntryRequest};
 use sid_server::grpc::federated_entry_service::FederatedEntryServiceImpl;
+use sid_server::grpc::invitation_return_service::InvitationReturnServiceImpl;
 use tonic::{Request, Response};
 use uuid::Uuid;
 
@@ -76,6 +81,8 @@ struct Installed {
     keys: Arc<dyn KeyManager>,
     issuer: OidcIssuer,
     svc: FederatedEntryServiceImpl,
+    /// Opens the invitations delivered elsewhere.
+    invitations: InvitationReturnServiceImpl,
     /// The held site certificate and the participant it certifies, as an
     /// issuer reads them from the site's admission.
     enrollment: Option<(Vec<u8>, sid_fed::participant::Participant)>,
@@ -195,6 +202,11 @@ async fn installed(enrolled: bool) -> Installed {
                 sid_authn::browser_session::BrowserCookie::for_issuer(&issuer.handle),
             )
         });
+    let invitations = InvitationReturnServiceImpl::new(
+        storage.clone(),
+        common::action_pages(storage.clone()),
+        auth.clone(),
+    );
     let svc =
         FederatedEntryServiceImpl::new(entries, connections, storage.clone(), auth, recipient)
             .with_site(site);
@@ -204,6 +216,7 @@ async fn installed(enrolled: bool) -> Installed {
         keys,
         issuer,
         svc,
+        invitations,
         enrollment,
         sources,
     }
@@ -259,6 +272,15 @@ impl Installed {
     /// Start an entry through `connection` continuing a host page: the
     /// answer to the browser.
     async fn started(&self, connection: EntryHandle) -> Response<HttpBody> {
+        self.started_with(connection, None).await
+    }
+
+    /// [`Self::started`] by a visitor who came with `invitation`.
+    async fn started_with(
+        &self,
+        connection: EntryHandle,
+        invitation: Option<pb::InviteId>,
+    ) -> Response<HttpBody> {
         self.svc
             .start_federated_entry(Request::new(StartFederatedEntryRequest {
                 issuer_handle: self.issuer.handle.to_string(),
@@ -269,9 +291,63 @@ impl Installed {
                     common::HOST_PAGE.path,
                     common::HOST_PAGE.parameter
                 ),
+                invitation,
             }))
             .await
             .unwrap()
+    }
+
+    /// The answer to a browser opening `invitation` from its notice.
+    async fn opened(&self, invitation: InviteId) -> Response<HttpBody> {
+        self.invitations
+            .open_invitation(Request::new(OpenInvitationRequest {
+                issuer_handle: self.issuer.handle.to_string(),
+                invitation: Some(invitation.into()),
+            }))
+            .await
+            .unwrap()
+    }
+
+    /// A stored invitation to the installation's own page, changed by `with`.
+    async fn invite(&self, with: impl FnOnce(&mut Invite)) -> Invite {
+        let page = common::action_pages(self.storage.clone())
+            .for_invite(None)
+            .await
+            .unwrap();
+        let creator = sid_core::models::Profile {
+            id: ProfileId::generate(),
+            username: None,
+            ..common::test_profile()
+        };
+        self.storage
+            .create_profile(&creator, AuditEntry::system("test", "creator").into())
+            .await
+            .unwrap();
+        let mut invite = Invite {
+            id: InviteId::generate(),
+            code: generate_invite_code(),
+            created_by: InviteCreator::Profile(creator.id),
+            created_by_name: "Admin".into(),
+            metadata: std::collections::HashMap::new(),
+            max_uses: 1,
+            use_count: 0,
+            expires_at: None,
+            active: true,
+            page,
+            receiver: None,
+            display: None,
+            addressee: None,
+            created_at: jiff::Timestamp::now(),
+        };
+        with(&mut invite);
+        self.storage
+            .create_invites(
+                std::slice::from_ref(&invite),
+                AuditEntry::system("test", "invite").into(),
+            )
+            .await
+            .unwrap();
+        invite
     }
 
     /// The authorization URL an entry through `connection` redirects to, if
@@ -460,6 +536,67 @@ async fn a_site_client_is_started_signed_and_an_ordinary_one_unsigned() {
         .await;
     let started = i.start(ordinary).await.expect("the ordinary entry starts");
     assert!(!carries_site_request(&started), "{started}");
+}
+
+// A browser arriving from a notice is sent to the invitation's page with
+// its reference, which the page hands to the entry's start, and the site
+// signs it into the request the issuer verifies. Neither address carries
+// the code. An invitation that is unknown, revoked, used up or ended opens
+// nothing, each answered alike, and a start naming a malformed reference is
+// an ordinary one. Bug prevented: the code travelling through another
+// installation, or the answer telling a stranger what became of an
+// invitation.
+#[tokio::test]
+async fn a_noticed_invitation_reaches_the_signed_request() {
+    use base64::Engine as _;
+    let i = installed(true).await;
+    let invite = i.invite(|_| {}).await;
+    let opened = i.opened(invite.id).await;
+    let page = location(&opened).expect("the invitation's page");
+    let bound = invite.page.as_ref().unwrap();
+    assert!(page.as_str().starts_with(bound.url.as_str()), "{page}");
+    assert!(!page.as_str().contains(&invite.code), "{page}");
+    let pairs: Vec<(String, String)> = page.query_pairs().into_owned().collect();
+    let [(name, reference)] = pairs.as_slice() else {
+        panic!("one parameter: {page}");
+    };
+    assert_eq!(name, "invitation");
+    let value = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(reference)
+        .unwrap();
+
+    let issuer = issuer();
+    let site = i
+        .connection(&issuer, ClientRegistration::FederationSite)
+        .await;
+    let carried = async |value: Vec<u8>| {
+        let started = i.started_with(site, Some(pb::InviteId { value })).await;
+        let started = location(&started).expect("the entry starts");
+        assert!(!started.as_str().contains(&invite.code), "{started}");
+        i.read_site_request(&started, &issuer).invitation
+    };
+    assert_eq!(carried(value).await, Some(invite.id.into_uuid()));
+    assert_eq!(carried(vec![1, 2, 3]).await, None);
+
+    let ended = [
+        InviteId::generate(),
+        i.invite(|invite| invite.active = false).await.id,
+        i.invite(|invite| invite.use_count = 1).await.id,
+        i.invite(|invite| {
+            invite.expires_at = Some(jiff::Timestamp::now() - jiff::SignedDuration::from_secs(1));
+        })
+        .await
+        .id,
+        i.invite(|invite| invite.page = None).await.id,
+    ];
+    let mut answers = Vec::new();
+    for id in ended {
+        let answer = i.opened(id).await;
+        assert_eq!(self::page(&answer).0, "404");
+        answers.push(answer.into_inner().data);
+    }
+    answers.dedup();
+    assert_eq!(answers.len(), 1, "every refusal reads the same");
 }
 
 // A federation site's client whose site holds no enrollment is not started,

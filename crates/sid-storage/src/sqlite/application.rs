@@ -2,8 +2,8 @@
 //! Applications, their protected-resource role and client-to-resource access.
 
 use sid_core::models::{
-    Application, ApplicationId, IssuerId, MutationContext, OAuth2Client, ProjectId,
-    ProtectedResource, ResourceAccess, ResourceId, ResourceIndicator, ResourceState,
+    Application, ApplicationId, ApplicationPages, IssuerId, MutationContext, OAuth2Client,
+    ProjectId, ProtectedResource, ResourceAccess, ResourceId, ResourceIndicator, ResourceState,
     SystemIntegration,
 };
 use sid_core::{Error as SidError, Result as SidResult};
@@ -49,6 +49,7 @@ fn row_to_application(row: &sqlx::sqlite::SqliteRow) -> SidResult<Application> {
             })
             .transpose()?,
         operated_by_organization: col(row, "operated_by_organization")?,
+        pages: crate::stored_page::pages_of(col(row, "pages")?)?,
         revision: stored_revision(row)?,
         created_at: dt_col(row, "created_at")?,
         updated_at: dt_col(row, "updated_at")?,
@@ -92,8 +93,8 @@ pub(super) async fn insert_application<'e, E: sqlx::SqliteExecutor<'e>>(
     sqlx::query(
         "INSERT INTO applications
              (id, project_id, name, revision, created_at, updated_at, system_integration,
-              operated_by_organization)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+              operated_by_organization, pages)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(app.id)
     .bind(app.project_id)
@@ -103,6 +104,7 @@ pub(super) async fn insert_application<'e, E: sqlx::SqliteExecutor<'e>>(
     .bind(fmt_dt(&app.updated_at))
     .bind(app.system.map(SystemIntegration::as_str))
     .bind(app.operated_by_organization)
+    .bind(crate::stored_page::json_of(app.pages.as_ref())?)
     .execute(exec)
     .await
     .map_err(|e| insert_error("application", e))?;
@@ -204,6 +206,21 @@ impl SqliteBackend {
             .transpose()
     }
 
+    pub(crate) async fn active_application_pages_impl(&self) -> SidResult<Vec<ApplicationPages>> {
+        let stored: Vec<Option<String>> = sqlx::query_scalar(
+            "SELECT a.pages FROM applications a
+             WHERE a.pages IS NOT NULL AND NOT EXISTS
+                 (SELECT 1 FROM oauth2_clients c WHERE c.application_id = a.id AND c.active = 0)",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(storage)?;
+        stored
+            .into_iter()
+            .filter_map(|json| crate::stored_page::pages_of(json).transpose())
+            .collect()
+    }
+
     pub(crate) async fn list_applications_by_project_impl(
         &self,
         project_id: ProjectId,
@@ -233,12 +250,13 @@ impl SqliteBackend {
         let mut tx = self.begin_write().await?;
         let written = sqlx::query(
             "UPDATE applications SET name = ?, updated_at = ?, operated_by_organization = ?,
-                 revision = revision + 1
+                 pages = ?, revision = revision + 1
              WHERE id = ? AND revision = ? AND project_id = ? AND created_at = ?",
         )
         .bind(&app.name)
         .bind(fmt_dt(&app.updated_at))
         .bind(app.operated_by_organization)
+        .bind(crate::stored_page::json_of(app.pages.as_ref())?)
         .bind(app.id)
         .bind(revision(app.revision, "application")?)
         .bind(app.project_id)

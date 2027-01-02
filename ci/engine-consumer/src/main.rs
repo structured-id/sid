@@ -505,6 +505,7 @@ impl Served {
                 &SecurityPolicy::ce_default(),
             )),
             installation_url: ISSUER.to_owned(),
+            keys: installation.key_manager.clone(),
         }));
         // One relying party serves second factors and passkey sign-in.
         let webauthn = Some(Arc::new(sid_authn::webauthn::WebAuthnServer::new(
@@ -1193,6 +1194,8 @@ impl Served {
                             .cloned()
                             .collect(),
                         choices,
+                        // The host invites nobody: no review asks about one.
+                        link_invitation: false,
                     },
                 };
                 self.oauth
@@ -1494,7 +1497,7 @@ impl NotificationChannel for HostChannel {
             .expect("the mail record")
             .push((recipient.email.clone().unwrap_or_default(), message.clone()));
         Ok(DeliveryReceipt {
-            message_id: uuid::Uuid::now_v7().to_string(),
+            message_id: Some(uuid::Uuid::now_v7().to_string()),
             channel: "email".into(),
             timestamp: jiff::Timestamp::now(),
             provider: "host".into(),
@@ -1536,6 +1539,7 @@ fn engine(
         )),
         magic_links: None,
         resets: None,
+        invitations: None,
     });
     // The host serves no platform: its site's admission has nobody to be
     // delivered to, and the owed work ends without a call.

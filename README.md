@@ -113,11 +113,16 @@ another account and a request with no session are refused.
   `SID_STORAGE_COORDINODE_ENDPOINT`. Create that namespace before the first
   start: the installation uses it and never creates one. The keys stay on the
   volume, as with PostgreSQL.
+- **Mail.** Password reset and sign-in links need a mail provider: Google,
+  Microsoft 365 or any SMTP server, named in the console or in `SID_SMTP_*`
+  variables. [examples/mail](examples/mail/README.md) has the steps and a
+  Compose file for each.
 - **Who may register.** Decide it before the address is public (console,
   enrollment settings).
-- **Where the console is.** The console's address is an installation setting
-  (Settings, Addresses): another path on the installation's address or a host
-  of the same site. The account pages stay at `/account/`.
+  [Inviting users](#inviting-users) keeps it closed to everyone else.
+- **Addresses.** The address users reach the installation at and the console's
+  address are installation settings:
+  [The addresses behind a proxy](#the-addresses-behind-a-proxy).
 
 | Variable | Default in the images | Meaning |
 |---|---|---|
@@ -149,6 +154,149 @@ be read.
 
 A build of your own, outside the images, has no database until you name one,
 and evaluates neither rule.
+
+### Inviting users
+
+With the enrollment mode **Invite Only**, a registration needs an invitation.
+The console creates one (**Create Invite**) or many (**Bulk Generate**) and
+copies the links for you to deliver.
+
+SID can also deliver a single invitation itself. Name its receiver in
+`CreateInviteRequest.destination`:
+
+- `email`: SID mails the link through the installation's mail provider. Without
+  a provider the call is refused with `FAILED_PRECONDITION`, for every address
+  alike and also when browser notifications are set up. An installation that is
+  a member of the federation leaves the delivery to the installation that
+  serves the address, and needs no provider for it.
+- `local_username`: the invitation appears in the account of the user who holds
+  that username here. No email address is needed; when the user has a confirmed
+  primary one and a mail provider is set up, SID mails the link there too.
+- `federated_username`: a user of another StructuredID installation, found
+  through that installation, such as `alice#acme.example`. Only an installation
+  that is a member of the federation can deliver to one; any other is refused
+  with `FAILED_PRECONDITION`.
+
+When the receiver already has an account here (the one that confirmed exactly
+that email address, or that holds the username) and notifications are on in
+one of its browsers, SID sends the invitation there first, and mails only if no
+browser could take it. Users choose the channels in their account.
+[Notifications in the browser](#notifications-in-the-browser) turns this on.
+
+The answer is the same whether or not anyone holds the username, and neither
+the answer nor the list of invitations shows the receiver. An invitation that
+is revoked, used up or expired before SID delivers it is not delivered.
+
+A forwarded invitation proves nothing about a mailbox. A user who registers
+with an invitation mailed to an address confirms that address first, with the
+code from a separate message.
+
+An invitation leads to the installation's own registration page or to an
+application's. For the second, register the application's pages in the console
+with the application, the address of its frontend and the path of its
+invitation page, then choose the application in the invitation. Any active
+application of the installation that has an invitation page can be chosen,
+whichever project it is in. The page registers the user through the API and
+needs the code from the link.
+
+A service of yours can invite as well: `EnrollmentService.CreateInvite`, or
+`BulkCreateInvites`, with a machine user's own token. The token carries the
+scope `enrollment.invite.create`, and a role assigned to the machine user
+permits that action on the installation's API: the scope alone is not enough.
+Name the application in `application_id`, then either name the receiver in
+`destination` (`CreateInvite` only) or deliver `Invite.link` yourself, exactly
+as the answer gives it. Both calls need an `idempotency-key` and the
+`sid-operation-period` that
+`OperationService.GetOperationPeriod` returns: repeat a call whose answer was
+lost with the same pair, and it creates no second invitation.
+
+A refused call creates nothing. An unknown or inactive application is
+`NOT_FOUND`; an active one without an invitation page is
+`FAILED_PRECONDITION`, reason `FEATURE_NOT_CONFIGURED`.
+
+#### What the user was invited to
+
+An application can learn, once the user has signed in, which of its own
+invitations they accepted:
+
+1. Create the invitation with `application_payload`: up to 4096 bytes of your
+   own, such as the identifier of an event. Nobody is shown them. A service
+   that attaches them also needs the role that permits
+   `enrollment.invite.create` on the application itself: assign it in the
+   scope `application:<application_id>`.
+2. Your invitation page receives `invite`, the code, or `invitation`, a
+   reference without one, in its address. Send the user to sign in with the
+   same parameter in the authorization request, the installation's enrollment
+   API (`<issuer>/enrollment`) as `resource`, and the scope
+   `enrollment.acceptance.read` among the requested ones. Allow the
+   application that scope in the console first.
+3. Redeem the code and call `EnrollmentService.GetAcceptedInvitation` with the
+   access token of that sign-in. It answers the invitation and your bytes,
+   unchanged.
+
+After a lost answer, read again, or have the user sign in again with the same
+invitation: the result is the same, for the same subject. `NOT_FOUND` means
+that this sign-in accepted no invitation, or that the result is no longer
+kept: store what you need when you first read it.
+
+### Notifications in the browser
+
+SID sends Web Push to the browsers in which users turned notifications on.
+Give the installation a VAPID key pair of its own; any Web Push tool makes one,
+for example `npx web-push generate-vapid-keys`.
+
+| Variable | Meaning |
+|---|---|
+| `SID_VAPID_SUBJECT` | How a push service reaches you: a `mailto:` or `https:` address |
+| `SID_VAPID_PUBLIC_KEY` | The public key, base64url |
+| `SID_VAPID_PRIVATE_KEY` | The private key, base64url. Keep it secret |
+| `SID_WEB_PUSH_REACH` | `public` (default): push services on public addresses only. `network`: also one on your own network |
+
+Set the first three together: the server does not start with only some of them,
+and sends no Web Push without them. Keep the pair: browsers subscribed with the
+old public key get nothing after it changes until their users turn
+notifications on again. The server needs to reach the browsers' push services
+over HTTPS.
+
+Signing out, or removing the device's session, ends the notifications in that
+browser; a session that only ran out does not.
+
+### The addresses behind a proxy
+
+Three addresses are separate. None of them follows the `Host` or a forwarding
+header of a request.
+
+| Address | Where it is set | What uses it |
+|---|---|---|
+| The issuer | `SID_ISSUER`, kept from the first start | The identity of accounts in applications, and their sign-in endpoints. Keep it stable |
+| Public URL | Console: Settings, General | The links in mail, and the host of the session cookie. It starts as the address of the issuer |
+| Console URL | Console: Settings, General | The console: another path on the installation's address, or a host of the same site. It starts as `/admin/` |
+
+Put the installation on a host of its own at the proxy and pass the whole host
+through: besides `/account/` and `/admin/`, sign-in uses paths at its root.
+The issuer can stay another address, as long as your users' browsers can open
+it too: signing in to the account pages and to applications goes through it.
+
+A member of the federation can also answer for domains other than its own
+host, so that `alice#acme.example` is found at `https://login.acme.example`:
+
+1. Bind the domain to one of the installation's registered sign-in addresses:
+   Console: Settings, General, Domains, or
+   `UpdateInstallationAddressesRequest.served_domains`.
+2. Publish where the domain is served, and sign the zone with DNSSEC when the
+   certificate at the target is not one for the domain itself:
+
+   ```
+   _structuredid._tcp.acme.example. 3600 IN SRV 0 0 443 login.acme.example.
+   ```
+
+Without the record the domain itself is asked, on port 443. A record whose
+only target is `.` says that the domain takes no part. The binding is a route
+and proves no ownership of the domain.
+
+[The address in the links](examples/mail/README.md#the-address-in-the-links)
+covers links that open an application's own pages, and account pages served
+apart from the server.
 
 ### Client addresses behind a proxy
 

@@ -13,12 +13,14 @@ use sid_core::{Error as SidError, Result as SidResult};
 
 use super::credential::fixed32;
 use super::{
-    CoordinodeBackend, Decision, Params, Row, Statements, finalize, get_bytes, get_opt_time,
-    get_parsed, get_text, get_time, get_uuid, opt_time, time, uuid,
+    CoordinodeBackend, Decision, Params, Row, Statements, finalize, get_bytes, get_opt_id,
+    get_opt_time, get_opt_uuid, get_parsed, get_text, get_time, get_uuid, opt_time, opt_uuid, time,
+    uuid,
 };
 
 const RESET: &str = "r.id AS id, r.profile_id AS profile_id, r.email AS email,
-    r.destination AS destination, r.token_hash AS token_hash, r.sealed_token AS sealed_token,
+    r.destination AS destination, r.page_url AS page_url,
+    r.application_id AS application_id, r.page_registration AS page_registration, r.token_hash AS token_hash, r.sealed_token AS sealed_token,
     r.status AS status, r.created_at AS created_at, r.expires_at AS expires_at,
     r.verified_at AS verified_at, r.completed_at AS completed_at";
 
@@ -29,6 +31,11 @@ fn reset(row: &Row) -> SidResult<PasswordResetSession> {
             .map_err(|e| SidError::Storage(format!("profile_id: {e}")))?,
         email: get_text(row, "email")?,
         destination: get_text(row, "destination")?,
+        page: crate::stored_page::bound_page(
+            &get_text(row, "page_url")?,
+            get_opt_id(row, "application_id")?,
+            get_opt_uuid(row, "page_registration")?,
+        )?,
         token_hash: fixed32(row, "token_hash")?,
         sealed_token: get_bytes(row, "sealed_token")?,
         status: get_parsed(row, "status")?,
@@ -95,7 +102,9 @@ impl CoordinodeBackend {
             }
             tx.run(
                 "CREATE (r:SidResetSession {id: $id, profile_id: $profile_id, email: $email,
-                    destination: $destination, token_hash: $token_hash,
+                    destination: $destination, page_url: $page_url,
+                    application_id: $application_id,
+                    page_registration: $page_registration, token_hash: $token_hash,
                     sealed_token: $sealed_token, status: $status, created_at: $created_at,
                     expires_at: $expires_at, verified_at: $verified_at,
                     completed_at: $completed_at})",
@@ -107,6 +116,15 @@ impl CoordinodeBackend {
                     )
                     .with("email", Value::String(s.email.clone()))
                     .with("destination", Value::String(s.destination.clone()))
+                    .with("page_url", Value::String(s.page.url.to_string()))
+                    .with(
+                        "application_id",
+                        opt_uuid(s.page.application().as_ref().map(|a| a.as_uuid())),
+                    )
+                    .with(
+                        "page_registration",
+                        opt_uuid(s.page.registration().as_ref()),
+                    )
                     .with("token_hash", Value::Binary(s.token_hash.to_vec()))
                     .with("sealed_token", Value::Binary(s.sealed_token.clone()))
                     .with("status", Value::String(s.status.as_str().into()))

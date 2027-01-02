@@ -10,10 +10,14 @@
 //! # Required: NATS URL
 //! SID_NATS_URL=nats://127.0.0.1:4222 sid-notify
 //!
-//! # With SMTP config:
+//! # With email through a relay that asks for no sign-in:
 //! SID_NATS_URL=nats://127.0.0.1:4222 \
+//! SID_SMTP_PROVIDER=custom \
+//! SID_SMTP_AUTH=none \
 //! SID_SMTP_HOST=mail.example.com \
-//! SID_SMTP_FROM=noreply@example.com \
+//! SID_SMTP_PORT=587 \
+//! SID_SMTP_ENCRYPTION=starttls \
+//! SID_SMTP_FROM_ADDRESS=noreply@example.com \
 //! sid-notify
 //! ```
 
@@ -38,7 +42,7 @@ async fn main() -> anyhow::Result<()> {
         nats = %config.nats_url,
         bind = %config.grpc_bind,
         receiver = %config.receiver,
-        smtp = config.smtp_enabled,
+        email = config.email.is_some(),
         webhook = config.webhook_enabled,
         vapid = config.vapid.is_some(),
         identity = config.identity_grpc_address.is_some(),

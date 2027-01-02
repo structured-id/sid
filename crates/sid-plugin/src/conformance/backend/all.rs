@@ -89,6 +89,13 @@ macro_rules! __storage_conformance {
                 );
             }
 
+            $crate::__storage_scenarios!($setup [$(super::$finish)?],accepted_invitation:
+                test_acceptance_returns_the_attached_data
+                test_concurrent_acceptances_are_one
+                test_ended_acceptances_are_freed
+                test_a_used_up_invite_admits_its_registration
+                test_acceptances_move_and_end_with_their_profile
+            );
             $crate::__storage_scenarios!($setup [$(super::$finish)?],admin_claim:
                 test_last_administrator_cannot_request_closure
                 test_last_administrator_assignment_is_kept
@@ -122,6 +129,10 @@ macro_rules! __storage_conformance {
                 test_client_default_resource
                 test_site_counts
             );
+            $crate::__storage_scenarios!($setup [$(super::$finish)?],application_pages:
+                test_application_pages_follow_the_application
+                test_a_requested_page_is_kept_as_bound
+            );
             $crate::__storage_scenarios!($setup [$(super::$finish)?],branding:
                 test_branding_draft_write_contract
                 test_branding_publish_contract
@@ -129,6 +140,16 @@ macro_rules! __storage_conformance {
             );
             $crate::__storage_scenarios!($setup [$(super::$finish)?],browser_session:
                 test_ending_a_session_ends_what_it_authenticated
+            );
+            $crate::__storage_scenarios!($setup [$(super::$finish)?],push_subscription:
+                test_push_subscription_round_trip
+                test_push_endpoint_has_one_holder
+                test_push_subscription_follows_the_sign_out
+                test_signing_out_everywhere_drops_every_push_subscription
+                test_push_subscription_needs_its_live_session
+                test_push_subscription_races_the_sign_out
+                test_push_subscriptions_are_bounded
+                test_deleting_a_profile_drops_its_push_subscriptions
             );
             $crate::__storage_scenarios!($setup [$(super::$finish)?],ceremony_commit:
                 test_a_mutation_consumes_its_ceremony
@@ -266,6 +287,8 @@ macro_rules! __storage_conformance {
                 test_registration_admitted_by_the_stored_policy
                 test_admission_records_its_source
                 test_invite_creator_and_redemptions
+                test_outside_identity_spends_its_invitation
+                test_addressed_invite_spent_by_its_addressee
                 test_enrollment_policy_stored_and_replaced
                 test_enrollment_policy_revision_counts_committed_changes
                 test_enrollment_policy_keeps_invite_range
@@ -507,6 +530,7 @@ macro_rules! __storage_shared_scenarios {
             test_profile_grant_write_contract test_ensure_system_project_concurrent
             test_cedar_policy_concurrent_update test_consent_roundtrip
             test_invite_list_pages_cover_each_invite_once test_invite_lifecycle test_invite_search
+            test_received_invitations test_invite_keeps_its_first_receiver
             test_registration_source_roundtrip test_access_request_decided_once
             test_access_request_approval_grants_the_role test_device_attestation_roundtrip
             test_revoked_key_clears_hardware_attestation test_security_signals_persist
@@ -514,7 +538,7 @@ macro_rules! __storage_shared_scenarios {
             test_password_reset_completes_once test_password_change_replaces_sessions
             test_password_reset_ends_and_fences_old_sign_ins
             test_scim_outbound_roundtrip
-            test_notification_preferences_roundtrip test_invite_single_use_under_concurrency
+            test_notification_preferences_roundtrip
             test_session_delete_by_profile test_session_get_nonexistent test_ensure_system_project
             test_cannot_delete_system_project test_oauth2_client_save_and_get
             test_oauth2_client_update test_oauth2_client_settings_roundtrip

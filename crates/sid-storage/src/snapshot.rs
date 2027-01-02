@@ -17,8 +17,9 @@ use sid_core::models::consent::ConsentRecord;
 use sid_core::models::notification::NotificationPreferences;
 use sid_core::models::{
     AccessRequest, AnomalyEventRecord, BootstrapPolicy, EnrollmentPolicy, FlowAction, FlowConfig,
-    Invite, InviteId, InviteRedemption, IpReputation, LoginSettings, PasswordResetSession,
-    ProfileId, ProvisioningConnector, ProvisioningCredential, RegistrationSource,
+    InvitationResults, Invite, InviteId, InviteRedemption, IpReputation, LoginSettings,
+    PasswordResetSession, ProfileId, ProvisioningConnector, ProvisioningCredential,
+    ReceivedInvitation, RegistrationSource,
 };
 use sid_core::models::{
     Application, BrandingConfig, CedarPolicy, ClosureRequest, Credential, Device,
@@ -350,6 +351,10 @@ pub struct Snapshot {
     /// The profiles' notification preferences.
     pub notification_preferences: Vec<NotificationPreferences>,
 
+    /// The browsers the profiles' notifications reach, naming no session:
+    /// sessions do not move.
+    pub push_subscriptions: Vec<sid_core::models::PushSubscription>,
+
     /// The projects' flow configurations and the actions attached to them.
     pub flow_configs: Vec<FlowConfig>,
     pub flow_actions: Vec<FlowAction>,
@@ -357,6 +362,12 @@ pub struct Snapshot {
     /// Invites in every state, and the registrations that spent them.
     pub invites: Vec<Invite>,
     pub invite_redemptions: Vec<(InviteId, InviteRedemption)>,
+
+    /// The invites delivered to Profiles, dismissed ones included.
+    pub received_invitations: Vec<ReceivedInvitation>,
+
+    /// The invites' acceptances and the data applications attached to them.
+    pub invitation_results: InvitationResults,
 
     /// Where each profile came from.
     pub registration_sources: Vec<(ProfileId, RegistrationSource)>,
@@ -385,6 +396,10 @@ pub struct Snapshot {
     /// address, session cookie scope), when an administrator set them.
     #[serde(default)]
     pub web_settings: Option<sid_core::models::WebSettings>,
+
+    /// The installation's email provider, when an administrator stored one,
+    /// its credentials as the source sealed them.
+    pub email_provider: Option<sid_core::models::SealedEmailProvider>,
 
     /// The installation's enrollment as a site of the federation, when it
     /// holds one: the moved installation is the same site.
@@ -460,7 +475,7 @@ pub struct SnapshotMetadata {
 
 /// The snapshot format this build writes and reads. A snapshot of another
 /// format is refused, never converted: its contents are not this format's.
-pub const FORMAT_VERSION: u32 = 29;
+pub const FORMAT_VERSION: u32 = 31;
 
 impl Snapshot {
     /// `json` as a snapshot of [`FORMAT_VERSION`]; another format is refused
@@ -590,10 +605,13 @@ impl Snapshot {
             branding_configs: Vec::new(),
             consents: Vec::new(),
             notification_preferences: Vec::new(),
+            push_subscriptions: Vec::new(),
             flow_configs: Vec::new(),
             flow_actions: Vec::new(),
             invites: Vec::new(),
             invite_redemptions: Vec::new(),
+            received_invitations: Vec::new(),
+            invitation_results: InvitationResults::default(),
             registration_sources: Vec::new(),
             access_requests: Vec::new(),
             enrollment_policy: None,
@@ -601,6 +619,7 @@ impl Snapshot {
             administrative_work: None,
             login_settings: None,
             web_settings: None,
+            email_provider: None,
             site_enrollment: None,
             admitted_disclosures: Vec::new(),
             binding_disclosures: Vec::new(),
@@ -699,10 +718,13 @@ impl Snapshot {
             self.branding_configs.len() as u64,
             self.consents.len() as u64,
             self.notification_preferences.len() as u64,
+            self.push_subscriptions.len() as u64,
             self.flow_configs.len() as u64,
             self.flow_actions.len() as u64,
             self.invites.len() as u64,
             self.invite_redemptions.len() as u64,
+            self.received_invitations.len() as u64,
+            self.invitation_results.accepted.len() as u64,
             self.registration_sources.len() as u64,
             self.access_requests.len() as u64,
             u64::from(self.enrollment_policy.is_some()),
@@ -710,6 +732,7 @@ impl Snapshot {
             u64::from(self.administrative_work.is_some()),
             u64::from(self.login_settings.is_some()),
             u64::from(self.web_settings.is_some()),
+            u64::from(self.email_provider.is_some()),
             u64::from(self.site_enrollment.is_some()),
             self.admitted_disclosures.len() as u64,
             self.binding_disclosures.len() as u64,

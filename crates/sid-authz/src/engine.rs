@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use sid_core::models::{
-    AUTHZ_CHECK, AuthzPrincipal, MachineUserId, PolicyScope, ProfileId, ProjectId,
+    AUTHZ_CHECK, ApplicationId, AuthzPrincipal, MachineUserId, PolicyScope, ProfileId, ProjectId,
     ProvisioningConnectorId, ResourceId, RoleAssignment, RoleId, SCIM_ACTION_PREFIX,
     TOKEN_INTROSPECT,
 };
@@ -22,6 +22,9 @@ use crate::rbac::{self, GrantTarget, RbacService};
 
 /// Resource prefix naming one registered protected resource.
 const OAUTH_RESOURCE: &str = "oauth_resource:";
+
+/// Resource prefix naming one registered application.
+const APPLICATION: &str = "application:";
 
 /// The policies that apply to a decision on one target, with the scopes they
 /// were selected from.
@@ -197,9 +200,14 @@ impl<S: StorageBackend + ?Sized> CeAuthzEngine<S> {
         Ok(scopes)
     }
 
-    /// What `resource` names: a protected resource `oauth_resource:<id>`, or
-    /// else a project.
+    /// What `resource` names: a protected resource `oauth_resource:<id>`, an
+    /// application `application:<id>`, or else a project.
     fn target_of(resource: &str) -> Result<GrantTarget, AuthzError> {
+        if let Some(id) = resource.strip_prefix(APPLICATION) {
+            return ApplicationId::parse(id)
+                .map(GrantTarget::Application)
+                .map_err(|e| AuthzError::InvalidResource(format!("{resource}: {e}")));
+        }
         match resource.strip_prefix(OAUTH_RESOURCE) {
             Some(id) => ResourceId::parse(id)
                 .map(GrantTarget::Resource)
@@ -212,6 +220,22 @@ impl<S: StorageBackend + ?Sized> CeAuthzEngine<S> {
     async fn scopes_for(&self, target: GrantTarget) -> Result<Vec<PolicyScope>, AuthzError> {
         match target {
             GrantTarget::Resource(id) => self.resource_scopes(id).await,
+            // An unknown application refuses the decision, as an unknown
+            // resource does: it cannot select a smaller policy set.
+            GrantTarget::Application(id) => {
+                let application = self
+                    .storage
+                    .get_application(id)
+                    .await
+                    .map_err(|e| AuthzError::Storage(e.to_string()))?
+                    .ok_or_else(|| {
+                        AuthzError::InvalidResource(format!("application {id} does not exist"))
+                    })?;
+                Ok(vec![
+                    PolicyScope::Installation,
+                    PolicyScope::Project(application.project_id),
+                ])
+            }
             GrantTarget::Project(project) => Ok(vec![
                 PolicyScope::Installation,
                 PolicyScope::Project(project),
@@ -439,19 +463,21 @@ impl<S: StorageBackend + ?Sized> CeAuthzEngine<S> {
                 ),
             });
         }
-        // Invites are managed by a machine user on the enrollment API only:
-        // the invite RPCs admit no other caller, so no other is allowed here.
+        let target = Self::target_of(&request.resource)?;
+        // Invites are managed by a machine user on the enrollment API and
+        // return data to an application it acts for: the invite RPCs admit no
+        // other caller, so no other is allowed here.
         if sid_core::models::is_invite_action(&request.action)
-            && (protected.is_none() || !matches!(principal, AuthzPrincipal::MachineUser(_)))
+            && (matches!(target, GrantTarget::Project(_))
+                || !matches!(principal, AuthzPrincipal::MachineUser(_)))
         {
             return Ok(AuthzCheckResponse::Deny {
                 reason: format!(
-                    "'{}' is held by a machine user on a protected resource only",
+                    "'{}' is held by a machine user on a protected resource or an application only",
                     request.action
                 ),
             });
         }
-        let target = Self::target_of(&request.resource)?;
         let action = request.action.as_str();
         // The principal's roles that grant the action on the target, whatever
         // kind of principal it is.
@@ -466,6 +492,15 @@ impl<S: StorageBackend + ?Sized> CeAuthzEngine<S> {
                 reason: format!("no role on resource {resource} grants '{action}'"),
             });
         }
+        // So does acting for one application: a permit written for its
+        // project or the installation names no application's data.
+        if let GrantTarget::Application(application) = target
+            && granting.is_empty()
+        {
+            return Ok(AuthzCheckResponse::Deny {
+                reason: format!("no role on application {application} grants '{action}'"),
+            });
+        }
         // The installation's, the project's and the resource's policies apply
         // to every decision on the target: a `forbid` prohibits whatever role
         // grants, a `permit` allows without one.
@@ -475,6 +510,7 @@ impl<S: StorageBackend + ?Sized> CeAuthzEngine<S> {
         };
         let named = match target {
             GrantTarget::Resource(resource) => resource.to_string(),
+            GrantTarget::Application(application) => application.to_string(),
             GrantTarget::Project(project) => project.to_string(),
         };
         Ok(self.combine(&principal, request, &named, &granting, applicable))

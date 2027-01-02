@@ -798,8 +798,14 @@ fn account_settings_need_the_url_and_the_keys() {
         "https://account.sid.example.com/login"
     );
     // The cabinet beside the pages also opens the emailed links there.
+    let Some(OwnPages::Placed(mailed)) = account.mailed else {
+        panic!(
+            "not where SID_ACCOUNT_URL places them: {:?}",
+            account.mailed
+        );
+    };
     assert_eq!(
-        account.mailed.unwrap().password_reset_page().as_str(),
+        mailed.password_reset_page().as_str(),
         "https://account.sid.example.com/reset/new"
     );
     // The BFF's private key never belongs in SID's configuration.
@@ -905,9 +911,11 @@ fn served_account_pages_alone_or_apart_from_the_hosts_pages() {
         own.integration.unwrap().callback(),
         "https://sid.example.com/auth/callback"
     );
-    assert_eq!(
-        own.mailed.unwrap().password_reset_page().as_str(),
-        "https://sid.example.com/account/reset/new"
+    // Served by this process, so wherever its public URL is set to be.
+    assert!(
+        matches!(&own.mailed, Some(OwnPages::Installation { mount }) if mount == "/account/"),
+        "{:?}",
+        own.mailed
     );
 
     let shared = account_settings(

@@ -364,6 +364,9 @@ CREATE TABLE IF NOT EXISTS sessions (
     -- The claims a sign-in to the organization's own application covered, a
     -- bit each; NULL where the user's consent decides.
     own_use           INTEGER CHECK (own_use IS NULL OR (own_use >= 0 AND client_id IS NOT NULL)),
+    -- The invite this sign-in is about; only accepted_invitations says
+    -- whether an application's user accepted it.
+    invitation        BLOB CHECK (length(invitation) = 16),
     CHECK ((elevation_level IS NULL AND elevation_until IS NULL)
         OR (elevation_level IN ('elevated', 'critical') AND elevation_until IS NOT NULL)),
     CHECK ((issuer_id IS NULL AND issued_sub IS NULL)
@@ -546,6 +549,8 @@ CREATE TABLE IF NOT EXISTS applications (
     system_integration TEXT UNIQUE,
     -- Whether the installation's organization operates it, as declared.
     operated_by_organization INTEGER NOT NULL CHECK (operated_by_organization IN (0, 1)),
+    -- The pages its frontend serves (JSON, read and written whole).
+    pages       TEXT,
     revision   INTEGER NOT NULL DEFAULT 0 CHECK (revision >= 0),
     created_at  TEXT NOT NULL,
     updated_at  TEXT NOT NULL,
@@ -554,6 +559,7 @@ CREATE TABLE IF NOT EXISTS applications (
 ) STRICT;
 
 CREATE INDEX IF NOT EXISTS idx_applications_project ON applications(project_id);
+CREATE INDEX IF NOT EXISTS idx_applications_pages ON applications(id) WHERE pages IS NOT NULL;
 
 --------------------------------------------------------------------------------
 -- oauth2_clients
@@ -770,9 +776,14 @@ CREATE TABLE IF NOT EXISTS authorization_codes (
     -- enrollment's chain is stored.
     issuer_site_certificate BLOB,
     issuer_site_chain BLOB,
+    -- The confirmation of the invitation the client's request named: the
+    -- claim's JSON.
+    invitation_confirmation BLOB,
     external_sign_in TEXT CHECK (external_sign_in IN ('upstream', 'federated')),
     -- As sessions.own_use, for the session the code redeems into.
     own_use         INTEGER CHECK (own_use >= 0),
+    -- The invite redeeming the code accepts, if it is for one.
+    invitation      BLOB CHECK (length(invitation) = 16),
     CHECK ((issuer_site_certificate IS NULL) = (issuer_site_chain IS NULL)),
     CHECK ((elevation_level IS NULL AND elevation_until IS NULL)
         OR (elevation_level IN ('elevated', 'critical') AND elevation_until IS NOT NULL))
@@ -1698,12 +1709,14 @@ CREATE TABLE IF NOT EXISTS magic_link_sessions (
     id          BLOB PRIMARY KEY CHECK (length(id) = 16),
     email       TEXT NOT NULL,
     destination TEXT NOT NULL,
+    -- The page the link opens, and the application whose page it is. No
+    -- foreign key: a link of an application since removed is not sent.
+    page_url    TEXT NOT NULL,
+    application_id BLOB CHECK (length(application_id) = 16),
+    page_registration BLOB CHECK (length(page_registration) = 16),
     token_hash  TEXT NOT NULL,
     sealed_token BLOB NOT NULL,
     consumed    INTEGER NOT NULL DEFAULT 0,
-    client_id   TEXT,
-    redirect_uri TEXT,
-    scopes      TEXT NOT NULL DEFAULT '',
     created_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
     expires_at  TEXT NOT NULL
 ) STRICT;
@@ -1873,7 +1886,12 @@ CREATE TABLE IF NOT EXISTS authorization_operations (
     claim_requests          TEXT NOT NULL,
     site_request            TEXT,
     held_disclosure         BLOB CHECK (held_disclosure IS NULL OR (length(held_disclosure) = 32 AND site_request IS NOT NULL)),
-    session_id              BLOB NOT NULL CHECK (length(session_id) = 16) REFERENCES sessions(id) ON DELETE CASCADE,
+    -- The invitation that request named, then the request's digest.
+    requested_invitation    BLOB CHECK (requested_invitation IS NULL OR (length(requested_invitation) = 48 AND site_request IS NOT NULL)),
+    -- The invite of this installation the request named, when it is for the
+    -- Profile signing in.
+    invitation              BLOB CHECK (length(invitation) = 16),
+    session_id             BLOB NOT NULL CHECK (length(session_id) = 16) REFERENCES sessions(id) ON DELETE CASCADE,
     profile_id              BLOB NOT NULL CHECK (length(profile_id) = 16) REFERENCES profiles(id) ON DELETE CASCADE,
     status                  TEXT NOT NULL
                                 CHECK (status IN ('awaiting_consent', 'awaiting_presentation', 'approved', 'presented', 'denied', 'completed', 'expired')),
@@ -1917,6 +1935,31 @@ CREATE TABLE IF NOT EXISTS invites (
     expires_at         TEXT,
     active             INTEGER NOT NULL,
     created_at         TEXT NOT NULL,
+    -- The page the invite's link opens; null for a code without a link.
+    page_url           TEXT,
+    application_id     BLOB CHECK (length(application_id) = 16),
+    page_registration  BLOB CHECK (length(page_registration) = 16),
+    -- The other installation told of the invite, kept once; the nil pair is
+    -- the federation's platform.
+    receiver_organization BLOB CHECK (length(receiver_organization) = 16),
+    receiver_site      BLOB CHECK (length(receiver_site) = 16),
+    -- Whom the invite is addressed to, null for one shared by hand; a mailbox
+    -- with its address, sealed for the invite.
+    addressee          TEXT CHECK (addressee IN ('mailbox', 'local_holder', 'federated_holder')),
+    addressee_mailbox  BLOB,
+    -- Who invites and to what, as the inviting application words it.
+    display_inviter    TEXT,
+    display_destination TEXT,
+    -- What the application attached for itself, returned only with an
+    -- acceptance; dropped when no acceptance can return it any more.
+    application_payload BLOB CHECK (length(application_payload) <= 4096),
+    CONSTRAINT invites_whole_display
+        CHECK ((display_inviter IS NULL) = (display_destination IS NULL)),
+    CONSTRAINT invites_addressed_mailbox
+        CHECK (addressee IS 'federated_holder'
+               OR (addressee IS 'mailbox') = (addressee_mailbox IS NOT NULL)),
+    CONSTRAINT invites_whole_receiver
+        CHECK ((receiver_organization IS NULL) = (receiver_site IS NULL)),
     CONSTRAINT invites_one_creator
         CHECK ((created_by IS NULL) <> (created_by_machine IS NULL))
 ) STRICT;
@@ -1936,6 +1979,29 @@ CREATE TABLE IF NOT EXISTS invite_redemptions (
 CREATE INDEX IF NOT EXISTS idx_invite_redemptions_order
     ON invite_redemptions (invite_id, redeemed_at, profile_id);
 CREATE INDEX IF NOT EXISTS idx_invite_redemptions_profile ON invite_redemptions (profile_id);
+
+-- The invites delivered to Profiles by their usernames, and which of them
+-- the Profile took off its list.
+CREATE TABLE IF NOT EXISTS received_invitations (
+    profile_id  BLOB NOT NULL CHECK (length(profile_id) = 16) REFERENCES profiles(id) ON DELETE CASCADE,
+    invite_id   BLOB NOT NULL CHECK (length(invite_id) = 16) REFERENCES invites(id) ON DELETE CASCADE,
+    received_at TEXT NOT NULL,
+    dismissed   INTEGER NOT NULL,
+    PRIMARY KEY (profile_id, invite_id)
+) STRICT;
+
+CREATE INDEX IF NOT EXISTS idx_received_invitations_invite ON received_invitations (invite_id);
+
+-- The invites Profiles accepted in a completed sign-in to the application
+-- each invite is for.
+CREATE TABLE IF NOT EXISTS accepted_invitations (
+    invite_id   BLOB NOT NULL CHECK (length(invite_id) = 16) REFERENCES invites(id) ON DELETE CASCADE,
+    profile_id  BLOB NOT NULL CHECK (length(profile_id) = 16) REFERENCES profiles(id) ON DELETE CASCADE,
+    accepted_at TEXT NOT NULL,
+    PRIMARY KEY (invite_id, profile_id)
+) STRICT;
+
+CREATE INDEX IF NOT EXISTS idx_accepted_invitations_profile ON accepted_invitations (profile_id);
 
 CREATE TABLE IF NOT EXISTS registration_sources (
     profile_id      BLOB PRIMARY KEY CHECK (length(profile_id) = 16) REFERENCES profiles(id) ON DELETE CASCADE,
@@ -2057,6 +2123,10 @@ CREATE TABLE IF NOT EXISTS password_reset_sessions (
     profile_id      BLOB NOT NULL CHECK (length(profile_id) = 16) REFERENCES profiles(id) ON DELETE CASCADE,
     email           TEXT NOT NULL,
     destination     TEXT NOT NULL,
+    -- As in magic_link_sessions.
+    page_url        TEXT NOT NULL,
+    application_id  BLOB CHECK (length(application_id) = 16),
+    page_registration BLOB CHECK (length(page_registration) = 16),
     token_hash      BLOB NOT NULL CHECK (length(token_hash) = 32),
     sealed_token    BLOB NOT NULL,
     status          TEXT NOT NULL CHECK (status IN ('pending', 'verified', 'completed', 'expired')),
@@ -2120,6 +2190,19 @@ CREATE TABLE IF NOT EXISTS notification_preferences (
     preferences     TEXT NOT NULL,
     updated_at      TEXT NOT NULL
 ) STRICT;
+
+-- session_id names no foreign key: a subscription outlives the session's
+-- expiry and is dropped by its sign-out or revocation.
+CREATE TABLE IF NOT EXISTS push_subscriptions (
+    endpoint        BLOB PRIMARY KEY CHECK (length(endpoint) = 32),
+    profile_id      BLOB NOT NULL CHECK (length(profile_id) = 16) REFERENCES profiles(id) ON DELETE CASCADE,
+    session_id      BLOB CHECK (length(session_id) = 16),
+    sealed          BLOB NOT NULL,
+    set_at          TEXT NOT NULL
+) STRICT;
+
+CREATE INDEX IF NOT EXISTS idx_push_subscriptions_profile ON push_subscriptions (profile_id);
+CREATE INDEX IF NOT EXISTS idx_push_subscriptions_session ON push_subscriptions (session_id);
 
 CREATE TABLE IF NOT EXISTS provisioning_connectors (
     id              BLOB PRIMARY KEY CHECK (length(id) = 16),
@@ -2200,6 +2283,13 @@ CREATE TABLE IF NOT EXISTS web_settings (
     settings    BLOB NOT NULL,
     revision    INTEGER NOT NULL CHECK (revision >= 0),
     updated_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+) STRICT;
+
+-- The installation's email provider as one JSON document: its credentials
+-- are in it only as the service sealed them.
+CREATE TABLE IF NOT EXISTS email_provider_config (
+    scope       TEXT PRIMARY KEY CHECK (scope = 'installation'),
+    settings    BLOB NOT NULL
 ) STRICT;
 
 -- The certificate the platform issued for this installation's site, and the

@@ -16,16 +16,19 @@
 //! one on every later entry. Creating it grants nothing: roles and access
 //! are given separately.
 //!
-//! This module does not decide whether an identity is admitted. Its caller
-//! has already verified the issuer's evidence and applied the installation's
-//! incoming login settings; an identity of the installation's own
+//! This module does not decide whether an identity is admitted to sign in.
+//! Its caller has already verified the issuer's evidence and applied the
+//! installation's incoming login settings. Whether a first entry may create
+//! the record is the installation's enrollment policy, which the storage
+//! applies in the record's own transaction; an identity of the installation's own
 //! organization never comes here, it resolves through the assignment its
 //! organization confirmed beforehand.
 
+use sid_core::enrollment::EnrollmentDenialReason;
 use sid_core::models::{
-    MutationContext, NewRegistration, Origin, Principal, PrincipalAssignmentFence, PrincipalEntity,
-    PrincipalType, Profile, ProfileId, ProfileType, RegistrationTarget, SourceRecording,
-    federated_subject_value, issued_subject_of,
+    EnrollmentGate, MutationContext, NewRegistration, Origin, Principal, PrincipalAssignmentFence,
+    PrincipalEntity, PrincipalType, Profile, ProfileId, ProfileType, RegistrationSource,
+    RegistrationTarget, SourceRecording, federated_subject_value, issued_subject_of,
 };
 use sid_plugin::storage::StorageBackend;
 use uuid::Uuid;
@@ -53,8 +56,30 @@ pub enum RecordError {
     /// linked and the origin is never rewritten.
     #[error("the identity was admitted from another origin")]
     AnotherOrigin,
+    /// The identity has no record and the installation takes no
+    /// registrations.
+    #[error("registration is not enabled")]
+    RegistrationClosed,
+    /// The identity has no record and the enrollment policy in force does
+    /// not admit its registration: nothing is created.
+    #[error("the enrollment policy does not admit the identity: {0}")]
+    NotEnrolled(EnrollmentDenialReason),
     #[error(transparent)]
     Storage(#[from] sid_core::Error),
+}
+
+/// On what ground an identity without a record gets one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Creation {
+    /// An authority of the installation already decided this very account
+    /// (its first administrator, by the installation's claim): no enrollment
+    /// policy applies.
+    Authorized,
+    /// The identity registers itself by entering: the enrollment policy
+    /// decides with what it presented.
+    SelfRegistration(EnrollmentGate),
+    /// The installation takes no registrations: only an existing record.
+    Closed,
 }
 
 /// The record of one admitted identity and the assignment a session of it
@@ -87,17 +112,27 @@ impl Record {
 /// was first admitted through, as registration context only. Two first
 /// entries at once, over one route or two, end at one record: the subject's
 /// single owner decides, and the one that lost reads the winner's. A record
-/// admitted from another origin is refused, never rewritten.
+/// admitted from another origin is refused, never rewritten. `creation` says
+/// on what ground a first entry creates it, its invitation spent with it; an
+/// existing record is returned whatever that ground is and spends nothing.
 pub async fn record_of(
     storage: &dyn StorageBackend,
     issuer: &str,
     subject: Uuid,
     origin: Origin,
+    creation: Creation,
     ctx: MutationContext,
 ) -> Result<Record, RecordError> {
     if let Some(found) = existing_record(storage, subject).await? {
         return found.of_origin(origin);
     }
+    let (enrollment, source) = match creation {
+        Creation::Authorized => (None, None),
+        Creation::SelfRegistration(gate) => {
+            (Some(gate), Some(RegistrationSource::federation(origin)))
+        }
+        Creation::Closed => return Err(RecordError::RegistrationClosed),
+    };
     let mut profile = Profile::new(None::<&str>);
     profile.profile_type = ProfileType::Federated;
     let principal =
@@ -108,10 +143,10 @@ pub async fn record_of(
         email: None,
         phone: None,
         credential: None,
-        source: None,
+        source,
         target: RegistrationTarget::NewProfile,
         history: None,
-        enrollment: None,
+        enrollment,
         source_recording: SourceRecording::AsGiven,
         webauthn_user_handle: None,
     };
@@ -136,6 +171,15 @@ pub async fn record_of(
                 }
                 _ => RecordError::Released,
             });
+        }
+        // The policy is decided before the identity's uniqueness: another
+        // entry of the same identity may have spent the invitation this one
+        // presented, and then its record is this one's too.
+        Err(sid_core::Error::RegistrationRestricted(reason)) => {
+            return match existing_record(storage, subject).await? {
+                Some(found) => found.of_origin(origin),
+                None => Err(RecordError::NotEnrolled(reason)),
+            };
         }
         Err(e) => return Err(e.into()),
     }

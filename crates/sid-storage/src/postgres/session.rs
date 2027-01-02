@@ -19,8 +19,8 @@ pub(super) async fn write(
             authenticated_at, amr, is_provisional, passkey_prompt, policy_grace,
             grace_deadline, created_at, expires_at, last_activity_at, browser_secret_hash,
             browser_csrf, authenticated_by, issuer_id, issued_sub, external_sign_in, device_id,
-            own_use
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27)",
+            own_use, invitation
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28)",
     )
     .bind(session.id)
     .bind(session.profile_id)
@@ -51,13 +51,15 @@ pub(super) async fn write(
     // refused rather than left live on a device its owner took away.
     .bind(session.device)
     .bind(session.own_use.map(|own| own.stored()))
+    .bind(session.invitation)
     .execute(&mut **tx)
     .await
     .map_err(|e| super::insert_error("session", e))?;
     Ok(())
 }
 
-/// Add to `work` what each of `ended` owes. A relying party's logout is
+/// Drop the push subscriptions `ended` set, when `end` ends them, and add to
+/// `work` what each of `ended` owes. A relying party's logout is
 /// tried as often as its client is set to when the session ends: the
 /// distinct clients of the sessions owing a logout are read once in `tx`,
 /// and nothing is read when none owes one. A failed read fails the end; it
@@ -68,6 +70,7 @@ pub(super) async fn owe_ends(
     ended: &[Session],
     work: &mut Vec<sid_core::models::NewWork>,
 ) -> SidResult<()> {
+    super::push_subscription::drop_of_ended(tx, end, ended).await?;
     let mut clients: Vec<&str> = ended
         .iter()
         .filter(|session| session.issued.is_some())

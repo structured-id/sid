@@ -238,6 +238,8 @@ pub fn platform_name(publication: &url::Url) -> Option<&str> {
 
 #[cfg(feature = "platform-ca-dns")]
 pub use resolver::{DiscoveryError, DiscoveryResolver, NotProven};
+#[cfg(feature = "platform-ca-dns")]
+pub(super) use resolver::{SystemBuilder, bounded};
 
 #[cfg(feature = "platform-ca-dns")]
 mod resolver {
@@ -344,6 +346,16 @@ mod resolver {
         })
     }
 
+    /// A resolver over some name servers, still being configured.
+    pub(in crate::platform_ca) type SystemBuilder =
+        hickory_resolver::ResolverBuilder<hickory_resolver::net::runtime::TokioRuntimeProvider>;
+
+    /// `builder` waiting no longer than [`QUERY_TIMEOUT`] for one server.
+    pub(in crate::platform_ca) fn bounded(mut builder: SystemBuilder) -> SystemBuilder {
+        builder.options_mut().timeout = QUERY_TIMEOUT;
+        builder
+    }
+
     /// Reads discovery records through a validating resolver: the system's
     /// name servers, the IANA root trust anchors.
     pub struct DiscoveryResolver {
@@ -359,18 +371,20 @@ mod resolver {
         }
 
         /// The resolver over `builder`'s name servers, validating.
-        pub(super) fn from_builder(
-            mut builder: hickory_resolver::ResolverBuilder<
-                hickory_resolver::net::runtime::TokioRuntimeProvider,
-            >,
+        pub(in crate::platform_ca) fn from_builder(
+            builder: SystemBuilder,
         ) -> Result<Self, DiscoveryError> {
-            let options = builder.options_mut();
-            options.validate = true;
-            options.timeout = QUERY_TIMEOUT;
+            let mut builder = bounded(builder);
+            builder.options_mut().validate = true;
             let resolver = builder
                 .build()
                 .map_err(|e| DiscoveryError::Unavailable(e.to_string()))?;
             Ok(Self { resolver })
+        }
+
+        /// The validating resolver itself, for records of another kind.
+        pub(in crate::platform_ca) fn resolver(&self) -> &TokioResolver {
+            &self.resolver
         }
 
         /// The records announced for `publication`, from a secure answer only.
@@ -426,7 +440,7 @@ mod resolver {
         /// the signatures of a zone the chain of trust never reaches calls
         /// them bogus. Without such a proof, or once `deadline` passes,
         /// Bogus stays Bogus.
-        pub(super) async fn below_cut(
+        pub(in crate::platform_ca) async fn below_cut(
             &self,
             name: &Name,
             error: DiscoveryError,

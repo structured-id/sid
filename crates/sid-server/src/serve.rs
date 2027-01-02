@@ -90,16 +90,38 @@ impl sid_infra::authn::access::AdmittedOrigins for ConsolePage {
     }
 }
 
-/// The origins of the installation's own pages, as its settings place them
-/// now: the public URL's and the console's. An origin matches only whole
-/// (scheme, host and port, RFC 6454 §4): a sibling host of the same site is
-/// another origin.
-pub struct InstallationPages(pub std::sync::Arc<sid::web_settings::WebSettingsAdmin>);
+/// The origins of the installation's own pages: the public URL's and the
+/// console's, as its settings place them now, and the account pages' where
+/// the deployment serves those at an address of their own
+/// (`SID_ACCOUNT_URL`). An origin matches only whole (scheme, host and port,
+/// RFC 6454 §4): a sibling host of the same site is another origin.
+pub struct InstallationPages {
+    settings: std::sync::Arc<sid::web_settings::WebSettingsAdmin>,
+    /// The origin of the account pages the deployment placed.
+    account: Option<String>,
+}
+
+impl InstallationPages {
+    /// The pages `settings` place, and the `account` pages of the
+    /// deployment's configuration.
+    pub fn new(
+        settings: std::sync::Arc<sid::web_settings::WebSettingsAdmin>,
+        account: Option<&sid_authn::system_integration::AccountPages>,
+    ) -> Self {
+        Self {
+            settings,
+            account: account.map(|pages| pages.url().origin().ascii_serialization()),
+        }
+    }
+}
 
 #[async_trait::async_trait]
 impl sid_infra::authn::access::AdmittedOrigins for InstallationPages {
     async fn admits(&self, origin: &str) -> bool {
-        match self.0.recent().await {
+        if self.account.as_deref() == Some(origin) {
+            return true;
+        }
+        match self.settings.recent().await {
             Ok(placed) => [&placed.public_url, &placed.console_url]
                 .iter()
                 .any(|url| url.origin().ascii_serialization() == origin),
@@ -112,21 +134,26 @@ impl sid_infra::authn::access::AdmittedOrigins for InstallationPages {
     }
 }
 
-/// The console's origin as credentialed CORS admits it, when the settings
-/// place the console on a sibling host: its calls of the installation's API
-/// are cross-origin. Read from the settings held in this process, refreshed
-/// every second by the server; the guard still checks every call's origin
-/// against the stored settings and admits nothing on CORS alone.
+/// The origins credentialed CORS admits beside the listed ones, as their
+/// pages call the installation's API from another origin: the console's,
+/// when the settings place it on a sibling host, and the frontends of the
+/// active applications. Read from what this process holds, refreshed every
+/// second by the server; each call is still checked where it is served, and
+/// nothing is admitted on CORS alone.
 #[cfg(feature = "http")]
-pub struct ConsoleOrigin(pub std::sync::Arc<sid::web_settings::WebSettingsAdmin>);
+pub struct AdmittedOrigins {
+    pub web: std::sync::Arc<sid::web_settings::WebSettingsAdmin>,
+    pub pages: std::sync::Arc<sid::action_pages::ActionPages>,
+}
 
 #[cfg(feature = "http")]
-impl structured_proxy::hooks::CorsOrigins for ConsoleOrigin {
+impl structured_proxy::hooks::CorsOrigins for AdmittedOrigins {
     fn admits(&self, origin: &str) -> bool {
-        self.0.last().is_some_and(|placed| {
+        let console = self.web.last().is_some_and(|placed| {
             let console = placed.console_url.origin();
             console != placed.public_url.origin() && console.ascii_serialization() == origin
-        })
+        });
+        console || self.pages.held_frontend(origin)
     }
 }
 
@@ -231,7 +258,10 @@ impl CeServices {
         // its browser session.
         access = access.with_browser_sessions(sid_infra::authn::access::BrowserSessions {
             cookie: c.auth_svc.browser_cookie().clone(),
-            origins: std::sync::Arc::new(InstallationPages(c.web_settings.clone())),
+            origins: std::sync::Arc::new(InstallationPages::new(
+                c.web_settings.clone(),
+                c.account_pages.as_ref(),
+            )),
         });
         // Every call is admitted by its method's maintenance purpose at the
         // stored level, read at start and kept current while it is served.
@@ -250,6 +280,9 @@ impl CeServices {
                 site: site.clone(),
                 platform: crate::init::build_platform_invitations(&c.peers)?,
             });
+        if let Some(notices) = crate::init::invitation_notices(&c.peers, site.clone())? {
+            c.enrollment_svc.notice_through(notices);
+        }
 
         // Services whose calls outlive a request (event streams) end them
         // when the server they run in stops.
@@ -344,6 +377,7 @@ impl CeServices {
                 sid_proto::sid::v1::ui::public_ui_settings_service_server::PublicUiSettingsServiceServer::new(
                     crate::grpc::public_ui_settings_service::PublicUiSettingsServiceImpl::new(
                         c.public_settings.clone(),
+                        c.passkey_addresses.clone(),
                     ),
                 ),
             )
@@ -388,6 +422,16 @@ impl CeServices {
             .await
             .add(FederatedEntryServiceServer::new(federated_entry(c)))
             .await
+            .add(
+                sid_proto::sid::v1::federation::invitation_return_service_server::InvitationReturnServiceServer::new(
+                    crate::grpc::invitation_return_service::InvitationReturnServiceImpl::new(
+                        c.storage.clone(),
+                        c.action_pages.clone(),
+                        c.auth_svc.clone(),
+                    ),
+                ),
+            )
+            .await
             .add(FederationSiteServiceServer::new(
                 crate::grpc::federation_site_service::FederationSiteServiceImpl::new(
                     site.clone(),
@@ -408,10 +452,17 @@ impl CeServices {
                     c.storage.clone(),
                     c.tokens.clone(),
                     c.revocation_cache.clone(),
-                    c.key_manager.clone(),
+                    c.mail_settings.clone(),
+                    site.clone(),
                     c.web_settings.clone(),
                 ),
             ))
+            .await
+            .add(
+                sid_proto::sid::v1::federation::site_lookup_service_server::SiteLookupServiceServer::new(
+                    crate::grpc::site_lookup_service::SiteLookupServiceImpl::new(site.clone()),
+                ),
+            )
             .await
             .add(
                 sid_proto::sid::v1::admin::site_service_server::SiteServiceServer::new(
@@ -881,21 +932,26 @@ fn assemble(
         .transpose()?
         .map(|proxy| {
             let proxy = proxy.with_extra_routes(extra_routes);
-            // The console's origin joins credentialed CORS only where that
-            // policy is in force (origins are listed): with none listed the
+            // The console's origin and the applications' join credentialed
+            // CORS only where that policy is in force (origins are listed, the
+            // ceremonies' page among them): with none listed the
             // transcoder answers every origin without credentials, which
             // browser relying parties fetching discovery and keys depend on,
             // and the hook would replace that with the credentialed policy.
             if proxy.config().cors.origins.is_empty() {
                 proxy
             } else {
-                proxy.with_cors_origins(std::sync::Arc::new(ConsoleOrigin(c.web_settings.clone())))
+                proxy.with_cors_origins(std::sync::Arc::new(AdmittedOrigins {
+                    web: c.web_settings.clone(),
+                    pages: c.action_pages.clone(),
+                }))
             }
         });
-    // The settings CORS reads synchronously follow the store within a
-    // second, whatever the traffic; the task ends with the work.
+    // What CORS reads synchronously follows the store within a second,
+    // whatever the traffic; the task ends with the work.
     {
         let web = c.web_settings.clone();
+        let pages = c.action_pages.clone();
         let stop = stopped.clone().wait();
         tokio::spawn(async move {
             let mut every = tokio::time::interval(sid::web_settings::RECENT_FOR);
@@ -907,6 +963,9 @@ fn assemble(
                     _ = every.tick() => {
                         if let Err(e) = web.recent().await {
                             tracing::warn!(error = %e, "web settings unavailable");
+                        }
+                        if let Err(e) = pages.refresh_frontends().await {
+                            tracing::warn!(error = %e, "application pages unavailable");
                         }
                     }
                 }

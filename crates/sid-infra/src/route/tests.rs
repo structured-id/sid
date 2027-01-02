@@ -373,9 +373,9 @@ fn a_federated_entry_gets_its_correlation_cookie() {
     );
 }
 
-/// A passwordless registration's verify sets its context cookie and its
-/// passkey steps receive it; nothing else exchanges it, and no registration
-/// step touches the session. Bug prevented: an edge that drops the context
+/// An email registration's verify sets its context cookie and its first
+/// factor's steps, a passkey's and a password's, receive it; nothing else
+/// exchanges it, and no registration step touches the session. Bug prevented: an edge that drops the context
 /// cookie either way, so a registration through a shared host never gets
 /// past its address.
 #[test]
@@ -388,10 +388,15 @@ fn a_registration_gets_its_context_cookie() {
         }
     );
     for method in REGISTRATION_CONTEXT_METHODS {
+        // The password steps also continue an assigned account's enrollment.
+        let enrollment = ENROLLMENT_CONTEXT_METHODS
+            .contains(method)
+            .then_some(EnrollmentCookieUse::Present);
         assert_eq!(
             issuer_cookies(&format!("/api{method}")),
             IssuerCookies {
                 registration: Some(RegistrationCookieUse::Present),
+                enrollment,
                 ..IssuerCookies::default()
             },
             "{method}"
@@ -434,7 +439,6 @@ fn only_the_password_registration_reads_the_enrollment_context() {
         assert!(cookies.receives_enrollment(), "{method}");
         assert!(!cookies.sets_enrollment(), "{method}");
         assert_eq!(cookies.session, None, "{method}");
-        assert_eq!(cookies.registration, None, "{method}");
     }
     let opening = issuer_cookies(&format!("/api{ENROLLMENT_OPENING_METHOD}"));
     assert!(opening.sets_enrollment());

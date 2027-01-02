@@ -368,6 +368,7 @@ fn completion(
         disclosure: None,
         repeat_only: false,
         held_from: None,
+        invitation: None,
     }
 }
 
@@ -438,6 +439,7 @@ async fn outside_identity(storage: &dyn StorageBackend) -> sid::federated_record
         "https://source.sid.example.com/i/0123456789abcdef0123456789abcdef",
         uuid::Uuid::now_v7(),
         sid_core::models::Origin::Personal,
+        sid::federated_record::Creation::Authorized,
         AuditEntry::system("test", "outside identity").into(),
     )
     .await

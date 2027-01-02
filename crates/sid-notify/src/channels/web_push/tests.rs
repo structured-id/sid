@@ -59,6 +59,7 @@ fn message() -> RenderedMessage {
         body_text: Some("Your profile was opened with its duress PIN".into()),
         priority: NotificationPriority::Critical,
         event_type: "sid.profile.alert.v1".into(),
+        opens: None,
     }
 }
 
@@ -232,7 +233,10 @@ async fn a_message_reaches_the_push_service_encrypted_to_the_subscription() {
         .deliver(&recipient(Some(subscription)), &message())
         .await
         .unwrap();
-    assert_eq!(receipt.message_id, "https://push.sid.example.com/m/1");
+    assert_eq!(
+        receipt.message_id.as_deref(),
+        Some("https://push.sid.example.com/m/1")
+    );
     assert_eq!(receipt.channel, "web_push");
 
     let got = received.recv().await.unwrap();
@@ -281,17 +285,17 @@ async fn a_message_reaches_the_push_service_encrypted_to_the_subscription() {
 }
 
 /// The push service's answers map onto the delivery outcomes: a gone
-/// subscription and a refused message are permanent, rate limiting is
-/// told, a server error is worth a retry.
+/// subscription is no recipient, which a refused message does not say of
+/// its subscription; rate limiting is told, a server error is worth a retry.
 /// Bug prevented: retrying a subscription the push service dropped, or
-/// giving up on one that was only busy.
+/// dropping one over a message it refused or while it was only busy.
 #[tokio::test]
 async fn the_push_services_answer_decides_the_outcome() {
     provider();
     let (config, _) = vapid();
     for (status, outcome) in [
-        (410, "rejected"),
-        (404, "rejected"),
+        (410, "gone"),
+        (404, "gone"),
         (413, "rejected"),
         (429, "rate limited"),
         (500, "failed"),
@@ -304,6 +308,7 @@ async fn the_push_services_answer_decides_the_outcome() {
             .await
             .unwrap_err();
         let got = match err {
+            DeliveryError::InvalidRecipient(_) => "gone",
             DeliveryError::Rejected(_) => "rejected",
             DeliveryError::RateLimited => "rate limited",
             DeliveryError::Failed(_) => "failed",
@@ -311,6 +316,37 @@ async fn the_push_services_answer_decides_the_outcome() {
         };
         assert_eq!(got, outcome, "{status}");
     }
+}
+
+/// The address a message opens reaches the browser beside what it shows,
+/// and the key a page subscribes with is the configured one.
+/// Bug prevented: an invitation shown with nothing to open, or its link in
+/// the text a lock screen shows.
+#[tokio::test]
+async fn a_message_carries_the_address_it_opens() {
+    provider();
+    let (config, _) = vapid();
+    let (endpoint, mut received) = push_service(201).await;
+    let (subscription, key, auth) = browser(&endpoint);
+    let channel = local_channel(config.clone());
+    assert_eq!(
+        channel.application_server_key(),
+        b64(&config.public_key).as_slice()
+    );
+    assert!(channel.check(&subscription).is_ok());
+    let opens = RenderedMessage {
+        opens: Some("https://sid.example.com/invite#c".into()),
+        ..message()
+    };
+    channel
+        .deliver(&recipient(Some(subscription)), &opens)
+        .await
+        .unwrap();
+    let got = received.recv().await.unwrap();
+    let plaintext = decrypt(&got.body, &key, &auth).unwrap();
+    let shown: serde_json::Value = serde_json::from_slice(&plaintext).unwrap();
+    assert_eq!(shown["url"], "https://sid.example.com/invite#c");
+    assert_eq!(shown["body"], "Your profile was opened with its duress PIN");
 }
 
 /// A recipient without a subscription is not reachable here; a malformed
@@ -441,22 +477,44 @@ async fn a_configured_channel_is_healthy() {
     assert!(health.healthy);
 }
 
-/// Only `201 Created` with the message's `Location` is a receipt (RFC 8030
-/// §5); a success naming no message, or a connection lost once the request
-/// was sent, leaves the outcome unknown. No local identifier stands in for
-/// the provider's.
+/// `201 Created` says the push service took the message (RFC 8030 §5), also
+/// when it breaks that section by naming no message: the receipt then has no
+/// id, and no local one stands in for it.
+/// Bug prevented: a message the service took sent again, or doubled by mail,
+/// because the answer lacked its address.
+#[tokio::test]
+async fn a_created_message_is_taken_with_or_without_its_name() {
+    provider();
+    let (config, _) = vapid();
+    for (answer, id) in [
+        (
+            Answer::Status(201),
+            Some("https://push.sid.example.com/m/1"),
+        ),
+        // A relative reference names the message too.
+        (Answer::Located(201, "/m/2"), Some("/m/2")),
+        (Answer::Bare(201), None),
+        (Answer::Located(201, ""), None),
+    ] {
+        let (endpoint, _received) = push_service_answering(answer).await;
+        let (subscription, _, _) = browser(&endpoint);
+        let receipt = local_channel(config.clone())
+            .deliver(&recipient(Some(subscription)), &message())
+            .await
+            .unwrap();
+        assert_eq!(receipt.message_id.as_deref(), id);
+    }
+}
+
+/// A success other than `201 Created`, or a connection lost once the request
+/// was sent, leaves the outcome unknown.
 /// Bug prevented: a message counted as accepted by the push service on an
 /// answer that does not say so, or a lost answer counted as never sent.
 #[tokio::test]
-async fn only_a_created_message_is_a_receipt() {
+async fn an_answer_that_takes_no_message_leaves_the_outcome_unknown() {
     provider();
     let (config, _) = vapid();
-    for answer in [
-        Answer::Bare(201),
-        Answer::Bare(200),
-        Answer::Status(202),
-        Answer::Drop,
-    ] {
+    for answer in [Answer::Bare(200), Answer::Status(202), Answer::Drop] {
         let (endpoint, mut received) = push_service_answering(answer).await;
         let (subscription, _, _) = browser(&endpoint);
         let err = local_channel(config.clone())
@@ -531,29 +589,6 @@ async fn a_network_reach_connects_to_the_installations_own_push_service() {
     drop(accepted);
     // The local listener speaks no TLS: the attempt fails, never as a receipt.
     assert!(sending.await.unwrap().is_err());
-}
-
-/// An empty `Location` names no created message; a relative reference does.
-/// Bug prevented: an empty string stored as the provider's message id.
-#[tokio::test]
-async fn an_empty_location_is_no_receipt() {
-    provider();
-    let (config, _) = vapid();
-    let (endpoint, _received) = push_service_answering(Answer::Located(201, "")).await;
-    let (subscription, _, _) = browser(&endpoint);
-    assert!(matches!(
-        local_channel(config.clone())
-            .deliver(&recipient(Some(subscription)), &message())
-            .await,
-        Err(DeliveryError::Ambiguous(_))
-    ));
-    let (endpoint, _received) = push_service_answering(Answer::Located(201, "/m/2")).await;
-    let (subscription, _, _) = browser(&endpoint);
-    let receipt = local_channel(config)
-        .deliver(&recipient(Some(subscription)), &message())
-        .await
-        .unwrap();
-    assert_eq!(receipt.message_id, "/m/2");
 }
 
 /// Diagnostics name neither the VAPID private key nor the subscription's

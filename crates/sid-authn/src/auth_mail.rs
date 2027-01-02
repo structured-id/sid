@@ -84,8 +84,8 @@ pub enum MailError {
 /// mail, with its own templates and transport.
 #[async_trait]
 pub trait AuthMailDelivery: Send + Sync {
-    /// Render `mail` and send it; the provider's message id.
-    async fn deliver(&self, mail: &OwedMail) -> Result<String, MailError>;
+    /// Render `mail` and send it; the provider's message id, if it gave one.
+    async fn deliver(&self, mail: &OwedMail) -> Result<Option<String>, MailError>;
 }
 
 /// Delays between attempts of an authentication mail, inside its secret's
@@ -182,7 +182,7 @@ pub fn minutes_left(expires_at: Timestamp) -> i64 {
 /// provider's answer is read by [`outcome_of`].
 pub async fn dispatch(delivery: &dyn AuthMailDelivery, mail: OwedMail) -> WorkOutcome {
     match delivery.deliver(&mail).await {
-        Ok(message_id) => WorkOutcome::Done(Some(message_id)),
+        Ok(message_id) => WorkOutcome::Done(message_id),
         Err(MailError::Unavailable(e)) => WorkOutcome::Retry(e),
         Err(e @ MailError::Render(_)) => WorkOutcome::Permanent(e.to_string()),
         Err(MailError::Delivery(e)) => outcome_of(e),

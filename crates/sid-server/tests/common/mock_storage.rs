@@ -30,6 +30,8 @@ pub struct MockStorageInner {
     native_credentials: HashMap<Vec<u8>, Uuid>,
     oauth2_clients: HashMap<String, OAuth2Client>,
     applications: HashMap<ApplicationId, Application>,
+    /// How many times every active application's pages were read.
+    pub application_pages_reads: usize,
     roles: HashMap<RoleId, Role>,
     role_assignments: Vec<RoleAssignment>,
     resources: HashMap<ResourceId, ProtectedResource>,
@@ -647,6 +649,7 @@ impl MockStorage {
                 name: client.client_name.clone(),
                 system: None,
                 operated_by_organization: false,
+                pages: None,
                 revision: 0,
                 created_at: client.created_at,
                 updated_at: client.created_at,
@@ -671,6 +674,7 @@ impl MockStorage {
                 name: "Account".into(),
                 system: Some(sid_core::models::SystemIntegration::Account),
                 operated_by_organization: false,
+                pages: None,
                 revision: 0,
                 created_at: client.created_at,
                 updated_at: client.created_at,
@@ -3310,18 +3314,18 @@ impl StorageBackend for MockStorage {
         }
         if let Some(ref gate) = registration.enrollment {
             let stored = inner.enrollment_policy.clone();
-            if let Some(code) = gate
+            let shown = gate
                 .admit(stored)
                 .map_err(sid_core::Error::RegistrationRestricted)?
-                .invite
-            {
-                let code = code.trim().to_uppercase();
-                let now = jiff::Timestamp::now();
+                .invite;
+            if let Some(shown) = shown {
                 let invite = inner.invites.iter_mut().find(|i| {
-                    i.code.to_uppercase() == code
-                        && i.active
-                        && (i.max_uses == 0 || i.use_count < i.max_uses)
-                        && i.expires_at.is_none_or(|at| at > now)
+                    (match shown {
+                        PresentedInvite::Code(code) => i.code.eq_ignore_ascii_case(code.trim()),
+                        PresentedInvite::ConfirmedMailbox(id)
+                        | PresentedInvite::ConfirmedHolder(id) => i.id == *id,
+                    }) && i.is_usable()
+                        && i.is_used_by(shown)
                 });
                 let Some(invite) = invite else {
                     return Err(sid_core::Error::RegistrationRestricted(
@@ -4708,6 +4712,23 @@ impl StorageBackend for MockStorage {
             .cloned())
     }
 
+    async fn active_application_pages(&self) -> SidResult<Vec<ApplicationPages>> {
+        self.inner.lock().unwrap().application_pages_reads += 1;
+        // Other requests come while a store answers.
+        tokio::task::yield_now().await;
+        let inner = self.inner.lock().unwrap();
+        let disabled = |id| {
+            let mut clients = inner.oauth2_clients.values();
+            clients.any(|c| c.application_id == id && !c.active)
+        };
+        Ok(inner
+            .applications
+            .values()
+            .filter(|a| !disabled(a.id))
+            .filter_map(|a| a.pages.clone())
+            .collect())
+    }
+
     async fn list_applications_by_project(
         &self,
         project_id: ProjectId,
@@ -4744,6 +4765,7 @@ impl StorageBackend for MockStorage {
         let stored = inner.applications.get_mut(&app.id).expect("checked above");
         stored.name = app.name.clone();
         stored.operated_by_organization = app.operated_by_organization;
+        stored.pages = app.pages.clone();
         stored.updated_at = app.updated_at;
         stored.revision += 1;
         Ok(true)
@@ -7572,6 +7594,83 @@ impl StorageBackend for MockStorage {
     ) -> SidResult<bool> {
         unimplemented!("instance transfer is tested against the real backends")
     }
+    async fn receive_invitation(
+        &self,
+        _: &sid_core::models::ReceivedInvitation,
+        _: MutationContext,
+    ) -> SidResult<bool> {
+        unimplemented!("received invitations are tested against the real backends")
+    }
+    async fn list_received_invitations(
+        &self,
+        _: ProfileId,
+        _: u64,
+        _: u64,
+    ) -> SidResult<
+        Vec<(
+            sid_core::models::ReceivedInvitation,
+            sid_core::models::Invite,
+        )>,
+    > {
+        // Nothing is ever received here.
+        Ok(Vec::new())
+    }
+    async fn dismiss_received_invitation(
+        &self,
+        _: ProfileId,
+        _: sid_core::models::InviteId,
+        _: MutationContext,
+    ) -> SidResult<bool> {
+        unimplemented!("received invitations are tested against the real backends")
+    }
+    async fn export_received_invitations(
+        &self,
+    ) -> SidResult<Vec<sid_core::models::ReceivedInvitation>> {
+        unimplemented!("instance transfer is tested against the real backends")
+    }
+    async fn purge_ended_received_invitations(&self) -> SidResult<u64> {
+        unimplemented!("received invitations are tested against the real backends")
+    }
+    async fn create_invite_with_payload(
+        &self,
+        _: &sid_core::models::Invite,
+        _: &sid_core::models::ApplicationPayload,
+        _: MutationContext,
+    ) -> SidResult<()> {
+        unimplemented!("accepted invitations are tested against the real backends")
+    }
+    async fn invitation_standing(
+        &self,
+        _: ProfileId,
+        _: sid_core::models::InviteId,
+    ) -> SidResult<sid_core::models::InvitationStanding> {
+        unimplemented!("accepted invitations are tested against the real backends")
+    }
+    async fn accepted_invitation(
+        &self,
+        _: ProfileId,
+        _: sid_core::models::InviteId,
+    ) -> SidResult<
+        Option<(
+            sid_core::models::AcceptedInvitation,
+            Option<sid_core::models::ApplicationPayload>,
+        )>,
+    > {
+        unimplemented!("accepted invitations are tested against the real backends")
+    }
+    async fn export_invitation_results(&self) -> SidResult<sid_core::models::InvitationResults> {
+        unimplemented!("instance transfer is tested against the real backends")
+    }
+    async fn import_accepted_invitation(
+        &self,
+        _: &sid_core::models::AcceptedInvitation,
+        _: MutationContext,
+    ) -> SidResult<bool> {
+        unimplemented!("instance transfer is tested against the real backends")
+    }
+    async fn purge_invitation_results(&self, _: jiff::Timestamp) -> SidResult<u64> {
+        unimplemented!("accepted invitations are tested against the real backends")
+    }
     async fn import_invite_redemption(
         &self,
         _: sid_core::models::InviteId,
@@ -7847,19 +7946,26 @@ impl StorageBackend for MockStorage {
     ) -> SidResult<Vec<sid_core::models::InviteRedemption>> {
         Ok(vec![])
     }
-    async fn try_use_invite(
-        &self,
-        _: sid_core::models::InviteId,
-        _: MutationContext,
-    ) -> SidResult<Option<sid_core::models::Invite>> {
-        Ok(None)
-    }
+
     async fn revoke_invite(
         &self,
         _: sid_core::models::InviteId,
         _: MutationContext,
     ) -> SidResult<()> {
         Ok(())
+    }
+    async fn keep_invite_receiver(
+        &self,
+        id: sid_core::models::InviteId,
+        receiver: sid_core::models::InviteReceiver,
+        _: MutationContext,
+    ) -> SidResult<Option<sid_core::models::InviteReceiver>> {
+        let mut inner = self.inner.lock().unwrap();
+        Ok(inner
+            .invites
+            .iter_mut()
+            .find(|i| i.id == id)
+            .map(|invite| *invite.receiver.get_or_insert(receiver)))
     }
     async fn get_registration_source(
         &self,
@@ -7898,9 +8004,31 @@ impl StorageBackend for MockStorage {
     async fn save_notification_preferences(
         &self,
         _: &sid_core::models::notification::NotificationPreferences,
+        _: Option<&sid_core::models::notification::NotificationPreferences>,
         _: MutationContext,
-    ) -> SidResult<()> {
-        Ok(())
+    ) -> SidResult<bool> {
+        unimplemented!("preferences are exercised by the storage conformance suite")
+    }
+    async fn set_push_subscription(
+        &self,
+        _: &sid_core::models::PushSubscription,
+        _: MutationContext,
+    ) -> SidResult<bool> {
+        unimplemented!("push subscriptions are exercised by the storage conformance suite")
+    }
+    async fn list_push_subscriptions(
+        &self,
+        _: sid_core::models::ProfileId,
+    ) -> SidResult<Vec<sid_core::models::PushSubscription>> {
+        unimplemented!("push subscriptions are exercised by the storage conformance suite")
+    }
+    async fn remove_push_subscription(
+        &self,
+        _: sid_core::models::ProfileId,
+        _: sid_core::models::PushEndpointDigest,
+        _: MutationContext,
+    ) -> SidResult<bool> {
+        unimplemented!("push subscriptions are exercised by the storage conformance suite")
     }
     async fn count_orphaned_sessions(&self) -> SidResult<u64> {
         Ok(0)

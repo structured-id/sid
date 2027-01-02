@@ -79,4 +79,22 @@ async fn only_a_client_credential_is_an_own_token() {
             "{kind:?}: {refused:?}"
         );
     }
+
+    // And only what a user's sign-in gave an application is a delegated one.
+    let delegated = token(&issuers, &issuer, Some(IssuedCredential::Delegated)).await;
+    verifier.verify_delegated(&delegated).await.unwrap();
+    for kind in [
+        None,
+        Some(IssuedCredential::Client),
+        Some(IssuedCredential::AccountApi),
+    ] {
+        let other = token(&issuers, &issuer, kind).await;
+        assert!(
+            matches!(
+                verifier.verify_delegated(&other).await,
+                Err(OwnTokenError::Unauthenticated)
+            ),
+            "{kind:?}"
+        );
+    }
 }

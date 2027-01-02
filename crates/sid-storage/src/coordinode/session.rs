@@ -47,7 +47,8 @@ const SESSION: &str = "s.id AS id, s.profile_id AS profile_id, s.client_id AS cl
     s.last_activity_at AS last_activity_at, s.browser_secret_hash AS browser_secret_hash,
     s.browser_csrf AS browser_csrf, s.authenticated_by AS authenticated_by,
     s.issuer_id AS issuer_id, s.issued_sub AS issued_sub,
-    s.external_sign_in AS external_sign_in, s.own_use AS own_use";
+    s.external_sign_in AS external_sign_in, s.own_use AS own_use,
+    s.invitation AS invitation";
 
 const TOKEN: &str = "t.id AS id, t.token_hash AS token_hash, t.session_id AS session_id,
     t.profile_id AS profile_id, t.client_id AS client_id, t.scopes AS scopes,
@@ -64,7 +65,8 @@ const CODE: &str = "a.code_hash AS code_hash, a.profile_id AS profile_id,
     a.created_at AS created_at, a.used AS used, a.session_id AS session_id,
     a.presentation AS presentation, a.issuer_site_certificate AS issuer_site_certificate,
     a.issuer_site_chain AS issuer_site_chain, a.external_sign_in AS external_sign_in,
-    a.own_use AS own_use";
+    a.own_use AS own_use, a.invitation_confirmation AS invitation_confirmation,
+    a.invitation AS invitation";
 
 const GENERATION: &str = "g.id AS id, g.session_id AS session_id, g.key_jkt AS key_jkt,
     g.expires_at AS expires_at, g.created_at AS created_at, g.exchange AS exchange,
@@ -277,6 +279,7 @@ pub(super) fn session(row: &Row) -> SidResult<Session> {
         issued: issued(row)?,
         external_sign_in: external_sign_in(row)?,
         own_use: own_use(row)?,
+        invitation: get_opt_id(row, "invitation")?,
     })
 }
 
@@ -383,7 +386,11 @@ pub(super) fn insert(tx: &Statements<'_>, session: &Session) -> SidResult<()> {
             "external_sign_in",
             external_sign_in_value(session.external_sign_in),
         )
-        .with("own_use", own_use_value(session.own_use));
+        .with("own_use", own_use_value(session.own_use))
+        .with(
+            "invitation",
+            opt_uuid(session.invitation.as_ref().map(|i| i.as_uuid())),
+        );
     tx.run(
         "CREATE (s:SidSession {id: $id, profile_id: $profile_id, client_id: $client_id,
             user_agent_fingerprint: $user_agent_fingerprint, device_id: $device_id, ip: $ip, user_agent: $user_agent, scopes: $scopes,
@@ -395,7 +402,8 @@ pub(super) fn insert(tx: &Statements<'_>, session: &Session) -> SidResult<()> {
             last_activity_at: $last_activity_at, browser_secret_hash: $browser_secret_hash,
             browser_csrf: $browser_csrf, authenticated_by: $authenticated_by,
             issuer_id: $issuer_id, issued_sub: $issued_sub,
-            external_sign_in: $external_sign_in, own_use: $own_use})",
+            external_sign_in: $external_sign_in, own_use: $own_use,
+            invitation: $invitation})",
         elevation_params(params, session.elevation),
     )?;
     Ok(())
@@ -478,7 +486,8 @@ fn end_with_dependents(tx: &Statements<'_>, id: SessionId) -> SidResult<Vec<Sess
     Ok(ended)
 }
 
-/// Add to `work` what each of `ended` owes. A relying party's logout is
+/// Drop the push subscriptions `ended` set, when `end` ends them, and add to
+/// `work` what each of `ended` owes. A relying party's logout is
 /// tried as often as its client is set to when the session ends: each
 /// distinct client of the sessions owing a logout is read once in `tx`, and
 /// nothing is read when none owes one. A failed read fails the end; it is
@@ -489,6 +498,7 @@ fn owe_ends(
     ended: &[Session],
     work: &mut Vec<sid_core::models::NewWork>,
 ) -> SidResult<()> {
+    super::push_subscription::drop_of_ended(tx, end, ended)?;
     let mut clients: Vec<&str> = ended
         .iter()
         .filter(|session| session.issued.is_some())
@@ -528,6 +538,7 @@ pub(super) fn end_profile_sessions(
     for ended in &sessions {
         drop_session(tx, ended)?;
     }
+    super::push_subscription::drop_of_profile(tx, end, profile)?;
     owe_ends(tx, end, &sessions, &mut ctx.work)?;
     Ok(sessions)
 }
@@ -919,12 +930,16 @@ fn code(row: &Row) -> SidResult<AuthorizationCode> {
         session_id: get_opt_id(row, "session_id")?,
         presentation: get_opt_bytes(row, "presentation")?,
         own_use: own_use(row)?,
+        invitation: get_opt_id(row, "invitation")?,
         issuer_site: get_opt_bytes(row, "issuer_site_certificate")?
             .map(|certificate| {
                 let chain = get_opt_bytes(row, "issuer_site_chain")?.unwrap_or_default();
                 sid_core::models::SiteEnrollment::from_stored(certificate, &chain)
                     .ok_or_else(|| SidError::Storage("issuer_site: malformed".into()))
             })
+            .transpose()?,
+        invitation_confirmation: get_opt_bytes(row, "invitation_confirmation")?
+            .map(|stored| sid_core::models::InvitationConfirmation::from_stored(&stored))
             .transpose()?,
     })
 }
@@ -1752,6 +1767,9 @@ impl CoordinodeBackend {
             )?;
             insert(tx, &session)?;
             insert_token(tx, &refresh_token)?;
+            if let Some(invite) = session.invitation {
+                super::accepted_invitation::accept(tx, session.profile_id, invite)?;
+            }
             finalize(tx, &format!("session:{}", session.id), ctx.clone())?;
             Ok(Decision::Commit(AuthCodeRedemption::Redeemed))
         })
@@ -2027,10 +2045,23 @@ fn insert_code(tx: &Statements<'_>, code: &AuthorizationCode) -> SidResult<()> {
             elevation_until: $elevation_until, presentation: $presentation,
             issuer_site_certificate: $issuer_site_certificate,
             issuer_site_chain: $issuer_site_chain, external_sign_in: $external_sign_in,
-            own_use: $own_use})",
+            own_use: $own_use, invitation_confirmation: $invitation_confirmation,
+            invitation: $invitation})",
         grant_authentication_params(
             Params::default()
                 .with("own_use", own_use_value(code.own_use))
+                .with(
+                    "invitation",
+                    opt_uuid(code.invitation.as_ref().map(|i| i.as_uuid())),
+                )
+                .with(
+                    "invitation_confirmation",
+                    code.invitation_confirmation
+                        .as_ref()
+                        .map(|c| c.stored())
+                        .transpose()?
+                        .map_or(Value::Null, Value::Binary),
+                )
                 .with(
                     "presentation",
                     code.presentation.clone().map_or(Value::Null, Value::Binary),

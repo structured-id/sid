@@ -49,6 +49,7 @@ impl MockStorage {
                 name: "app".into(),
                 system: None,
                 operated_by_organization: false,
+                pages: None,
                 revision: 0,
                 created_at: now,
                 updated_at: now,
@@ -1564,6 +1565,9 @@ impl sid_plugin::StorageBackend for MockStorage {
     ) -> Result<Option<sid_core::models::Application>> {
         unimplemented!()
     }
+    async fn active_application_pages(&self) -> Result<Vec<sid_core::models::ApplicationPages>> {
+        unimplemented!()
+    }
     async fn list_applications_by_project(
         &self,
         _: ProjectId,
@@ -2875,6 +2879,82 @@ impl sid_plugin::StorageBackend for MockStorage {
     ) -> Result<bool> {
         unimplemented!()
     }
+    async fn receive_invitation(
+        &self,
+        _: &sid_core::models::ReceivedInvitation,
+        _: MutationContext,
+    ) -> Result<bool> {
+        unimplemented!()
+    }
+    async fn list_received_invitations(
+        &self,
+        _: ProfileId,
+        _: u64,
+        _: u64,
+    ) -> Result<
+        Vec<(
+            sid_core::models::ReceivedInvitation,
+            sid_core::models::Invite,
+        )>,
+    > {
+        unimplemented!()
+    }
+    async fn dismiss_received_invitation(
+        &self,
+        _: ProfileId,
+        _: sid_core::models::InviteId,
+        _: MutationContext,
+    ) -> Result<bool> {
+        unimplemented!()
+    }
+    async fn export_received_invitations(
+        &self,
+    ) -> Result<Vec<sid_core::models::ReceivedInvitation>> {
+        unimplemented!()
+    }
+    async fn purge_ended_received_invitations(&self) -> Result<u64> {
+        unimplemented!()
+    }
+    async fn create_invite_with_payload(
+        &self,
+        _: &sid_core::models::Invite,
+        _: &sid_core::models::ApplicationPayload,
+        _: MutationContext,
+    ) -> Result<()> {
+        unimplemented!()
+    }
+    async fn invitation_standing(
+        &self,
+        _: ProfileId,
+        _: sid_core::models::InviteId,
+    ) -> Result<sid_core::models::InvitationStanding> {
+        unimplemented!()
+    }
+    async fn accepted_invitation(
+        &self,
+        _: ProfileId,
+        _: sid_core::models::InviteId,
+    ) -> Result<
+        Option<(
+            sid_core::models::AcceptedInvitation,
+            Option<sid_core::models::ApplicationPayload>,
+        )>,
+    > {
+        unimplemented!()
+    }
+    async fn export_invitation_results(&self) -> Result<sid_core::models::InvitationResults> {
+        unimplemented!()
+    }
+    async fn import_accepted_invitation(
+        &self,
+        _: &sid_core::models::AcceptedInvitation,
+        _: MutationContext,
+    ) -> Result<bool> {
+        unimplemented!()
+    }
+    async fn purge_invitation_results(&self, _: jiff::Timestamp) -> Result<u64> {
+        unimplemented!()
+    }
     async fn import_invite_redemption(
         &self,
         _: sid_core::models::InviteId,
@@ -3092,15 +3172,17 @@ impl sid_plugin::StorageBackend for MockStorage {
     ) -> Result<Vec<sid_core::models::InviteRedemption>> {
         Ok(vec![])
     }
-    async fn try_use_invite(
-        &self,
-        _: sid_core::models::InviteId,
-        _: MutationContext,
-    ) -> Result<Option<sid_core::models::Invite>> {
-        Ok(None)
-    }
+
     async fn revoke_invite(&self, _: sid_core::models::InviteId, _: MutationContext) -> Result<()> {
         Ok(())
+    }
+    async fn keep_invite_receiver(
+        &self,
+        _: sid_core::models::InviteId,
+        _: sid_core::models::InviteReceiver,
+        _: MutationContext,
+    ) -> Result<Option<sid_core::models::InviteReceiver>> {
+        Ok(None)
     }
 
     // ── Registration source operations ──
@@ -3128,9 +3210,31 @@ impl sid_plugin::StorageBackend for MockStorage {
     async fn save_notification_preferences(
         &self,
         _: &sid_core::models::notification::NotificationPreferences,
+        _: Option<&sid_core::models::notification::NotificationPreferences>,
         _: MutationContext,
-    ) -> Result<()> {
-        Ok(())
+    ) -> Result<bool> {
+        unimplemented!("preferences are exercised by the storage conformance suite")
+    }
+    async fn set_push_subscription(
+        &self,
+        _: &sid_core::models::PushSubscription,
+        _: MutationContext,
+    ) -> Result<bool> {
+        unimplemented!("push subscriptions are exercised by the storage conformance suite")
+    }
+    async fn list_push_subscriptions(
+        &self,
+        _: ProfileId,
+    ) -> Result<Vec<sid_core::models::PushSubscription>> {
+        unimplemented!("push subscriptions are exercised by the storage conformance suite")
+    }
+    async fn remove_push_subscription(
+        &self,
+        _: ProfileId,
+        _: sid_core::models::PushEndpointDigest,
+        _: MutationContext,
+    ) -> Result<bool> {
+        unimplemented!("push subscriptions are exercised by the storage conformance suite")
     }
     async fn count_orphaned_sessions(&self) -> Result<u64> {
         Ok(0)

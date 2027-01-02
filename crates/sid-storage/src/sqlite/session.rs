@@ -74,6 +74,7 @@ pub(super) fn row_to_session(row: &sqlx::sqlite::SqliteRow) -> SidResult<Session
         issued: issued_col(row)?,
         external_sign_in: external_sign_in_col(row)?,
         own_use: own_use_col(row)?,
+        invitation: col(row, "invitation")?,
     })
 }
 
@@ -125,8 +126,8 @@ where
             user_agent, scopes, assurance_level, elevation_level, elevation_until, is_provisional,
             passkey_prompt, authenticated_at, amr, policy_grace, grace_deadline, created_at,
             expires_at, last_activity_at, browser_secret_hash, browser_csrf, authenticated_by,
-            issuer_id, issued_sub, external_sign_in, device_id, own_use)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            issuer_id, issued_sub, external_sign_in, device_id, own_use, invitation)
+         VALUES (?, ?, ?,?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(session.id)
     .bind(session.profile_id)
@@ -156,13 +157,15 @@ where
     // A removed device fails its foreign key: the session is refused.
     .bind(session.device)
     .bind(session.own_use.map(|own| own.stored()))
+    .bind(session.invitation)
     .execute(executor)
     .await
     .map_err(|e| insert_error("session", e))?;
     Ok(())
 }
 
-/// Add to `work` what each of `ended` owes. A relying party's logout is
+/// Drop the push subscriptions `ended` set, when `end` ends them, and add to
+/// `work` what each of `ended` owes. A relying party's logout is
 /// tried as often as its client is set to when the session ends: the
 /// distinct clients of the sessions owing a logout are read once on `conn`,
 /// the transaction ending them, and nothing is read when none owes one. A
@@ -173,6 +176,7 @@ pub(super) async fn owe_ends(
     ended: &[Session],
     work: &mut Vec<sid_core::models::NewWork>,
 ) -> SidResult<()> {
+    super::push_subscription::drop_of_ended(conn, end, ended).await?;
     let mut clients: Vec<&str> = ended
         .iter()
         .filter(|session| session.issued.is_some())

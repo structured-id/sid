@@ -308,6 +308,7 @@ impl FederatedEntryServiceImpl {
                 &step.connection,
                 &returned,
                 returned.requested.use_scope,
+                self.auth.registration_enabled().await,
                 std::time::SystemTime::now(),
             )
             .await
@@ -341,6 +342,7 @@ impl FederatedEntryServiceImpl {
                                 disclosure: None,
                                 declined: Vec::new(),
                                 held_from: None,
+                                invitation: None,
                             },
                             true,
                         )),
@@ -382,6 +384,7 @@ impl FederatedEntryServiceImpl {
                 disclosure: resolved.disclosure.as_ref(),
                 repeat_only,
                 held_from: resolved.held_from.as_ref(),
+                invitation: resolved.invitation,
             };
             let status = match self
                 .auth
@@ -812,6 +815,9 @@ impl FederatedEntryService for FederatedEntryServiceImpl {
         // authorization would refuse is not brought back. A page of the host
         // asks for nothing upfront: a return short of the organization's
         // requirements starts one further entry asking for them.
+        // A reference the browser named: one that cannot be an invitation is
+        // none, and the sign-in is the same without it.
+        let invitation = super::convert::wire_id(message.invitation.as_ref(), "invitation").ok();
         let request = match &continuation {
             Continuation::Authorization { url, .. } => {
                 match self.auth.sign_in_requirements(url.as_str()).await {
@@ -820,6 +826,9 @@ impl FederatedEntryService for FederatedEntryServiceImpl {
                         max_age: required.max_age,
                         claims: required.claims,
                         use_scope: required.use_scope,
+                        // Without one of its own, the page entered for the
+                        // one the application named in its request.
+                        invitation: invitation.or(required.invitation),
                     },
                     Err(status) => {
                         warn!(error = %status, "the continued authorization is not waiting");
@@ -827,7 +836,10 @@ impl FederatedEntryService for FederatedEntryServiceImpl {
                     }
                 }
             }
-            Continuation::Host(_) => EntryRequest::default(),
+            Continuation::Host(_) => EntryRequest {
+                invitation,
+                ..EntryRequest::default()
+            },
         };
         // A live session here of an admitted outside identity whose held
         // answer comes from a source this connection leads to: the entry

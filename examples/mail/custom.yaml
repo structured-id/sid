@@ -1,0 +1,20 @@
+# Mail through any SMTP server. Used together with
+# docker-compose.embedded.yml, beside which mail-password.txt is read.
+services:
+  sid:
+    environment:
+      SID_SMTP_PROVIDER: custom
+      SID_SMTP_AUTH: password
+      SID_SMTP_HOST: smtp.example.com
+      SID_SMTP_PORT: 587
+      SID_SMTP_ENCRYPTION: starttls
+      SID_SMTP_USERNAME: mailer
+      SID_SMTP_PASSWORD_FILE: /run/secrets/mail-password
+      SID_SMTP_FROM_ADDRESS: noreply@example.com
+      SID_SMTP_FROM_NAME: Example App
+    secrets:
+      - mail-password
+
+secrets:
+  mail-password:
+    file: ./mail-password.txt

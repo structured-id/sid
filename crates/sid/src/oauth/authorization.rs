@@ -22,8 +22,8 @@ use sid_core::models::own_use::{OwnUse, RequiredClaimMissing};
 use sid_core::models::session::AuthLevel;
 use sid_core::models::{
     AuditEntry, AuthorizationOperation, AuthorizationOperationId, AuthorizationStatus, ClaimLevel,
-    ClaimRequest, CompletionOutcome, MutationContext, OAuth2Client, OidcIssuer, OrgId, ProfileId,
-    Session, SessionId, SiteId,
+    ClaimRequest, CompletionOutcome, InviteId, MutationContext, OAuth2Client, OidcIssuer, OrgId,
+    ProfileId, RequestedInvitation, Session, SessionId, SiteId,
 };
 use sid_proto::sid::v1::{
     OAuth2AuthorizeRequest, OAuth2AuthorizeResponse, SignInContext, SignInEntry,
@@ -31,6 +31,8 @@ use sid_proto::sid::v1::{
 };
 use tracing::info;
 
+use super::accepted_invitation::{InviteForSession, NamedInvite};
+use super::invitation_link::InvitationLink;
 use super::{OAuth, OAuthError};
 use crate::sign_in::SignIn;
 
@@ -143,6 +145,9 @@ fn operation_request(
         // A site's signed request was verified when the operation began; its
         // continuation decides on the operation's kept claim requests.
         claims: None,
+        // So was the invite it names, which the operation keeps.
+        invite: None,
+        invitation: None,
     }
 }
 
@@ -209,6 +214,12 @@ pub struct PendingAuthorization {
     /// The `claims` request parameter as sent (OpenID Connect Core 1.0
     /// §5.5): its continuation carries exactly this one.
     claims: Option<String>,
+    /// The invite named by its code or by its notice's reference, as sent.
+    invite: Option<String>,
+    invitation: Option<String>,
+    /// The user was sent to sign in for that invite: the sign-in goes on
+    /// without it when their authority did not confirm it.
+    invite_entered: bool,
 }
 
 impl PendingAuthorization {
@@ -232,7 +243,38 @@ impl PendingAuthorization {
             account_offered: false,
             sign_in: requested_sign_in(request.sign_in),
             claims: request.claims,
+            invite: request.invite,
+            invitation: request.invitation,
+            invite_entered: false,
         }
+    }
+
+    /// The invite this request names.
+    pub(super) fn named_invite(&self) -> Option<NamedInvite> {
+        NamedInvite::from_parameters(self.invite.as_deref(), self.invitation.as_deref())
+    }
+
+    /// The resources this request names, as sent.
+    pub(super) fn resources(&self) -> &[String] {
+        &self.resource
+    }
+
+    /// Whether this request of `client`, for `target` at `issuer`, reads an
+    /// accepted invite: the scopes its validation will grant name that read.
+    pub(super) fn reads_acceptance(
+        &self,
+        issuer: &OidcIssuer,
+        client: &OAuth2Client,
+        target: &Target,
+    ) -> bool {
+        let requested: Vec<String> = self
+            .scope
+            .as_deref()
+            .unwrap_or_default()
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect();
+        OAuth::reads_acceptance(issuer, target, &client.filter_scopes(&requested))
     }
 
     /// The sign-in the user chose for this request.
@@ -280,6 +322,7 @@ impl PendingAuthorization {
             },
             claims: Vec::new(),
             use_scope: None,
+            invitation: None,
         }
     }
 
@@ -302,6 +345,8 @@ impl PendingAuthorization {
             request_uri: None,
             sign_in: wire_sign_in(self.sign_in),
             claims: self.claims.clone(),
+            invite: self.invite.clone(),
+            invitation: self.invitation.clone(),
         }
     }
 }
@@ -366,7 +411,7 @@ pub fn site_disclosure_request(
 
 /// The admission `client` was registered on as a federation site; none for
 /// any other client or one whose admission cannot be read.
-fn site_admission(client: &OAuth2Client) -> Option<sid_fed::admission::Admission> {
+pub(super) fn site_admission(client: &OAuth2Client) -> Option<sid_fed::admission::Admission> {
     sid_fed::admission::Admission::registered(client.participant_admission.as_deref()?)
 }
 
@@ -416,6 +461,16 @@ pub struct SignInRequirements {
     /// tokens will be for, as a digest kept at this installation only. A
     /// holder's decisions are kept for this use alone.
     pub use_scope: Option<[u8; 32]>,
+    /// The invite of this installation the request names, where the user's
+    /// own authority answers whether it is theirs.
+    pub invitation: Option<InviteId>,
+}
+
+/// What an operation keeps of the site's request it verified.
+struct KeptSiteRequest<'a> {
+    claims: &'a [ClaimRequest],
+    held_disclosure: Option<[u8; 32]>,
+    invitation: Option<RequestedInvitation>,
 }
 
 /// A request admitted for a session: the policy fence its code commits
@@ -432,6 +487,14 @@ struct Admitted {
     /// The condition naming the answer the site already holds, as that
     /// signed request offered it; none when it offered none.
     held_disclosure: Option<[u8; 32]>,
+    /// The invitation that signed request named, to be confirmed to the site
+    /// unless the holder declines it; none when it named none, or none
+    /// delivered to this account.
+    requested_invitation: Option<RequestedInvitation>,
+    /// The invite of this installation the user accepts for the client's
+    /// application, unless they decline it; none when the request named
+    /// none, or none of theirs.
+    accepts: Option<InviteId>,
     /// The last second that signed request speaks for, as the site signed
     /// it; none for any other client and for a continued operation, whose
     /// expiry already ends with it.
@@ -442,6 +505,11 @@ struct Admitted {
 }
 
 impl Admitted {
+    /// Whether the granted token reads an accepted invite at `issuer`.
+    fn reads_acceptance(&self, issuer: &OidcIssuer) -> bool {
+        OAuth::reads_acceptance(issuer, &self.target, &self.validated.scopes)
+    }
+
     /// The claims this request asks of the holder: the site's signed request
     /// for a federation site's client, else the client's registered ones.
     fn requested<'a>(&'a self, client: &'a OAuth2Client) -> &'a [ClaimRequest] {
@@ -495,10 +563,9 @@ impl Admitted {
 /// Whether this source can present `request`: a value from the approved
 /// snapshot always; a verification, or a value asked with its verification,
 /// only where `verifiable`, the issuer's own Profiles' evidence owner, signs
-/// the source's statement of the confirmation (`arch/identity/
-/// pairwise-binding.md` §channel-field-attestation). That owner refuses the
-/// approval or the presentation when it holds no such confirmation; nothing
-/// here claims one.
+/// the source's statement of the confirmation. That owner refuses the approval
+/// or the presentation when it holds no such confirmation; nothing here claims
+/// one.
 pub(super) fn provable(request: &ClaimRequest, verifiable: bool) -> bool {
     verifiable
         || (request.claim_type == sid_core::models::consent::ClaimType::Data
@@ -684,7 +751,43 @@ impl OAuth {
         consent_asked: bool,
     ) -> Result<Authorized, AuthorizationError> {
         let acr_values = request.acr_values.clone();
-        let admitted = self.admit(client, issuer, session, request, None).await?;
+        let no_page = Prompt::parse(request.prompt.as_deref())?.none();
+        let named = NamedInvite::of(&request);
+        let mut admitted = self.admit(client, issuer, session, request, None).await?;
+        let mut link_owed = false;
+        if let Some(named) = named
+            && admitted.reads_acceptance(issuer)
+        {
+            let found = self
+                .named_invite(
+                    (client, issuer),
+                    session,
+                    admitted.target.resource_id(),
+                    named,
+                )
+                .await?;
+            if let InviteForSession::Theirs { id, link } = found {
+                let owed = matches!(link, InvitationLink::Owed(_));
+                // Not asked where no page may be shown: an error there would
+                // tell the application of the question.
+                if !(owed && no_page) {
+                    admitted.accepts = Some(id);
+                    link_owed = owed;
+                }
+            }
+        }
+        if let Some(requested) = admitted.requested_invitation {
+            let link = self
+                .invitation_link((client, issuer), session.profile_id, &requested)
+                .await;
+            link_owed = matches!(link, InvitationLink::Owed(_));
+            // Not asked where no page may be shown: an error there would tell
+            // the site of the question. The entry goes on as an ordinary one.
+            if link == InvitationLink::NotDelivered || link_owed && no_page {
+                admitted.requested_invitation = None;
+                link_owed = false;
+            }
+        }
         // `prompt=consent` asks for the holder's decision, which the
         // organization's own use does not replace.
         let own = if consent_asked {
@@ -700,11 +803,11 @@ impl OAuth {
                     .await?
             }
         };
-        if consent_asked || standing.claims_owed || standing.client_owed {
+        if consent_asked || standing.claims_owed || standing.client_owed || link_owed {
             // Where the recipient's approved disclosure answers the request,
-            // only the client's admission is asked: no claim is reviewed and
-            // that disclosure stays as it is. `prompt=consent` asks for the
-            // whole decision again.
+            // only the client's admission or the invitation is asked: no
+            // claim is reviewed and that disclosure stays as it is.
+            // `prompt=consent` asks for the whole decision again.
             let claim_requests = if consent_asked || standing.claims_owed {
                 admitted.review_requests(client, super::consent::held_grants(held.as_ref()))
             } else {
@@ -808,6 +911,8 @@ impl OAuth {
             claim_requests,
             site_request: admitted.site_request.clone(),
             held_disclosure: admitted.held_disclosure,
+            requested_invitation: admitted.requested_invitation,
+            invitation: admitted.accepts,
             session_id: session.id,
             profile_id: session.profile_id,
             status,
@@ -1056,7 +1161,7 @@ impl OAuth {
     /// `request` admitted for `session`: the client's and the request's
     /// assurance judged against the session, the request validated and its
     /// target resolved. `kept` is the site's request an operation already
-    /// verified when its review began, with the condition it offered: its
+    /// verified when its review began, with what else it named: its
     /// continuation decides on exactly that one, while the site's admission
     /// is judged again with the client.
     async fn admit(
@@ -1065,7 +1170,7 @@ impl OAuth {
         issuer: &OidcIssuer,
         session: &Session,
         request: OAuth2AuthorizeRequest,
-        kept: Option<(&[ClaimRequest], Option<[u8; 32]>)>,
+        kept: Option<KeptSiteRequest<'_>>,
     ) -> Result<Admitted, AuthorizationError> {
         let profile_id = session.profile_id;
         // Every authorization is judged, over an existing session too: the
@@ -1118,10 +1223,13 @@ impl OAuth {
         // request: verified now, or as its operation verified it before the
         // review. Whether the holder meets what it requires is decided once
         // the holder decided, before any Binding exists (see `issue`).
-        let (site_request, held_disclosure, site_not_after) = match kept {
-            Some((kept, held)) if client.participant_admission.is_some() => {
-                (Some(kept.to_vec()), held, None)
-            }
+        let (site_request, held_disclosure, requested_invitation, site_not_after) = match kept {
+            Some(kept) if client.participant_admission.is_some() => (
+                Some(kept.claims.to_vec()),
+                kept.held_disclosure,
+                kept.invitation,
+                None,
+            ),
             _ => match site_disclosure_request(
                 issuer,
                 client,
@@ -1131,9 +1239,13 @@ impl OAuth {
                 Some(signed) => (
                     Some(signed.claims.iter().map(ClaimRequest::from).collect()),
                     signed.held_disclosure,
+                    signed.invitation.map(|invitation| RequestedInvitation {
+                        invitation,
+                        request: signed.digest(),
+                    }),
                     Some(signed.not_after),
                 ),
-                None => (None, None, None),
+                None => (None, None, None, None),
             },
         };
         // A verification is presented only as the source's signed statement:
@@ -1163,6 +1275,8 @@ impl OAuth {
             target,
             site_request,
             held_disclosure,
+            requested_invitation,
+            accepts: None,
             site_not_after,
             verifiable,
         })
@@ -1195,6 +1309,8 @@ impl OAuth {
             fence,
             validated,
             target,
+            requested_invitation,
+            accepts,
             ..
         } = admitted;
         let (raw_code, mut auth_code) = self
@@ -1210,6 +1326,8 @@ impl OAuth {
                 AuthorizationError::Internal
             })?;
         auth_code.own_use = standing.own_use;
+        // Accepted once the client redeems the code, not by its issue.
+        auth_code.invitation = accepts;
         // Made now, while the session that authorizes the code stands, and
         // kept with the code: its redemption carries it and nothing else
         // does.
@@ -1232,6 +1350,13 @@ impl OAuth {
                 tracing::warn!(error = %e, "the site's enrollment is not read");
                 None
             });
+            if let Some(requested) = &requested_invitation {
+                // Boxed: few entries name an invitation, and every
+                // authorization would carry the state of confirming one.
+                auth_code.invitation_confirmation =
+                    Box::pin(self.invitation_confirmation((client, issuer), profile_id, requested))
+                        .await;
+            }
         }
         let mut ctx = MutationContext::from(AuditEntry::user(
             profile_id.to_string(),
@@ -1464,9 +1589,15 @@ impl OAuth {
                     ) => (presented.as_slice(), attested.as_slice()),
                     _ => (&[][..], &[][..]),
                 };
+                // As decided: an invitation declined, or never asked while it
+                // was owed, is neither confirmed nor accepted.
+                let invited = operation
+                    .decision
+                    .as_ref()
+                    .is_some_and(|decided| decided.confirms_invitation());
                 // A site's request continues as its operation verified and
                 // reviewed it.
-                let admitted = self
+                let mut admitted = self
                     .admit(
                         &client,
                         &issuer,
@@ -1475,9 +1606,14 @@ impl OAuth {
                         operation
                             .site_request
                             .as_deref()
-                            .map(|kept| (kept, operation.held_disclosure)),
+                            .map(|claims| KeptSiteRequest {
+                                claims,
+                                held_disclosure: operation.held_disclosure,
+                                invitation: operation.requested_invitation.filter(|_| invited),
+                            }),
                     )
                     .await?;
+                admitted.accepts = operation.invitation.filter(|_| invited);
                 // The fields the holder reviewed are released as decided. A
                 // page that showed none leaves them to the organization's own
                 // use where the application is one it operates.
@@ -1660,6 +1796,14 @@ impl Authorizations {
         let selection_owed = prompt.select_account() && !pending.account_offered;
         match session {
             Some(session) if !selection_owed => {
+                if !prompt.none()
+                    && !pending.invite_entered
+                    && oauth
+                        .invite_entry_owed((&client, &issuer), &session, &pending)
+                        .await?
+                {
+                    return self.sign_in_first(prompt, pending).await;
+                }
                 match oauth
                     .authorize_with(&client, &issuer, &session, request, prompt.consent())
                     .await
@@ -1712,6 +1856,8 @@ impl Authorizations {
         // does not ask for it again. Consent is never decided there: it is
         // the consent page's recorded decision.
         pending.account_offered |= prompt.select_account();
+        // An entry of this sign-in asks for the invite the request names.
+        pending.invite_entered = true;
         Ok(BrowserAuthorization::SignIn {
             reference: self.keep(&pending).await?,
         })
@@ -1794,16 +1940,18 @@ impl Authorizations {
         let federation_button = Some(client.show_federation_button);
         let context = SignInContext {
             issuer: issuer.canonical_url.clone(),
-            client_name: client.client_name,
+            client_name: client.client_name.clone(),
             step_up,
             admitted_branches: Vec::new(),
             // The page's pending sign-in is the page server's to name: it
             // holds the cookie this read does not see.
             pending_sign_in: None,
+            registration_url: None,
         };
         Ok(ReadContext {
             context,
             issuer,
+            client: Some(client),
             federation_button,
         })
     }
@@ -1824,12 +1972,19 @@ impl Authorizations {
             .select_target(&issuer, &client, &kept.resource)
             .await?;
         let use_scope = super::own_application::use_of(&client.client_id, target.resource_id());
+        let invitation = match kept.named_invite() {
+            Some(named) if kept.reads_acceptance(&issuer, &client, &target) => {
+                oauth.invite_to_confirm(&client, &named).await?
+            }
+            _ => None,
+        };
         // Exactly the client's registered requests: an ordinary scope asks
         // for its claims in the issuer's OIDC answer, never for a value in
         // the Binding presentation.
         Ok(SignInRequirements {
             claims: client.claim_requests,
             use_scope: Some(use_scope),
+            invitation,
             ..kept.sign_in_requirements(Timestamp::now())
         })
     }
@@ -1891,10 +2046,14 @@ impl Authorizations {
 
 /// A kept request's sign-in context as its issuer read it.
 pub struct ReadContext {
-    /// The context, its branches still to be named for the page.
+    /// The context, its branches and the application's registration page
+    /// still to be named for the page.
     pub context: SignInContext,
     /// The issuer the request was checked at.
     pub issuer: OidcIssuer,
+    /// The client the request is of; `None` for a sign-in that is not an
+    /// application's.
+    pub client: Option<OAuth2Client>,
     /// Whether the asking entry presents the federated entry as its own way
     /// in beside the local sign-in, as its configuration sets; `None` where
     /// no configuration of that presentation exists, so every admitted way

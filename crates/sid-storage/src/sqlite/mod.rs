@@ -14,6 +14,7 @@ mod migrations;
 mod schema;
 
 // Domain implementation modules
+mod accepted_invitation;
 mod admitted_disclosure;
 mod application;
 mod assignment_set;
@@ -30,6 +31,7 @@ mod consent;
 mod contact;
 mod device;
 mod directory;
+mod email_provider;
 mod enrollment;
 mod entry_connection;
 mod flow_action;
@@ -53,6 +55,7 @@ pub use password_history::SqliteHistoryKeyStore;
 mod profile;
 mod project;
 mod provisioning_connector;
+mod push_subscription;
 mod rbac;
 mod reset;
 mod scim_outbound;
@@ -1960,6 +1963,10 @@ impl StorageBackend for SqliteBackend {
         kind: sid_core::models::SystemIntegration,
     ) -> SidResult<Option<sid_core::models::Application>> {
         self.system_application_impl(kind).await
+    }
+
+    async fn active_application_pages(&self) -> SidResult<Vec<sid_core::models::ApplicationPages>> {
+        self.active_application_pages_impl().await
     }
 
     async fn list_applications_by_project(
@@ -3885,6 +3892,47 @@ impl StorageBackend for SqliteBackend {
     ) -> SidResult<()> {
         self.create_invites_impl(invites, audit).await
     }
+    async fn create_invite_with_payload(
+        &self,
+        invite: &sid_core::models::Invite,
+        payload: &sid_core::models::ApplicationPayload,
+        ctx: MutationContext,
+    ) -> SidResult<()> {
+        self.create_invite_with_payload_impl(invite, payload, ctx)
+            .await
+    }
+    async fn invitation_standing(
+        &self,
+        profile: sid_core::models::ProfileId,
+        id: sid_core::models::InviteId,
+    ) -> SidResult<sid_core::models::InvitationStanding> {
+        self.invitation_standing_impl(profile, id).await
+    }
+    async fn accepted_invitation(
+        &self,
+        profile: sid_core::models::ProfileId,
+        id: sid_core::models::InviteId,
+    ) -> SidResult<
+        Option<(
+            sid_core::models::AcceptedInvitation,
+            Option<sid_core::models::ApplicationPayload>,
+        )>,
+    > {
+        self.accepted_invitation_impl(profile, id).await
+    }
+    async fn export_invitation_results(&self) -> SidResult<sid_core::models::InvitationResults> {
+        self.export_invitation_results_impl().await
+    }
+    async fn import_accepted_invitation(
+        &self,
+        accepted: &sid_core::models::AcceptedInvitation,
+        ctx: MutationContext,
+    ) -> SidResult<bool> {
+        self.import_accepted_invitation_impl(accepted, ctx).await
+    }
+    async fn purge_invitation_results(&self, now: Timestamp) -> SidResult<u64> {
+        self.purge_invitation_results_impl(now).await
+    }
     async fn get_invite(
         &self,
         id: sid_core::models::InviteId,
@@ -3922,19 +3970,59 @@ impl StorageBackend for SqliteBackend {
         self.import_invite_redemption_impl(id, redemption, ctx)
             .await
     }
-    async fn try_use_invite(
+    async fn receive_invitation(
         &self,
-        id: sid_core::models::InviteId,
-        audit: MutationContext,
-    ) -> SidResult<Option<sid_core::models::Invite>> {
-        self.try_use_invite_impl(id, audit).await
+        received: &sid_core::models::ReceivedInvitation,
+        ctx: MutationContext,
+    ) -> SidResult<bool> {
+        self.receive_invitation_impl(received, ctx).await
     }
+    async fn list_received_invitations(
+        &self,
+        profile: sid_core::models::ProfileId,
+        offset: u64,
+        limit: u64,
+    ) -> SidResult<
+        Vec<(
+            sid_core::models::ReceivedInvitation,
+            sid_core::models::Invite,
+        )>,
+    > {
+        self.list_received_invitations_impl(profile, offset, limit)
+            .await
+    }
+    async fn dismiss_received_invitation(
+        &self,
+        profile: sid_core::models::ProfileId,
+        id: sid_core::models::InviteId,
+        ctx: MutationContext,
+    ) -> SidResult<bool> {
+        self.dismiss_received_invitation_impl(profile, id, ctx)
+            .await
+    }
+    async fn export_received_invitations(
+        &self,
+    ) -> SidResult<Vec<sid_core::models::ReceivedInvitation>> {
+        self.export_received_invitations_impl().await
+    }
+    async fn purge_ended_received_invitations(&self) -> SidResult<u64> {
+        self.purge_ended_received_invitations_impl().await
+    }
+
     async fn revoke_invite(
         &self,
         id: sid_core::models::InviteId,
         audit: MutationContext,
     ) -> SidResult<()> {
         self.revoke_invite_impl(id, audit).await
+    }
+    async fn keep_invite_receiver(
+        &self,
+        id: sid_core::models::InviteId,
+        receiver: sid_core::models::InviteReceiver,
+        ctx: MutationContext,
+    ) -> SidResult<Option<sid_core::models::InviteReceiver>> {
+        self.keep_invite_receiver_impl(id, receiver, ctx).await
     }
     // === REGISTRATION SOURCE OPERATIONS ===
     async fn get_registration_source(
@@ -3993,9 +4081,32 @@ impl StorageBackend for SqliteBackend {
     async fn save_notification_preferences(
         &self,
         preferences: &sid_core::models::notification::NotificationPreferences,
+        replaced: Option<&sid_core::models::notification::NotificationPreferences>,
         ctx: MutationContext,
-    ) -> SidResult<()> {
-        self.save_notification_preferences_impl(preferences, ctx)
+    ) -> SidResult<bool> {
+        self.save_notification_preferences_impl(preferences, replaced, ctx)
+            .await
+    }
+    async fn set_push_subscription(
+        &self,
+        subscription: &sid_core::models::PushSubscription,
+        ctx: MutationContext,
+    ) -> SidResult<bool> {
+        self.set_push_subscription_impl(subscription, ctx).await
+    }
+    async fn list_push_subscriptions(
+        &self,
+        profile: sid_core::models::ProfileId,
+    ) -> SidResult<Vec<sid_core::models::PushSubscription>> {
+        self.list_push_subscriptions_impl(profile).await
+    }
+    async fn remove_push_subscription(
+        &self,
+        profile: sid_core::models::ProfileId,
+        endpoint: sid_core::models::PushEndpointDigest,
+        ctx: MutationContext,
+    ) -> SidResult<bool> {
+        self.remove_push_subscription_impl(profile, endpoint, ctx)
             .await
     }
     async fn count_orphaned_sessions(&self) -> SidResult<u64> {
@@ -4133,20 +4244,16 @@ impl StorageBackend for SqliteBackend {
             .await
     }
     // === EMAIL PROVIDER CONFIGURATION ===
-    // Refused rather than kept: provider credentials must not be stored in
-    // clear, and this backend has no sealed storage for them.
     async fn get_email_provider_config(
         &self,
     ) -> SidResult<Option<sid_core::models::EmailProviderConfig>> {
-        Ok(None)
+        self.email_provider_impl().await
     }
     async fn upsert_email_provider_config(
         &self,
-        _config: &sid_core::models::EmailProviderConfig,
-        _ctx: MutationContext,
+        config: &sid_core::models::EmailProviderConfig,
+        ctx: MutationContext,
     ) -> SidResult<()> {
-        Err(SidError::Validation(
-            "the embedded SQLite backend does not store an email provider; configure it through the notification service settings".into(),
-        ))
+        self.set_email_provider_impl(config, ctx).await
     }
 }

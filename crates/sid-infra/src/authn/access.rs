@@ -25,6 +25,7 @@ use sid_authn::caller::{
     BrowserCaller, BrowserSessionRefusal, CallerError, CurrentToken, TokenKind, TokenSource,
     Verified, authenticate_browser_session, authenticate_token,
 };
+use sid_authn::delegated_auth::{DelegatedGrant, authenticate_delegated};
 use sid_authn::issuer::AddressedIssuer;
 use sid_authn::jwt::TokenVerifier;
 use sid_authn::resource_token::{OwnTokenError, ResourceTokenVerifier};
@@ -654,6 +655,44 @@ impl Access {
         )
     }
 
+    /// The credential `token` is for the API `verifier` verifies, recorded in
+    /// `extensions`, with the scopes it was issued for: a service's own, or
+    /// an application's from a user's sign-in, each only where `rule` admits
+    /// that kind.
+    async fn admit_resource_token(
+        &self,
+        rule: &AccessRule,
+        token: &str,
+        verifier: &ResourceTokenVerifier,
+        extensions: &mut http::Extensions,
+    ) -> Result<(CredentialKind, Vec<String>), Status> {
+        let storage = self.storage.as_ref();
+        if rule.admits(CredentialKind::Client) {
+            match authenticate_service(token, storage, verifier, &self.revocation).await {
+                Ok(caller) => {
+                    let granted = caller.scopes().to_vec();
+                    extensions.insert(Arc::new(caller));
+                    return Ok((CredentialKind::Client, granted));
+                }
+                // Not a service's own: the other kind decides.
+                Err(OwnTokenError::Unauthenticated) => {}
+                Err(storage) => return Err(storage.into_status()),
+            }
+        }
+        if rule.admits(CredentialKind::Delegated) {
+            match authenticate_delegated(token, storage, verifier, &self.revocation).await {
+                Ok(grant) => {
+                    let granted = grant.scopes().to_vec();
+                    extensions.insert(Arc::new(grant));
+                    return Ok((CredentialKind::Delegated, granted));
+                }
+                Err(OwnTokenError::Unauthenticated) => {}
+                Err(storage) => return Err(storage.into_status()),
+            }
+        }
+        Err(CallerError::Unauthenticated.into_status())
+    }
+
     /// Admit a call of `path` with the `authorization` header value
     /// `presented`, recording the verified credential in `extensions`.
     async fn admit_declared(
@@ -676,58 +715,43 @@ impl Access {
             // No bearer: the installation's own page with its session cookie.
             return self.admit_browser(path, rule, headers, extensions).await;
         };
-        let (kind, granted) = match authenticate_token(token, &self.tokens, self.current.as_ref())
-            .await
-        {
-            Ok(verified) => {
-                // The same current administrator assignment the browser
-                // session is admitted with.
-                let verified = verified
-                    .at_installation(self.storage.as_ref())
-                    .await
-                    .map_err(IntoStatus::into_status)?;
-                let kind = match (verified.source, verified.caller.kind()) {
-                    (TokenSource::AccountApi, _) => CredentialKind::AccountApi,
-                    (TokenSource::Installation, TokenKind::Interactive) => {
-                        CredentialKind::OwnSession
-                    }
-                    (TokenSource::Installation, TokenKind::Impersonation) => {
-                        CredentialKind::Impersonation
-                    }
-                };
-                let granted = scope_set(&verified.claims.scope);
-                extensions.insert(Arc::new(verified));
-                (kind, granted)
-            }
-            Err(CallerError::Unauthenticated) => {
-                let service = path
-                    .strip_prefix('/')
-                    .and_then(|p| p.split_once('/'))
-                    .map(|(service, _)| service)
-                    .unwrap_or_default();
-                let verifier = match self.service_tokens.get(service) {
-                    Some(verifier) if rule.admits(CredentialKind::Client) => verifier,
-                    _ => return Err(CallerError::Unauthenticated.into_status()),
-                };
-                let caller =
-                    authenticate_service(token, self.storage.as_ref(), verifier, &self.revocation)
+        let (kind, granted) =
+            match authenticate_token(token, &self.tokens, self.current.as_ref()).await {
+                Ok(verified) => {
+                    // The same current administrator assignment the browser
+                    // session is admitted with.
+                    let verified = verified
+                        .at_installation(self.storage.as_ref())
                         .await
-                        .map_err(|e| match e {
-                            OwnTokenError::Unauthenticated => {
-                                CallerError::Unauthenticated.into_status()
-                            }
-                            storage => storage.into_status(),
-                        })?;
-                let granted = scopes
-                    .iter()
-                    .filter(|s| caller.may(s))
-                    .cloned()
-                    .collect::<Vec<_>>();
-                extensions.insert(Arc::new(caller));
-                (CredentialKind::Client, granted)
-            }
-            Err(other) => return Err(other.into_status()),
-        };
+                        .map_err(IntoStatus::into_status)?;
+                    let kind = match (verified.source, verified.caller.kind()) {
+                        (TokenSource::AccountApi, _) => CredentialKind::AccountApi,
+                        (TokenSource::Installation, TokenKind::Interactive) => {
+                            CredentialKind::OwnSession
+                        }
+                        (TokenSource::Installation, TokenKind::Impersonation) => {
+                            CredentialKind::Impersonation
+                        }
+                    };
+                    let granted = scope_set(&verified.claims.scope);
+                    extensions.insert(Arc::new(verified));
+                    (kind, granted)
+                }
+                Err(CallerError::Unauthenticated) => {
+                    let service = path
+                        .strip_prefix('/')
+                        .and_then(|p| p.split_once('/'))
+                        .map(|(service, _)| service)
+                        .unwrap_or_default();
+                    let verifier = self
+                        .service_tokens
+                        .get(service)
+                        .ok_or_else(|| CallerError::Unauthenticated.into_status())?;
+                    self.admit_resource_token(rule, token, verifier, extensions)
+                        .await?
+                }
+                Err(other) => return Err(other.into_status()),
+            };
         if !rule.admits(kind) {
             return Err(CallerError::Denied.into_status());
         }
@@ -846,6 +870,12 @@ pub fn verified_service(extensions: &http::Extensions) -> Option<&AuthenticatedS
     extensions
         .get::<Arc<AuthenticatedService>>()
         .map(Arc::as_ref)
+}
+
+/// The user's grant to an application the guard verified for `extensions`'
+/// request, if any.
+pub fn delegated_grant(extensions: &http::Extensions) -> Option<&DelegatedGrant> {
+    extensions.get::<Arc<DelegatedGrant>>().map(Arc::as_ref)
 }
 
 #[cfg(test)]

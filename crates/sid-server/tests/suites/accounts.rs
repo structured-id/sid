@@ -48,6 +48,8 @@ mod opaque_sealing;
 mod password_reset_authority;
 #[path = "../passwordless_registration_pg.rs"]
 mod passwordless_registration_pg;
+#[path = "../received_invitations_pg.rs"]
+mod received_invitations_pg;
 #[path = "../security_service_pg.rs"]
 mod security_service_pg;
 #[path = "../service_invites.rs"]

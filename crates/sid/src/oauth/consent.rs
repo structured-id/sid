@@ -14,13 +14,15 @@ use sid_core::models::binding_disclosure::ApprovalDisclosure;
 use sid_core::models::{
     AuditEntry, AuthorizationDecision, AuthorizationOperation, AuthorizationOperationId,
     AuthorizationStatus, BrowserCsrfToken, ClaimChoice, ClaimLevel, ClaimRequest, ClaimSharing,
-    ClaimSubscription, ClaimType, ConsentRecord, DecisionOutcome, DisclosedValue, MutationContext,
-    OAuth2Client, OidcIssuer, Session,
+    ClaimSubscription, ClaimType, ConsentRecord, DecisionOutcome, DisclosedValue,
+    InvitationDecision, MutationContext, OAuth2Client, OidcIssuer, Session,
 };
 use sid_proto::sid::v1::common;
 
 use super::OAuth;
 use super::authorization::operation_continuation;
+use super::invitation_link::InvitationLink;
+use crate::account::DeliveredInvitation;
 use crate::sign_in::SignIn;
 
 /// Why a consent interaction call is refused.
@@ -44,6 +46,9 @@ pub enum ConsentError {
     /// opened as shown.
     #[error("not the presented values: {0}")]
     Presentation(String),
+    /// An invitation accepted where the review asked about none.
+    #[error("the review asked about no invitation")]
+    NoInvitation,
     /// A decision submitted where only a presentation is taken, or the
     /// reverse.
     #[error("the operation does not await what was submitted")]
@@ -114,6 +119,9 @@ pub struct ConsentReview {
     /// a review of the client alone: what that client receives of it once
     /// approved, shown and not decided again.
     pub presentation: Option<crate::oauth::HeldPresentation>,
+    /// The invitation the holder accepts or declines as this account, where
+    /// the site would learn from it whose the invited name or address is.
+    pub invitation: Option<Box<DeliveredInvitation>>,
     /// The value a decision on this revision and these shown values carries.
     pub csrf: [u8; 64],
 }
@@ -149,6 +157,8 @@ pub enum SubmittedDecision {
         choices: Vec<(String, ClaimSharing)>,
         presented: Vec<FieldOpening>,
         attested: Vec<FieldInclusion>,
+        /// Whether the invitation the review asked about is accepted.
+        link_invitation: bool,
     },
     Deny,
     Present {
@@ -259,6 +269,49 @@ struct Reviewed {
     unavailable: Vec<String>,
 }
 
+/// What an approval leaves of the invitation the site named, by what the
+/// review found of it and whether the holder `accepted` it.
+fn invitation_decision(
+    link: &InvitationLink,
+    accepted: bool,
+) -> Result<InvitationDecision, ConsentError> {
+    match (link, accepted) {
+        (InvitationLink::NotDelivered, false) => Ok(InvitationDecision::NotDelivered),
+        (InvitationLink::Settled, false) => Ok(InvitationDecision::Settled),
+        (InvitationLink::Owed(_), true) => Ok(InvitationDecision::Accepted),
+        (InvitationLink::Owed(_), false) => Ok(InvitationDecision::Declined),
+        (InvitationLink::NotDelivered | InvitationLink::Settled, true) => {
+            Err(ConsentError::NoInvitation)
+        }
+    }
+}
+
+/// What the review showed of the site's invitation, as its CSRF value binds
+/// it: whether the holder is asked, and about what.
+fn link_context(link: &InvitationLink) -> Vec<u8> {
+    let invitation = match link {
+        InvitationLink::NotDelivered => return vec![0],
+        InvitationLink::Settled => return vec![1],
+        InvitationLink::Owed(invitation) => invitation,
+    };
+    let shown = &invitation.shown;
+    let display = shown.display.as_ref();
+    let mut context = vec![2];
+    for part in [
+        Some(invitation.sent_to.claim()),
+        Some(invitation.sent_to.value()),
+        Some(shown.site_name.as_str()),
+        shown.application_name.as_deref(),
+        display.map(|d| d.inviter_name.as_str()),
+        display.map(|d| d.destination_name.as_str()),
+    ] {
+        let part = part.unwrap_or_default().as_bytes();
+        context.extend_from_slice(&(part.len() as u64).to_be_bytes());
+        context.extend_from_slice(part);
+    }
+    context
+}
+
 /// The evidence owner's version a foreign recipient's review showed, and the
 /// revision of the recipient's approved disclosure it was built on.
 struct ReviewBasis {
@@ -272,17 +325,19 @@ struct ReviewBasis {
 /// (consent-flow.md, decision, persistence and continuation: a delayed
 /// submission never undoes a later change), and for a foreign recipient the
 /// reviewed version and approved revision, or the approved revision alone
-/// where only the client was reviewed. A value changed, a disclosure
-/// replaced, or a consent disconnected or revoked, after the review no longer
-/// matches.
+/// where only the client was reviewed, and the `link` to the invitation the
+/// site named. A value changed, a disclosure replaced, a consent disconnected
+/// or revoked, or an invitation ended, after the review no longer matches.
 fn shown_context(
     id: AuthorizationOperationId,
     revision: u64,
     reviewed: &Reviewed,
     held: Option<&ConsentRecord>,
+    link: &InvitationLink,
 ) -> Vec<u8> {
     let mut context = csrf_context(id, revision);
     context.extend_from_slice(&held_context(held));
+    context.extend_from_slice(&link_context(link));
     match (&reviewed.basis, &reviewed.rests_on) {
         (None, None) => context.push(0),
         (None, Some(held)) => {
@@ -645,6 +700,29 @@ impl OAuth {
         })
     }
 
+    /// What the invitation of `operation` takes of its holder now: confirming
+    /// the one its site named, or accepting the one of this installation its
+    /// application named.
+    async fn operation_link(
+        &self,
+        issuer: &OidcIssuer,
+        client: &OAuth2Client,
+        operation: &AuthorizationOperation,
+    ) -> InvitationLink {
+        let holder = operation.profile_id;
+        match (&operation.requested_invitation, operation.invitation) {
+            (Some(requested), _) => {
+                self.invitation_link((client, issuer), holder, requested)
+                    .await
+            }
+            (None, Some(id)) => {
+                Box::pin(self.kept_invite_link((client, issuer), holder, operation.resource_id, id))
+                    .await
+            }
+            (None, None) => InvitationLink::NotDelivered,
+        }
+    }
+
     /// The replacement of the recipient's approved disclosure an approval
     /// with `choices` commits: every reviewed claim as approved or refused,
     /// those the client asked about and those only the disclosure decided,
@@ -895,6 +973,7 @@ impl OAuth {
                 presentable: None,
                 unavailable: Vec::new(),
                 presentation: Some(presentation),
+                invitation: None,
                 operation,
             });
         }
@@ -903,6 +982,7 @@ impl OAuth {
             .storage
             .get_consent_by_client(operation.profile_id, &operation.client_id)
             .await?;
+        let link = self.operation_link(issuer, &client, &operation).await;
         // Two values: one authenticates this session, operation and
         // revision; the other also binds what this review showed and the
         // consent it was built on, so a value changed, or a consent
@@ -912,7 +992,13 @@ impl OAuth {
         // disclosure's revision too.
         csrf[32..].copy_from_slice(&BrowserCsrf::bound(
             &token,
-            &shown_context(operation.id, operation.revision, &reviewed, held.as_ref()),
+            &shown_context(
+                operation.id,
+                operation.revision,
+                &reviewed,
+                held.as_ref(),
+                &link,
+            ),
         ));
         Ok(ConsentReview {
             csrf,
@@ -925,6 +1011,10 @@ impl OAuth {
             presentable: reviewed.presentable,
             unavailable: reviewed.unavailable,
             presentation: reviewed.rests_on,
+            invitation: match link {
+                InvitationLink::Owed(invitation) => Some(invitation),
+                InvitationLink::NotDelivered | InvitationLink::Settled => None,
+            },
             operation,
         })
     }
@@ -1030,6 +1120,7 @@ impl OAuth {
                 choices,
                 presented,
                 attested,
+                link_invitation,
             } => {
                 let client = self
                     .storage
@@ -1042,13 +1133,15 @@ impl OAuth {
                     .storage
                     .get_consent_by_client(operation.profile_id, &operation.client_id)
                     .await?;
+                let link = self.operation_link(issuer, &client, &operation).await;
                 if !BrowserCsrf::bound_matches(
                     content,
                     &token,
-                    &shown_context(id, revision, &reviewed, held.as_ref()),
+                    &shown_context(id, revision, &reviewed, held.as_ref(), &link),
                 ) {
                     return Err(ConsentError::Stale);
                 }
+                let invitation = invitation_decision(&link, link_invitation)?;
                 let (reviewed_all, absent) = reviewed_choices(
                     &reviewed.requests,
                     &reviewed.shown,
@@ -1134,6 +1227,7 @@ impl OAuth {
                         absent,
                         presented,
                         attested,
+                        invitation,
                     },
                     reviewed.shown,
                     held,
@@ -1303,7 +1397,8 @@ fn presentation_context(
 /// Whether `submitted` is the holder's `recorded` decision: both denials, or
 /// an approval naming exactly the claims the review decided, each once, with
 /// the recorded sharing for a claim with a choice and no sharing for one the
-/// review showed without a value. A claim the review did not show, or one it
+/// review showed without a value, and accepting the invitation exactly when
+/// it was accepted. A claim the review did not show, or one it
 /// showed left out, makes another decision. Read from the recorded decision
 /// alone, never the Profile now.
 fn same_choices(recorded: &AuthorizationDecision, submitted: &SubmittedDecision) -> bool {
@@ -1326,14 +1421,19 @@ fn same_choices(recorded: &AuthorizationDecision, submitted: &SubmittedDecision)
                 absent,
                 presented,
                 attested,
+                invitation,
             },
             SubmittedDecision::Approve {
                 choices: submitted,
                 presented: submitted_presented,
                 attested: submitted_attested,
+                link_invitation,
             },
         ) => {
-            if presented != submitted_presented || attested != submitted_attested {
+            if presented != submitted_presented
+                || attested != submitted_attested
+                || (*invitation == InvitationDecision::Accepted) != *link_invitation
+            {
                 return false;
             }
             let decided = choices

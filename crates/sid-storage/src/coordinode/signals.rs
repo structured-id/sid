@@ -35,6 +35,26 @@ fn event(row: &Row) -> SidResult<AnomalyEventRecord> {
     })
 }
 
+/// The notification preferences stored for `profile`.
+fn stored_preferences(
+    tx: &Statements<'_>,
+    profile: ProfileId,
+) -> SidResult<Option<NotificationPreferences>> {
+    let rows = tx.run(
+        "MATCH (n:SidNotificationPreferences) WHERE n.profile_id = $id
+         RETURN n.categories AS categories, n.updated_at AS updated_at",
+        Params::default().with("id", Value::Binary(profile.as_bytes().to_vec())),
+    )?;
+    let Some(row) = rows.first() else {
+        return Ok(None);
+    };
+    Ok(Some(NotificationPreferences {
+        profile_id: profile,
+        categories: super::get_document(row, "categories")?,
+        updated_at: get_time(row, "updated_at")?,
+    }))
+}
+
 const REPUTATION: &str = "r.ip AS ip, r.failed_count AS failed, r.success_count AS succeeded,
     r.first_seen_at AS first_seen_at, r.last_failed_at AS last_failed_at,
     r.last_success_at AS last_success_at, r.updated_at AS updated_at";
@@ -99,10 +119,15 @@ fn allowlist(tx: &Statements<'_>) -> SidResult<Vec<(String, String, Timestamp)>>
     ))
 }
 
-/// Delete in `tx` the notification preferences of `profile`.
+/// Delete in `tx` the notification preferences and push subscriptions of
+/// `profile`.
 pub(super) fn delete_profile_records(tx: &Statements<'_>, profile: ProfileId) -> SidResult<()> {
     tx.run(
         "MATCH (n:SidNotificationPreferences) WHERE n.profile_id = $id DETACH DELETE n",
+        Params::default().with("id", Value::Binary(profile.as_bytes().to_vec())),
+    )?;
+    tx.run(
+        "MATCH (s:SidPushSubscription) WHERE s.profile_id = $id DETACH DELETE s",
         Params::default().with("id", Value::Binary(profile.as_bytes().to_vec())),
     )?;
     Ok(())
@@ -544,32 +569,20 @@ impl CoordinodeBackend {
         &self,
         profile: ProfileId,
     ) -> SidResult<Option<NotificationPreferences>> {
-        self.read(move |tx| {
-            let rows = tx.run(
-                "MATCH (n:SidNotificationPreferences) WHERE n.profile_id = $id
-                 RETURN n.categories AS categories, n.updated_at AS updated_at",
-                Params::default().with("id", Value::Binary(profile.as_bytes().to_vec())),
-            )?;
-            let Some(row) = rows.first() else {
-                return Ok(None);
-            };
-            Ok(Some(NotificationPreferences {
-                profile_id: profile,
-                categories: super::get_document(row, "categories")?,
-                updated_at: get_time(row, "updated_at")?,
-            }))
-        })
-        .await
+        self.read(move |tx| stored_preferences(tx, profile)).await
     }
 
     pub(super) async fn save_notification_preferences(
         &self,
         p: &NotificationPreferences,
+        replaced: Option<&NotificationPreferences>,
         ctx: MutationContext,
-    ) -> SidResult<()> {
+    ) -> SidResult<bool> {
         let document = super::document(&p.categories, "notification preferences")?;
         let (profile, updated_at) = (p.profile_id, p.updated_at);
-        self.mutate(format!("profile:{profile}"), ctx, move |tx| {
+        let replaced = replaced.cloned();
+        let chain = format!("profile:{profile}");
+        self.transaction(move |tx| {
             let held = tx.run(
                 "MATCH (p:SidProfile) WHERE p.id = $id RETURN id(p) AS node",
                 Params::default().with("id", Value::Binary(profile.as_bytes().to_vec())),
@@ -577,24 +590,25 @@ impl CoordinodeBackend {
             if !super::claim_first(tx, &held)? {
                 return Err(SidError::NotFound(format!("profile {profile}")));
             }
+            if stored_preferences(tx, profile)? != replaced {
+                return Ok(Decision::Abandon(false));
+            }
             let params = Params::default()
                 .with("id", Value::Binary(profile.as_bytes().to_vec()))
                 .with("categories", document.clone())
                 .with("updated_at", time(updated_at));
-            let updated = tx.run(
-                "MATCH (n:SidNotificationPreferences) WHERE n.profile_id = $id
-                 SET n.categories = $categories, n.updated_at = $updated_at
-                 RETURN n.profile_id AS id",
-                params.clone(),
-            )?;
-            if updated.is_empty() {
-                tx.run(
+            tx.run(
+                if replaced.is_some() {
+                    "MATCH (n:SidNotificationPreferences) WHERE n.profile_id = $id
+                     SET n.categories = $categories, n.updated_at = $updated_at"
+                } else {
                     "CREATE (n:SidNotificationPreferences {profile_id: $id,
-                        categories: $categories, updated_at: $updated_at})",
-                    params,
-                )?;
-            }
-            Ok(())
+                        categories: $categories, updated_at: $updated_at})"
+                },
+                params,
+            )?;
+            finalize(tx, &chain, ctx.clone())?;
+            Ok(Decision::Commit(true))
         })
         .await
     }

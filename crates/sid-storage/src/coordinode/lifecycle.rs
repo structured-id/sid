@@ -17,8 +17,8 @@ use uuid::Uuid;
 
 use super::{
     CoordinodeBackend, Decision, Params, Row, Statements, finalize, get_bool, get_bytes, get_id,
-    get_int, get_opt_bytes, get_opt_int, get_opt_text, get_opt_time, get_parsed, get_text,
-    get_time, get_uuid, opt_text, opt_time, time, uuid,
+    get_int, get_opt_bytes, get_opt_id, get_opt_int, get_opt_text, get_opt_time, get_opt_uuid,
+    get_parsed, get_text, get_time, get_uuid, opt_text, opt_time, opt_uuid, time, uuid,
 };
 
 const CLOSURE: &str = "c.profile_id AS profile_id, c.mode AS mode,
@@ -37,6 +37,8 @@ const EXPORT: &str = "e.id AS id, e.profile_id AS profile_id, e.format AS format
     e.expires_at AS expires_at";
 
 const LINK: &str = "l.id AS id, l.email AS email, l.destination AS destination,
+    l.page_url AS page_url, l.application_id AS application_id,
+    l.page_registration AS page_registration,
     l.token_hash AS token_hash, l.sealed_token AS sealed_token, l.consumed AS consumed,
     l.created_at AS created_at, l.expires_at AS expires_at";
 
@@ -184,6 +186,11 @@ fn link(row: &Row) -> SidResult<MagicLinkSession> {
         id: get_uuid(row, "id")?,
         email: get_text(row, "email")?,
         destination: get_text(row, "destination")?,
+        page: crate::stored_page::bound_page(
+            &get_text(row, "page_url")?,
+            get_opt_id(row, "application_id")?,
+            get_opt_uuid(row, "page_registration")?,
+        )?,
         token_hash: get_text(row, "token_hash")?,
         sealed_token: get_bytes(row, "sealed_token")?,
         consumed: get_bool(row, "consumed")?,
@@ -465,12 +472,23 @@ impl CoordinodeBackend {
             }
             tx.run(
                 "CREATE (l:SidMagicLink {id: $id, email: $email, destination: $destination,
+                    page_url: $page_url, application_id: $application_id,
+                    page_registration: $page_registration,
                     token_hash: $token_hash, sealed_token: $sealed_token, consumed: $consumed,
                     created_at: $created_at, expires_at: $expires_at})",
                 Params::default()
                     .with("id", uuid(&l.id))
                     .with("email", Value::String(l.email.clone()))
                     .with("destination", Value::String(l.destination.clone()))
+                    .with("page_url", Value::String(l.page.url.to_string()))
+                    .with(
+                        "application_id",
+                        opt_uuid(l.page.application().as_ref().map(|a| a.as_uuid())),
+                    )
+                    .with(
+                        "page_registration",
+                        opt_uuid(l.page.registration().as_ref()),
+                    )
                     .with("token_hash", Value::String(l.token_hash.clone()))
                     .with("sealed_token", Value::Binary(l.sealed_token.clone()))
                     .with("consumed", Value::Bool(l.consumed))

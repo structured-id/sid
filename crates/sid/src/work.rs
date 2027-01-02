@@ -24,6 +24,7 @@ use sid_plugin::storage::StorageBackend;
 use sid_authn::auth_mail::CodeMail;
 
 use crate::auth_mail::{MagicLinkMail, ResetMail};
+use crate::invitation_delivery::InvitationDelivery;
 use crate::maintenance::{AuditStorage, CeMaintenance, FirstRun, Job, Maintenance};
 
 /// The authentication mail an installation owes: sign-in codes always, and
@@ -33,6 +34,8 @@ pub struct CeMail {
     pub codes: Arc<CodeMail>,
     pub magic_links: Option<Arc<MagicLinkMail>>,
     pub resets: Option<Arc<ResetMail>>,
+    /// Where invitations are delivered to whom their inviter names.
+    pub invitations: Option<Arc<InvitationDelivery>>,
 }
 
 /// What the CE work is assembled from.
@@ -122,11 +125,13 @@ impl CeWork {
             codes,
             magic_links,
             resets,
+            invitations,
         }) = mail
         {
             handlers.push(codes);
             handlers.extend(magic_links.map(|links| links as Arc<dyn WorkHandler>));
             handlers.extend(resets.map(|resets| resets as Arc<dyn WorkHandler>));
+            handlers.extend(invitations.map(|owed| owed as Arc<dyn WorkHandler>));
         }
         let mail_purge = {
             // Ended authentication mail records. Idempotent, so no job lock;

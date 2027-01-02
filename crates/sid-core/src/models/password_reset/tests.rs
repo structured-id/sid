@@ -3,7 +3,13 @@ use super::*;
 #[test]
 fn new_reset_session_defaults() {
     let pid = ProfileId::generate();
-    let session = PasswordResetSession::new(pid, "a@b.com".into(), "A@b.com".into(), [0xA7; 32]);
+    let session = PasswordResetSession::new(
+        pid,
+        "a@b.com".into(),
+        "A@b.com".into(),
+        crate::models::BoundPage::own("https://sid.example.com/account/reset/new".parse().unwrap()),
+        [0xA7; 32],
+    );
 
     assert_eq!(session.profile_id, pid);
     assert_eq!(session.email, "a@b.com");

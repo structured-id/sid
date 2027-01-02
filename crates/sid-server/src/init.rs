@@ -8,6 +8,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use anyhow::Context;
+use sid::action_pages::{ActionPages, OwnPages};
 use sid_authn::account_closure::AccountClosureService;
 use sid_authn::data_export::DataExportService;
 use sid_authn::geoip::chain_over_database;
@@ -97,14 +98,25 @@ impl Drop for OwnedTasks {
 /// The installation's federation site over `c`, entered where its host
 /// serves it: one construction for every part of the composition.
 pub fn federation_site(c: &CeComponents) -> sid::federation_site::FederationSite {
-    let site = sid::federation_site::FederationSite::new(
-        c.storage.clone(),
-        c.key_manager.clone(),
-        c.identities.clone(),
-        c.organization.id,
-    );
-    match c.shared_entry.clone() {
-        Some(origin) => site.served_on(origin),
+    entered_at(
+        sid::federation_site::FederationSite::new(
+            c.storage.clone(),
+            c.key_manager.clone(),
+            c.identities.clone(),
+            c.organization.id,
+        ),
+        c.shared_entry.as_ref(),
+    )
+}
+
+/// `site` where its host serves it: on the shared host `shared`, or at its
+/// issuers' own URLs.
+fn entered_at(
+    site: sid::federation_site::FederationSite,
+    shared: Option<&sid::federation_site::SharedHost>,
+) -> sid::federation_site::FederationSite {
+    match shared {
+        Some(host) => site.served_on(host.clone()),
         None => site,
     }
 }
@@ -175,11 +187,13 @@ pub struct CeComponents {
     /// entry of the interactive branch it serves for the issuer once that
     /// branch is open.
     pub sign_in_page: Arc<dyn crate::grpc::oidc_provider_service::SignInPage>,
-    /// The account UI's sign-in page, the one page whose origin runs the
-    /// browser ceremonies: the auth service admits them from it and the HTTP
-    /// form allows it credentialed CORS. A host's interactive branch replaces
+    /// The account UI's sign-in page, whose origin runs the browser
+    /// ceremonies: the auth service admits them from it and the HTTP form
+    /// allows it credentialed CORS. A host's interactive branch replaces
     /// only [`sign_in_page`](Self::sign_in_page), never this.
     pub ceremony_page: Option<url::Url>,
+    /// The pages applications registered, whose frontends run ceremonies too.
+    pub action_pages: Arc<ActionPages>,
     /// The signing key of the account pages' web client this process
     /// serves itself (see [`CeHost::served_account`]); none without them.
     pub account_client_key: Option<sid_authn::client_key::ClientKey>,
@@ -189,9 +203,9 @@ pub struct CeComponents {
     pub organization: sid_core::models::Organization,
     /// The registered connections federated sign-ins arrive through.
     pub entry_connections: Arc<sid::entry_connections::EntryConnections>,
-    /// The exact origin of the shared host the installation is served on,
-    /// when its host serves it there.
-    pub shared_entry: Option<url::Origin>,
+    /// The shared host the installation is served on, when its host serves
+    /// it there.
+    pub shared_entry: Option<sid::federation_site::SharedHost>,
     /// The connections to other installations: the issuers sign-ins arrive
     /// from, the platform and the organizations' publications.
     pub peers: Peers,
@@ -200,12 +214,16 @@ pub struct CeComponents {
     /// installation's store, or, set by the host before serving, the one
     /// with the signature checks its edition adds.
     pub identities: Arc<dyn sid_fed::recipient::PresentedIdentities>,
+    /// The mail settings in force, as the administrator manages them.
+    pub mail_settings: sid::email_provider::MailSettings,
     /// Emails requested sign-in links, when magic links are enabled.
     pub magic_link_mail: Option<Arc<sid::auth_mail::MagicLinkMail>>,
     /// Emails requested sign-in codes.
     pub code_mail: Arc<sid_authn::auth_mail::CodeMail>,
     /// Emails requested password reset links, when an account UI opens them.
     pub reset_mail: Option<Arc<sid::auth_mail::ResetMail>>,
+    /// Delivers invitations to whom their inviter names.
+    pub invitation_delivery: Arc<sid::invitation_delivery::InvitationDelivery>,
     /// The directory the SCIM endpoint serves.
     #[cfg(feature = "scim")]
     pub scim_directory: sid_scim::grpc::ScimDirectory,
@@ -231,6 +249,11 @@ pub struct CeComponents {
     /// The installation's public UI settings, in memory: what the pages
     /// follow before anyone signs in.
     pub public_settings: Arc<sid::public_settings::PublicSettings>,
+    /// Where the installation's account pages are served; `None` when it has
+    /// none.
+    pub account_pages: Option<sid_authn::system_integration::AccountPages>,
+    /// Where passkey ceremonies run; `None` without a relying party.
+    pub passkey_addresses: Option<Arc<sid::public_settings::PasskeyAddresses>>,
     pub security_svc: Arc<crate::grpc::security_service::SecurityServiceImpl>,
     pub account_svc: Arc<crate::grpc::account_service::AccountServiceImpl>,
     pub upstream_svc: Arc<crate::grpc::upstream_service::UpstreamServiceImpl>,
@@ -301,64 +324,80 @@ pub fn magic_links_enabled(
     Ok(enabled)
 }
 
-/// The mail of requested sign-in links when `links` are enabled. A link
-/// opens the verification page of the account pages emailed links open
-/// (`mailed`), so enabling them without those is a configuration error:
-/// requested links would be owed a mail that can never name a page.
+/// The mail of requested sign-in links when `links` are enabled, each to the
+/// page `pages` bound it to. An installation whose own account pages open no
+/// emailed link (`own` is `None`) enables them by a configuration error: a
+/// sign-in of its own would be owed a mail that can never name a page.
 pub fn magic_link_mail(
     links: Option<&Arc<MagicLinkService>>,
-    mailed: Option<&sid_authn::system_integration::AccountPages>,
-    storage: &Arc<dyn StorageBackend>,
-    keys: &Arc<dyn sid_keys::KeyManager>,
+    own: Option<&OwnPages>,
+    pages: &Arc<ActionPages>,
+    mail: &sid::email_provider::MailSettings,
 ) -> anyhow::Result<Option<Arc<sid::auth_mail::MagicLinkMail>>> {
     let Some(links) = links else {
         return Ok(None);
     };
-    let Some(mailed) = mailed else {
+    if own.is_none() {
         anyhow::bail!(
             "SID_MAGIC_LINKS_ENABLED needs account pages that open the links, served beside \
              the account cabinet: set SID_ACCOUNT_URL"
         );
-    };
+    }
     Ok(Some(Arc::new(sid::auth_mail::MagicLinkMail::new(
         links.clone(),
-        mailed.magic_link_page(),
-        stored_mail(storage, keys),
+        pages.clone(),
+        standard_mail(mail),
     ))))
 }
 
-/// The standard authentication mail, sent through the installation's stored
-/// email provider.
-pub fn stored_mail(
-    storage: &Arc<dyn StorageBackend>,
-    keys: &Arc<dyn sid_keys::KeyManager>,
-) -> Arc<dyn sid_authn::auth_mail::AuthMailDelivery> {
-    Arc::new(crate::auth_mail::stored_mail(storage.clone(), keys.clone()))
+/// The channel to the browsers of the installation's accounts, as `settings`
+/// configure it (`SID_VAPID_*`, `SID_WEB_PUSH_REACH`); none of them set sends
+/// no Web Push.
+fn web_push(
+    settings: &Settings,
+) -> anyhow::Result<Option<Arc<dyn sid_plugin::notification::WebPushSender>>> {
+    use sid_notify::config::{vapid, web_push_reach};
+    let Some(vapid) = vapid(|name| settings.get(name))? else {
+        return Ok(None);
+    };
+    let reach = web_push_reach(settings.get("SID_WEB_PUSH_REACH")?.as_deref())?;
+    let channel =
+        sid_notify::channels::web_push::WebPushChannel::new(vapid, reach).context("SID_VAPID_*")?;
+    Ok(Some(Arc::new(channel)))
 }
 
-/// Password resets and the mail of their links, when account pages served
-/// beside the account cabinet (`mailed`) open the page a link opens; without
-/// them none is started: a reset could never be completed, or would let a
-/// public page change an account managed by a closed host.
+/// The standard authentication mail, sent with the installation's mail
+/// settings in force.
+pub fn standard_mail(
+    mail: &sid::email_provider::MailSettings,
+) -> Arc<dyn sid_authn::auth_mail::AuthMailDelivery> {
+    Arc::new(crate::auth_mail::standard_mail(mail))
+}
+
+/// Password resets and the mail of their links, each to the page `pages`
+/// binds it to: the installation's own, or the one the application it is
+/// requested for registered.
 pub fn password_resets(
-    mailed: Option<&sid_authn::system_integration::AccountPages>,
+    pages: &Arc<ActionPages>,
     storage: &Arc<dyn StorageBackend>,
     keys: &Arc<dyn sid_keys::KeyManager>,
-) -> Option<(
-    Arc<sid_authn::password_reset::PasswordResetService>,
-    Arc<sid::auth_mail::ResetMail>,
-)> {
-    let mailed = mailed?;
-    let resets = Arc::new(sid_authn::password_reset::PasswordResetService::new(
+    mail: &sid::email_provider::MailSettings,
+) -> (sid::password::ResetLinks, Arc<sid::auth_mail::ResetMail>) {
+    let sessions = Arc::new(sid_authn::password_reset::PasswordResetService::new(
         storage.clone(),
         keys.clone(),
     ));
-    let mail = Arc::new(sid::auth_mail::ResetMail::new(
-        resets.clone(),
-        mailed.password_reset_page(),
-        stored_mail(storage, keys),
+    let delivery = Arc::new(sid::auth_mail::ResetMail::new(
+        sessions.clone(),
+        pages.clone(),
+        standard_mail(mail),
     ));
-    Some((resets, mail))
+    let links = sid::password::ResetLinks {
+        sessions,
+        pages: pages.clone(),
+        mail: mail.clone(),
+    };
+    (links, delivery)
 }
 
 /// The root a self-provisioning installation is served at: `SID_ISSUER`, as
@@ -379,12 +418,14 @@ fn root_issuer(value: Option<String>) -> anyhow::Result<(sid::IssuerSelection, O
 /// to: the sign-in route of the account UI the deployment serves, `None`
 /// without one (the client then gets `login_required`). A host serving
 /// another interactive branch for its issuer replaces it on the components.
-/// An account UI on another site than the issuer host `issuer` is a
-/// configuration error: its ceremonies set the IdP session cookie on that
-/// host, which a response to a cross-site request cannot do.
+/// An account UI on another site than both hosts its ceremonies reach, the
+/// issuer's and the one of `public_url`, is a configuration error: they set
+/// the IdP session cookie there, which a response to a cross-site request
+/// cannot do.
 pub fn sign_in_page(
     pages: Option<&sid_authn::system_integration::AccountPages>,
     issuer: &str,
+    public_url: &url::Url,
 ) -> anyhow::Result<Option<url::Url>> {
     let Some(pages) = pages else {
         return Ok(None);
@@ -392,10 +433,14 @@ pub fn sign_in_page(
     let page = pages.sign_in_page();
     let issuer_url =
         url::Url::parse(issuer).with_context(|| format!("SID_ISSUER {issuer:?} is not a URL"))?;
-    if !sid_authn::browser_session::same_site(&page, &issuer_url) {
+    if ![&issuer_url, public_url]
+        .into_iter()
+        .any(|host| sid_authn::browser_session::same_site(&page, host))
+    {
         anyhow::bail!(
             "the account UI's sign-in page {page} is not on the same site as SID_ISSUER \
-             {issuer:?}: it must share the issuer's scheme and registrable domain"
+             {issuer:?} or the public URL {public_url}: it must share the scheme and \
+             registrable domain of one of them"
         );
     }
     Ok(Some(page))
@@ -429,7 +474,7 @@ pub struct Account {
     pub integration: Option<sid_authn::system_integration::AccountSettings>,
     /// The pages emailed sign-in and password reset links open: only those
     /// served beside the account cabinet.
-    pub mailed: Option<sid_authn::system_integration::AccountPages>,
+    pub mailed: Option<OwnPages>,
 }
 
 /// The account settings of an account cabinet this process serves itself at
@@ -452,7 +497,10 @@ pub fn served_account_settings(
             .map_err(|e| anyhow::anyhow!("account pages {url}: {e}"))?;
         return Ok(Account {
             pages: Some(integration.pages().clone()),
-            mailed: Some(integration.pages().clone()),
+            // Served by this process wherever its public URL is.
+            mailed: Some(OwnPages::Installation {
+                mount: integration.pages().url().path().to_owned(),
+            }),
             integration: Some(integration),
         });
     };
@@ -500,7 +548,7 @@ pub fn account_settings(
                     .map_err(|e| anyhow::anyhow!("SID_ACCOUNT_URL: {e}"))?;
             Ok(Account {
                 pages: Some(integration.pages().clone()),
-                mailed: Some(integration.pages().clone()),
+                mailed: Some(OwnPages::Placed(integration.pages().clone())),
                 integration: Some(integration),
             })
         }
@@ -783,6 +831,10 @@ pub struct CeHost {
     /// Makes the proofs of this installation's own Profiles for sign-ins at
     /// other organizations; none issues the Binding subject without a proof.
     pub own_presentations: Option<Arc<dyn sid::oauth::OwnPresentations>>,
+    /// The invitations other installations sent to the accounts here, which
+    /// the host takes and their holders see beside this installation's own;
+    /// none for a host that takes no notices.
+    pub noticed_invitations: Option<Arc<dyn sid::account::NoticedInvitations>>,
     /// Whether this composition delivers an account cabinet client.
     pub account_client: AccountClient,
     /// The account settings the host itself provides; none reads them from
@@ -820,11 +872,11 @@ pub struct CeHost {
     /// the host for each page origin (a hosted site's routing owner); none
     /// admits it on the installation's own sign-in page only.
     pub local_sign_in: Option<Arc<dyn sid_authn::login_policy::LocalSignInAdmission>>,
-    /// The exact origin of the shared host the host serves the installation
-    /// on, from the platform's approved references: its issuers are entered
-    /// at their addressed mounts there. None for an installation entered at
-    /// its issuers' own URLs.
-    pub shared_entry: Option<url::Origin>,
+    /// The shared host the host serves the installation on, from the
+    /// platform's approved references: its issuers are entered at their
+    /// addressed mounts there, and the domains assigned to it are its host's
+    /// to say. None for an installation entered at its issuers' own URLs.
+    pub shared_entry: Option<sid::federation_site::SharedHost>,
     /// Where the host addresses the issuers the installation keeps for other
     /// organizations' federation sites; none for an installation whose
     /// issuers are served wherever it is reached.
@@ -1509,11 +1561,26 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
         &sid_core::models::SecurityPolicy::ce_default(),
     )?
     .then(|| Arc::new(MagicLinkService::new(storage.clone(), key_manager.clone())));
+    let mail_settings = crate::auth_mail::open(&settings, &storage, &key_manager).await?;
+    // Where the installation's pages are placed: the public URL and the
+    // console, as its settings hold them.
+    let web_settings = Arc::new(sid::web_settings::WebSettingsAdmin::new(
+        storage.clone(),
+        &issuer_base,
+    ));
+    // A closed host manages the accounts: no page this server knows may
+    // change them through an emailed link.
+    let closed_cabinet = account_pages.is_some() && mailed_pages.is_none();
+    let action_pages = Arc::new(ActionPages::new(
+        storage.clone(),
+        web_settings.clone(),
+        mailed_pages.clone(),
+    ));
     let magic_link_mail = magic_link_mail(
         magic_link.as_ref(),
         mailed_pages.as_ref(),
-        &storage,
-        &key_manager,
+        &action_pages,
+        &mail_settings,
     )?;
 
     // Prepared exports are kept with their jobs in the installation's store.
@@ -1581,8 +1648,24 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
     ));
     let code_mail = Arc::new(sid_authn::auth_mail::CodeMail::new(
         otp_service.clone(),
-        stored_mail(&storage, &key_manager),
+        standard_mail(&mail_settings),
     ));
+    let account_push = web_push(&settings)?.map(|channel| {
+        Arc::new(sid::account_push::AccountPush::new(
+            storage.clone(),
+            key_manager.clone(),
+            channel,
+        ))
+    });
+    let invitation_delivery = Arc::new(
+        sid::invitation_delivery::InvitationDelivery::new(
+            storage.clone(),
+            key_manager.clone(),
+            action_pages.clone(),
+            Arc::new(crate::auth_mail::standard_mail(&mail_settings)),
+        )
+        .with_push(account_push.clone()),
+    );
 
     // ── IP Intelligence: configurable provider chain ──
     let enabled_providers = enabled_ip_providers(&settings)?;
@@ -1663,7 +1746,12 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
     // One authorization evaluator for every service of this process.
     let authz_engine = Arc::new(sid_authz::CeAuthzEngine::new(storage.clone()));
 
-    let ceremony_page = sign_in_page(account_pages.as_ref(), &issuer)?;
+    let public_url = web_settings
+        .in_force()
+        .await
+        .context("the installation's web settings")?
+        .public_url;
+    let ceremony_page = sign_in_page(account_pages.as_ref(), &issuer, &public_url)?;
     // Named after the installation's issuer, which shares its host with other
     // issuers: never configured, so a rebuilt installation's issuer names its
     // own.
@@ -1685,6 +1773,12 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
             sid_authn::password_operation::PasswordHistoryAuthority::Remote(_)
         ),
     )?;
+    let passkey_addresses = webauthn.clone().map(|relying_party| {
+        Arc::new(sid::public_settings::PasskeyAddresses::new(
+            relying_party,
+            account_pages.as_ref(),
+        ))
+    });
     let auth_svc = AuthServiceImpl::new(
         storage.clone(),
         oauth2.clone(),
@@ -1718,12 +1812,7 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
         Some(presentations) => auth_svc.with_own_presentations(presentations),
         None => auth_svc,
     };
-    // Where the installation's pages are placed: the public URL and the
-    // console, as its settings hold them.
-    let web_settings = Arc::new(sid::web_settings::WebSettingsAdmin::new(
-        storage.clone(),
-        &issuer_base,
-    ));
+    let auth_svc = auth_svc.with_action_pages(action_pages.clone());
     let auth_svc = if host.first_factor_enrollments {
         auth_svc.with_first_factor_enrollments(
             sid::first_factor::FirstFactorEnrollments::new(storage.clone(), key_manager.clone()),
@@ -1733,14 +1822,31 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
         auth_svc
     };
     let auth_svc = auth_svc.with_site_evidence(identities.clone());
+    let auth_svc = match host.noticed_invitations.clone() {
+        Some(noticed) => {
+            let site = sid::federation_site::FederationSite::new(
+                storage.clone(),
+                key_manager.clone(),
+                identities.clone(),
+                organization.id,
+            );
+            auth_svc.with_delivered_invitations(sid::federation_site::DeliveredInvitations::new(
+                noticed,
+                entered_at(site, host.shared_entry.as_ref()),
+            ))
+        }
+        None => auth_svc,
+    };
     let auth_svc = match &ceremony_page {
         Some(page) => auth_svc.with_sign_in_page(page),
         None => auth_svc,
     };
-    let resets = password_resets(mailed_pages.as_ref(), &storage, &key_manager);
-    // What the pages follow before anyone signs in: read once here, then
-    // kept current by the policy's own commits and a periodic read.
-    let password_reset = resets.is_some();
+    let resets = (!closed_cabinet)
+        .then(|| password_resets(&action_pages, &storage, &key_manager, &mail_settings));
+    // What the installation's own pages follow before anyone signs in: read
+    // once here, then kept current by the policy's own commits and a
+    // periodic read.
+    let password_reset = mailed_pages.is_some();
     let public_settings = sid::public_settings::PublicSettings::open(
         storage.clone(),
         sid::public_settings::Served {
@@ -1793,7 +1899,7 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
         ),
     );
     let entry_connections = Arc::new(match host.shared_entry.clone() {
-        Some(origin) => entry_connections.served_on(origin),
+        Some(shared) => entry_connections.served_on(shared.origin),
         None => entry_connections,
     });
     // A sign-in page is offered an issuer's federated entry while its
@@ -1819,7 +1925,7 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
         auth_svc.clone(),
     ));
 
-    let project_svc = Arc::new(ProjectServiceImpl::new(
+    let project_svc = ProjectServiceImpl::new(
         storage.clone(),
         tokens.clone(),
         revocation_cache.clone(),
@@ -1834,7 +1940,8 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
                 .context("the installation's issuer location")?,
             addressing: host.issuer_addressing.clone(),
         }),
-    ));
+    );
+    let project_svc = Arc::new(project_svc.with_action_pages(action_pages.clone()));
 
     let cedar = CedarService::new();
     // The deployment names the services it trusts to confirm checks of
@@ -1927,6 +2034,8 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
             revocation_cache.clone(),
         )
         .with_invite_services(invite_services)
+        .with_action_pages(action_pages.clone())
+        .with_mail(key_manager.clone(), mail_settings.clone())
         .projected_to(public_settings.clone()),
     );
     // A managing service administers the base issuer's signing keys with its
@@ -1966,7 +2075,10 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
         otp_service.clone(),
         tokens.clone(),
         revocation_cache.clone(),
-    );
+    )
+    .with_action_pages(action_pages.clone())
+    .with_push(account_push)
+    .with_noticed_invitations(host.noticed_invitations);
     // A contact change is authorized at the assurance the sign-ins judge.
     let account_svc = Arc::new(match host.login_policy.clone() {
         Some(source) => account_svc.with_login_policy(source),
@@ -2002,14 +2114,17 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
     ));
 
     Ok(CeComponents {
+        mail_settings,
         magic_link_mail,
         code_mail,
         reset_mail,
+        invitation_delivery,
         audit_storage,
         migration_deadline_days,
         issuers,
         sign_in_page: Arc::new(ceremony_page.clone()),
         ceremony_page,
+        action_pages,
         account_client_key,
         authz_engine,
         organization,
@@ -2057,6 +2172,8 @@ pub async fn init_ce_with(host: CeHost) -> anyhow::Result<CeComponents> {
         enrollment_svc,
         key_svc,
         public_settings,
+        account_pages,
+        passkey_addresses,
         security_svc,
         account_svc,
         upstream_svc,
@@ -2213,6 +2330,12 @@ pub fn engine(
     c: &CeComponents,
     also_required: &[sid_core::models::RequiredReceiver],
 ) -> anyhow::Result<sid::Engine> {
+    // Built here, after a host has set the recipient side its site verifies
+    // with.
+    let site = Arc::new(federation_site(c));
+    if let Some(notices) = invitation_notices(&c.peers, site.clone())? {
+        c.invitation_delivery.notice_through(notices);
+    }
     let sid::work::CeWork {
         mut handlers,
         maintenance,
@@ -2234,9 +2357,10 @@ pub fn engine(
             codes: c.code_mail.clone(),
             magic_links: c.magic_link_mail.clone(),
             resets: c.reset_mail.clone(),
+            invitations: Some(c.invitation_delivery.clone()),
         }),
         site_admissions: Some(Arc::new(sid::federation_site::AdmissionPublications::new(
-            Arc::new(federation_site(c)),
+            site,
             build_platform_admissions(&c.peers)?,
         ))),
         audit_storage: c.audit_storage,
@@ -2281,6 +2405,34 @@ pub(crate) fn build_platform_invitations(
                     as Arc<dyn sid_plugin::registration_invitation::InvitationTransport>
             }),
     )
+}
+
+/// What notices the invitations of the installation `site` stands for to the
+/// platform this build was made for and to the sites of other domains; none
+/// for a build made for no platform. Without a usable DNS resolver the
+/// platform alone is reached.
+pub(crate) fn invitation_notices(
+    peers: &Peers,
+    site: Arc<sid::federation_site::FederationSite>,
+) -> anyhow::Result<Option<Arc<sid::invitation_notice::InvitationNotices>>> {
+    use sid::invitation_notice::InvitationNotices;
+    use sid_infra::platform_ca::federated_sites::DiscoveredSites;
+    use sid_infra::platform_ca::invitation_notice::PlatformNotices;
+    use sid_infra::platform_ca::site_discovery::SiteResolver;
+    let Some(platform) = PlatformNotices::of_build(peers).context("the build's platform")? else {
+        return Ok(None);
+    };
+    let mut notices = InvitationNotices::new(site, Arc::new(platform));
+    match SiteResolver::new() {
+        Ok(resolver) => {
+            notices = notices.with_sites(Arc::new(DiscoveredSites::new(peers, resolver)));
+        }
+        Err(reason) => tracing::warn!(
+            %reason,
+            "no DNS resolver for the sites of other domains; their usernames cannot be invited"
+        ),
+    }
+    Ok(Some(Arc::new(notices)))
 }
 
 /// The receivers `SID_EVENT_RECEIVERS` names (comma-separated; `none` for a

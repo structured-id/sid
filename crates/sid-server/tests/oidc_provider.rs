@@ -13,7 +13,7 @@ use common::TestServices;
 use common::crypto::with_tls;
 use common::mock_storage::MockStorage;
 use serde_json::{Value, json};
-use sid_core::models::OidcIssuer;
+use sid_core::models::{ApplicationPages, OidcIssuer, PagePurpose};
 use sid_proto::sid::v1::oidc_provider_service_server::{
     OidcProviderService, OidcProviderServiceServer,
 };
@@ -2472,6 +2472,7 @@ fn approval() -> sid_core::models::AuthorizationDecision {
         absent: vec![],
         presented: vec![],
         attested: vec![],
+        invitation: sid_core::models::InvitationDecision::NotDelivered,
     }
 }
 
@@ -2755,6 +2756,7 @@ async fn the_consent_service_records_the_reviewed_decision() {
         choices: vec![],
         presented: vec![],
         attested: vec![],
+        link_invitation: false,
     };
     let state = service
         .submit_consent(from_sign_in_page(&browser, approve.clone()))
@@ -3097,6 +3099,7 @@ impl ConsentCalls<'_> {
                     choices: vec![],
                     presented: vec![],
                     attested: vec![],
+                    link_invitation: false,
                 },
             )
             .await
@@ -3389,6 +3392,7 @@ async fn a_refused_claim_is_not_asked_again_but_a_new_one_is() {
                 choices: choices_sharing(&review, &[]),
                 presented: vec![],
                 attested: vec![],
+                link_invitation: false,
             },
         ))
         .await
@@ -3464,6 +3468,7 @@ async fn an_absent_value_is_not_recorded_as_a_refusal() {
                 choices: choices_sharing(&review, &[]),
                 presented: vec![],
                 attested: vec![],
+                link_invitation: false,
             },
         ))
         .await
@@ -3542,6 +3547,7 @@ async fn a_lost_reply_retry_answers_the_recorded_approval() {
         choices: choices_sharing(&review, &["given_name"]),
         presented: vec![],
         attested: vec![],
+        link_invitation: false,
     };
     service
         .submit_consent(from_sign_in_page(&browser, approve.clone()))
@@ -3640,6 +3646,7 @@ async fn a_value_changed_after_the_review_makes_the_decision_stale() {
         choices: choices_sharing(r, &["given_name"]),
         presented: vec![],
         attested: vec![],
+        link_invitation: false,
     };
     let stale = service
         .submit_consent(from_sign_in_page(&browser, submit(&shown)))
@@ -3908,6 +3915,7 @@ async fn an_approval_grants_the_disclosure_the_review_showed() {
                 }],
                 presented: vec![],
                 attested: vec![],
+                link_invitation: false,
             },
         ))
         .await
@@ -3984,6 +3992,7 @@ async fn a_refusal_of_a_verified_value_does_not_refuse_the_bare_one() {
                 }],
                 presented: vec![],
                 attested: vec![],
+                link_invitation: false,
             },
         ))
         .await
@@ -4236,6 +4245,7 @@ async fn the_consent_service_refuses_what_the_review_did_not_authorize() {
         choices: vec![],
         presented: vec![],
         attested: vec![],
+        link_invitation: false,
     };
     let reason = |status: tonic::Status| {
         status
@@ -4271,6 +4281,18 @@ async fn the_consent_service_refuses_what_the_review_did_not_authorize() {
         .await
         .unwrap_err();
     assert_eq!(unoffered.code(), tonic::Code::InvalidArgument);
+
+    // The review asked about no invitation: none is accepted by it.
+    assert_eq!(review.invitation, None);
+    let mut unasked = submission(review.csrf_token.clone(), 0);
+    unasked.link_invitation = true;
+    let unasked = service
+        .submit_consent(from_sign_in_page(&browser, unasked))
+        .await
+        .unwrap_err();
+    assert_eq!(unasked.code(), tonic::Code::InvalidArgument);
+    let named = unasked.get_details_bad_request().unwrap();
+    assert_eq!(named.field_violations[0].field, "link_invitation");
 
     let mut foreign = from_sign_in_page(&browser, submission(review.csrf_token.clone(), 0));
     foreign
@@ -4375,6 +4397,7 @@ async fn a_delayed_approval_never_restores_a_disconnected_consent() {
                 choices: vec![],
                 presented: vec![],
                 attested: vec![],
+                link_invitation: false,
             },
         ))
         .await;
@@ -4453,6 +4476,7 @@ async fn an_attestation_the_installation_cannot_deliver_is_never_approved() {
                 choices: choices_sharing(&review, &["passport_verified"]),
                 presented: vec![],
                 attested: vec![],
+                link_invitation: false,
             },
         ))
         .await
@@ -5021,6 +5045,129 @@ async fn the_sign_in_page_reads_the_kept_requests_context() {
     assert!(query.contains_key("code"), "{query:?}");
 }
 
+/// Register `pages` for the application of the browser's test client.
+async fn register_pages(svc: &TestServices, frontend: &str, paths: &[(PagePurpose, &str)]) {
+    let client = svc.storage.get_oauth2_client("test-client").await;
+    let id = client.unwrap().unwrap().application_id;
+    let mut app = svc.storage.get_application(id).await.unwrap().unwrap();
+    let paths = paths.iter().map(|(p, path)| (*p, (*path).to_owned()));
+    app.pages = Some(ApplicationPages::register(frontend, paths, app.pages.as_ref()).unwrap());
+    let audit = sid_core::models::AuditEntry::system("test", "pages");
+    assert!(
+        svc.storage
+            .update_application(&app, audit.into())
+            .await
+            .unwrap()
+    );
+}
+
+/// From an application's authorization request to the mailed reset: the user
+/// signs in on the page the application registered, the page's ceremonies are
+/// admitted from that frontend, its context names the registration page, and
+/// a reset continuing the request opens the application's reset page. The
+/// public client id alone selects the same page, and an application that
+/// registers none for the action is refused alike for a held address and an
+/// unknown one, with nothing started. Bug prevented: a user of an embedded
+/// product mailed to the identity provider's own pages.
+#[tokio::test]
+async fn an_applications_own_pages_serve_its_sign_in_and_reset() {
+    use sid_proto::sid::v1::auth_service_server::AuthService;
+    use sid_proto::sid::v1::{RequestMagicLinkRequest, RequestPasswordResetRequest};
+    const FRONTEND: &str = "https://shop.sid.example.com";
+    let browser = browser(Some(LOGIN_URL)).await;
+    let svc = &browser.user.svc;
+    register_pages(
+        svc,
+        &format!("{FRONTEND}/auth/"),
+        &[
+            (PagePurpose::SignIn, "/login"),
+            (PagePurpose::Registration, "/join"),
+            (PagePurpose::PasswordReset, "/reset/new"),
+        ],
+    )
+    .await;
+    common::configure_email_provider(svc.storage.as_ref()).await;
+    let held = "alice@sid.example.com";
+    common::bind_mailbox(svc.storage.as_ref(), browser.user.profile.id, held, held).await;
+
+    let authorize = with_query(&browser.authorize, &authorize_query(REDIRECT_URI));
+    let response = no_redirects().get(authorize).send().await.unwrap();
+    let sign_in = format!("{FRONTEND}/auth/login");
+    let rd = redirect_query(&response, &sign_in)["rd"].clone();
+    let context = sign_in_context(svc, &rd, Some(&svc.issuer)).await.unwrap();
+    let join = format!("{FRONTEND}/auth/join");
+    assert_eq!(context.registration_url.as_deref(), Some(join.as_str()));
+
+    // The issuer a request is addressed to, and the page it came from.
+    fn from_page<T>(svc: &TestServices, origin: &'static str, message: T) -> tonic::Request<T> {
+        let mut request = tonic::Request::new(message);
+        let issuer = sid_authn::issuer::AddressedIssuer(svc.issuer.clone());
+        request.extensions_mut().insert(issuer);
+        request
+            .metadata_mut()
+            .insert("origin", origin.parse().unwrap());
+        request
+    }
+    let request = |principal: &str, client_id: &str, continuation: &str| {
+        let message = RequestPasswordResetRequest {
+            principal: principal.into(),
+            client_id: client_id.into(),
+            continuation: continuation.into(),
+            captcha_token: String::new(),
+        };
+        svc.auth
+            .request_password_reset(from_page(svc, FRONTEND, message))
+    };
+    request(held, "", &rd).await.unwrap();
+    request(held, "test-client", "").await.unwrap();
+    let owed =
+        [sid_core::models::WorkKind::new(sid_core::models::PASSWORD_RESET_EMAIL_KIND).unwrap()];
+    let claim = || {
+        let lease = std::time::Duration::from_secs(60);
+        svc.storage.claim_work(&owed, "test", 10, lease)
+    };
+    let mails = claim().await.unwrap();
+    assert_eq!(mails.len(), 2);
+    for mail in mails {
+        let id = uuid::Uuid::from_slice(&mail.payload).unwrap();
+        let id = sid_core::models::ResetSessionId(id);
+        let reset = svc.storage.get_reset_session(id).await.unwrap().unwrap();
+        assert_eq!(
+            reset.page.url.as_str(),
+            format!("{FRONTEND}/auth/reset/new")
+        );
+        assert!(reset.page.registration().is_some());
+    }
+
+    // No page for the action: refused before anyone is looked up.
+    register_pages(
+        svc,
+        &format!("{FRONTEND}/auth/"),
+        &[(PagePurpose::SignIn, "/login")],
+    )
+    .await;
+    for principal in [held, "nobody@sid.example.com"] {
+        let refused = request(principal, "test-client", "").await.unwrap_err();
+        assert_eq!(refused.code(), tonic::Code::FailedPrecondition);
+        assert_eq!(
+            common::error_reason(&refused).as_deref(),
+            Some("FEATURE_NOT_CONFIGURED"),
+            "{principal}"
+        );
+    }
+    let unknown = request(held, "no-such-client", "").await.unwrap_err();
+    assert_eq!(unknown.code(), tonic::Code::InvalidArgument);
+    assert!(claim().await.unwrap().is_empty());
+
+    // A frontend no application registered runs no ceremony here.
+    let link = RequestMagicLinkRequest {
+        principal: held.into(),
+        ..Default::default()
+    };
+    let foreign = from_page(svc, "https://evil.example.net", link);
+    assert!(svc.auth.request_magic_link(foreign).await.is_err());
+}
+
 /// At the root-addressed base issuer, a browser without a session is sent to
 /// sign in with a continuation at the root authorization endpoint, and the
 /// sign-in page reads that kept request's context. Bug prevented: the kept
@@ -5444,6 +5591,7 @@ async fn own_return_to(
                 disclosure: None,
                 repeat_only: false,
                 held_from: None,
+                invitation: None,
             }),
         )
         .await
@@ -5708,6 +5856,7 @@ async fn an_own_return_owing_its_passkey_completes_at_this_issuer() {
                 disclosure: None,
                 repeat_only: false,
                 held_from: None,
+                invitation: None,
             }),
         )
         .await;
@@ -6641,6 +6790,7 @@ async fn a_consent_decided_on_one_replica_issues_one_code_across_both() {
                 choices: vec![],
                 presented: vec![],
                 attested: vec![],
+                link_invitation: false,
             },
             &cookie,
             &b.issuer,

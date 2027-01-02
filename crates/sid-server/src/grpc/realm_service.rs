@@ -4,28 +4,30 @@
 //! Implements instance-level admin settings: email provider config, realm
 //! settings, login/session/token config, localization, import/export.
 //!
-//! The email provider (PLAIN/LOGIN and XOAUTH2 for Microsoft 365 / Google
-//! Workspace) is configured through [`sid::email_provider`] and tested here
-//! over the delivery channel. The login settings serve the admission of
+//! The email provider (Google, Microsoft 365 or a custom server) is
+//! configured through [`sid::email_provider`] and tested with a message to
+//! the administrator over the delivery channel. The login settings serve the admission of
 //! incoming external identities through [`sid::login_settings`]; the
 //! browser-facing addresses and session cookie scope through
 //! [`sid::web_settings`]. The other settings are not part of this build and
 //! answer FEATURE_NOT_AVAILABLE.
 
-use sid::email_provider::{EmailProvider, EmailProviderError};
+use sid::email_provider::{EmailProvider, EmailProviderError, MailSettings};
+use sid::federation_site::FederationSite;
 use sid::login_settings::{LoginSettingsAdmin, LoginSettingsError};
 use sid::web_settings::{WebSettingsAdmin, WebSettingsError};
 use sid_authn::caller::Caller;
 use sid_authn::jwt::TokenVerifier;
 use sid_authn::revocation_cache::RevocationCache;
+use sid_core::models::EmailProviderConfig;
 use sid_infra::authn::caller::authenticate;
 use sid_infra::authn::operation::context;
 use sid_infra::grpc_error::refuse::{
-    dependency_unavailable, internal, invalid_field, not_configured, not_in_this_build,
-    storage_failure,
+    dependency_unavailable, invalid_field, not_configured, not_in_this_build, storage_failure,
 };
 use sid_infra::grpc_error::{ApiError, ErrorReason, IntoStatus};
 use sid_notify::channels::{EmailChannelError, email_channel};
+use sid_plugin::notification::NotificationChannel;
 use sid_plugin::storage::StorageBackend;
 use sid_proto::sid::v1::admin::{EmailSettings, realm_service_server::RealmService};
 use sid_proto::sid::v1::admin::{
@@ -34,7 +36,7 @@ use sid_proto::sid::v1::admin::{
 };
 use std::sync::Arc;
 use tonic::{Request, Response, Status};
-use tracing::{info, instrument, warn};
+use tracing::{error, instrument};
 
 pub struct RealmServiceImpl {
     tokens: Arc<TokenVerifier>,
@@ -42,6 +44,7 @@ pub struct RealmServiceImpl {
     email: EmailProvider,
     login: LoginSettingsAdmin,
     web: Arc<WebSettingsAdmin>,
+    site: Arc<FederationSite>,
 }
 
 /// The status a web settings refusal answers with.
@@ -89,24 +92,36 @@ fn refusal(e: EmailProviderError) -> Status {
         EmailProviderError::Internal => ApiError::internal().into(),
         EmailProviderError::InvalidField { field, reason } => invalid_field(field, reason),
         EmailProviderError::NotConfigured => not_configured("email"),
+        EmailProviderError::Unusable(why) => {
+            unusable("EMAIL_PROVIDER", "email_provider_config", why)
+        }
+        e @ EmailProviderError::NoOwnAddress => {
+            unusable("ADMINISTRATOR_EMAIL", "profile", e.to_string())
+        }
+        // The provider's own text stays in the log: it names hosts and
+        // accounts the response does not need to carry.
+        EmailProviderError::NotAccepted(e) => dependency_unavailable("email provider", e),
     }
 }
 
 impl RealmServiceImpl {
-    /// `web` is the installation's browser-facing settings, shared with the
-    /// cookie issuer and the UI host that apply them.
+    /// `mail` is the settings the installation sends its mail with; `web` its
+    /// browser-facing settings, shared with the cookie issuer and the UI host
+    /// that apply them; `site` the addresses a domain can be bound to.
     pub fn new(
         storage: Arc<dyn StorageBackend>,
         tokens: Arc<TokenVerifier>,
         revocation: Arc<RevocationCache>,
-        keys: Arc<dyn sid_keys::KeyManager>,
+        mail: MailSettings,
+        site: Arc<FederationSite>,
         web: Arc<WebSettingsAdmin>,
     ) -> Self {
         Self {
+            site,
             tokens,
             revocation,
-            login: LoginSettingsAdmin::new(storage.clone()),
-            email: EmailProvider::new(storage, keys),
+            login: LoginSettingsAdmin::new(storage),
+            email: EmailProvider::new(mail),
             web,
         }
     }
@@ -116,12 +131,25 @@ impl RealmServiceImpl {
     }
 }
 
-/// INVALID_STATE: the stored email provider configuration cannot be used
-/// until an administrator corrects it.
-fn unusable_provider(why: &'static str) -> Status {
-    ApiError::new(ErrorReason::InvalidState, why)
-        .with_precondition("EMAIL_PROVIDER", "email_provider_config", why)
+/// INVALID_STATE: no test message can be sent until an administrator
+/// corrects `subject`.
+fn unusable(kind: &'static str, subject: &'static str, why: String) -> Status {
+    ApiError::new(ErrorReason::InvalidState, why.clone())
+        .with_precondition(kind, subject, why)
         .into()
+}
+
+/// The channel the installation sends on under `cfg`.
+fn sending_channel(
+    cfg: &EmailProviderConfig,
+) -> Result<Arc<dyn NotificationChannel>, EmailProviderError> {
+    email_channel(cfg).map_err(|e| match e {
+        EmailChannelError::XOAuth2Client(e) => {
+            error!(error = %e, "initialize XOAUTH2 HTTP client");
+            EmailProviderError::Internal
+        }
+        e => EmailProviderError::Unusable(e.to_string()),
+    })
 }
 
 // ── gRPC handler implementation ───────────────────────────────────────────────
@@ -157,37 +185,15 @@ impl RealmService for RealmServiceImpl {
             .map_err(refusal)
     }
 
-    #[instrument(skip(self, request), fields(rpc = "TestEmailConnection"))]
-    async fn test_email_connection(&self, request: Request<()>) -> Result<Response<()>, Status> {
+    #[instrument(skip(self, request), fields(rpc = "SendTestEmail"))]
+    async fn send_test_email(&self, request: Request<()>) -> Result<Response<()>, Status> {
         let caller = self.caller(&request).await?;
-        let cfg = self.email.configured(&caller).await.map_err(refusal)?;
-
-        // The same channel the installation sends on.
-        let channel = email_channel(&cfg).map_err(|e| match e {
-            EmailChannelError::XOAuth2Client(e) => internal("initialize XOAUTH2 HTTP client", e),
-            EmailChannelError::XOAuth2Incomplete => {
-                unusable_provider("the XOAUTH2 configuration is incomplete")
-            }
-            EmailChannelError::SmtpInvalid(e) => {
-                warn!(error = %e, "SMTP config invalid for connection test");
-                unusable_provider("the SMTP configuration is invalid")
-            }
-        })?;
-        let health = channel.health().await;
-
-        // The provider's own text stays in the log: it names hosts and
-        // accounts the response does not need to carry.
-        match health {
-            Ok(h) if h.healthy => {
-                info!(host = %cfg.smtp_host, auth = ?cfg.auth_type, "SMTP connection test succeeded");
-                Ok(Response::new(()))
-            }
-            Ok(h) => Err(dependency_unavailable(
-                "email provider",
-                h.message.unwrap_or_default(),
-            )),
-            Err(e) => Err(dependency_unavailable("email provider", e)),
-        }
+        let operation = context(&request)?;
+        self.email
+            .send_test(&caller, operation, sending_channel)
+            .await
+            .map(Response::new)
+            .map_err(refusal)
     }
 
     // ── Settings this build does not implement ───────────────────────────────
@@ -229,7 +235,7 @@ impl RealmService for RealmServiceImpl {
         let caller = self.caller(&request).await?;
         let operation = context(&request)?;
         self.web
-            .update_addresses(&caller, operation, request.into_inner())
+            .update_addresses(&caller, operation, &self.site, request.into_inner())
             .await
             .map(Response::new)
             .map_err(web_refusal)

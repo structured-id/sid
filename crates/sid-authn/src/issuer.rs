@@ -336,7 +336,8 @@ pub async fn ensure_authorization_api_resource(
 }
 
 /// The enrollment API of the issuer at `issuer_url`: the resource indicator
-/// an invite-issuing service's own token targets.
+/// an invite-issuing service's own token targets, and a user's sign-in to an
+/// application that reads which invite was accepted in it.
 pub fn enrollment_api_endpoint(issuer_url: &str) -> String {
     format!("{issuer_url}/enrollment")
 }
@@ -354,7 +355,7 @@ pub async fn ensure_enrollment_api_resource(
         issuer,
         "Enrollment API",
         &enrollment_api_endpoint(&issuer.canonical_url),
-        &sid_core::models::INVITE_ACTIONS,
+        &sid_core::models::ENROLLMENT_API_SCOPES,
         "enrollment_api_resource.created",
     )
     .await
@@ -414,6 +415,7 @@ pub async fn ensure_issuer_resource(
         system: None,
         // The installation serves it itself.
         operated_by_organization: true,
+        pages: None,
         revision: 0,
         created_at: now,
         updated_at: now,
