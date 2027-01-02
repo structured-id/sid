@@ -56,6 +56,12 @@ pub const PRESENTATION_CLAIM: &str = "https://structured.id/claims/binding-prese
 /// participant certificate and it grants nothing.
 pub const ISSUER_SITE_CLAIM: &str = "https://structured.id/claims/binding-issuer-site";
 
+/// The ID Token claim beside [`PRESENTATION_CLAIM`] that confirms the
+/// recipient's invitation was delivered to the holder signed in, for this
+/// entry alone ([`InvitationConfirmation`](super::InvitationConfirmation)).
+pub const INVITATION_CONFIRMATION_CLAIM: &str =
+    "https://structured.id/claims/invitation-confirmation";
+
 /// The token fields the issuer owns: identity and routing, validity, session
 /// and token identity, authentication evidence, key and delegation binding,
 /// effective authorization, the protocol's own fields (RFC 7519 §4.1,
@@ -65,6 +71,7 @@ pub const ISSUER_SITE_CLAIM: &str = "https://structured.id/claims/binding-issuer
 pub const SYSTEM_TOKEN_FIELDS: &[&str] = &[
     PRESENTATION_CLAIM,
     ISSUER_SITE_CLAIM,
+    INVITATION_CONFIRMATION_CLAIM,
     "iss",
     "sub",
     "aud",

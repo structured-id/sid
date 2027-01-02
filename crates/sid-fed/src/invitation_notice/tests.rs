@@ -116,7 +116,7 @@ fn confirmation() -> Confirmation {
     }
 }
 
-fn expected() -> ExpectedConfirmation<'static> {
+fn expected() -> ExpectedConfirmation {
     ExpectedConfirmation {
         receiver: ReceivingSite {
             organization: receiving().0,
@@ -124,7 +124,7 @@ fn expected() -> ExpectedConfirmation<'static> {
         },
         invitation: id(1),
         binding: id(7),
-        request: REQUEST,
+        request: statement_digest(REQUEST),
     }
 }
 

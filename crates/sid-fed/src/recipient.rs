@@ -485,6 +485,17 @@ pub trait PresentedIdentities: Send + Sync {
         at: SystemTime,
     ) -> Result<crate::invitation_notice::ReceivingSite, RecipientError>;
 
+    /// The confirmation `jws` that an invitation was delivered to the Binding
+    /// of the sign-in `expected`; see
+    /// [`Recipient::accept_invitation_confirmation`].
+    async fn accept_invitation_confirmation(
+        &self,
+        jws: &[u8],
+        expected: &crate::invitation_notice::ExpectedConfirmation,
+        policy: &StatusPolicy,
+        at: SystemTime,
+    ) -> Result<(), RecipientError>;
+
     /// A site's question `jws` whether the fields it was given still hold,
     /// accepted as that site's own; see
     /// [`Recipient::accept_freshness_request`].
@@ -1759,7 +1770,7 @@ impl<V: Verdict> Recipient<V> {
     pub async fn accept_invitation_confirmation(
         &self,
         jws: &[u8],
-        expected: &crate::invitation_notice::ExpectedConfirmation<'_>,
+        expected: &crate::invitation_notice::ExpectedConfirmation,
         policy: &StatusPolicy,
         at: SystemTime,
     ) -> Result<(), RecipientError> {
@@ -1907,6 +1918,16 @@ impl<V: Verdict> PresentedIdentities for Recipient<V> {
         at: SystemTime,
     ) -> Result<crate::invitation_notice::ReceivingSite, RecipientError> {
         Recipient::accept_invitation_receipt(self, jws, sent, policy, at).await
+    }
+
+    async fn accept_invitation_confirmation(
+        &self,
+        jws: &[u8],
+        expected: &crate::invitation_notice::ExpectedConfirmation,
+        policy: &StatusPolicy,
+        at: SystemTime,
+    ) -> Result<(), RecipientError> {
+        Recipient::accept_invitation_confirmation(self, jws, expected, policy, at).await
     }
 
     async fn accept_freshness_request(

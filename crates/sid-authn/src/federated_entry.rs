@@ -19,7 +19,7 @@ use jsonwebtoken::jwk::JwkSet;
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use sid_core::models::session::AcceptedEvidence;
-use sid_core::models::{AuthLevel, SiteEnrollment};
+use sid_core::models::{AuthLevel, InvitationConfirmation, SiteEnrollment};
 use sid_keys::KeyManager;
 use sid_plugin::CeremonyStateStore;
 
@@ -40,9 +40,20 @@ pub use sid_core::models::claim_mapping::PRESENTATION_CLAIM;
 /// certificate beside the presentation.
 pub use sid_core::models::claim_mapping::ISSUER_SITE_CLAIM;
 
-/// The presentation an ID Token carried and the issuing site's enrollment
-/// beside it.
-type Carried = (Option<Vec<u8>>, Option<SiteEnrollment>);
+/// The ID Token claim confirming that the invitation the entry named was
+/// delivered to the holder signed in.
+pub use sid_core::models::claim_mapping::INVITATION_CONFIRMATION_CLAIM;
+
+/// What an ID Token carried for the caller to verify, as received.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Carried {
+    /// The Binding presentation, when it carried one.
+    presentation: Option<Vec<u8>>,
+    /// The issuing site's enrollment beside it.
+    issuer_site: Option<SiteEnrollment>,
+    /// The confirmation of the invitation the entry named.
+    invitation_confirmation: Option<InvitationConfirmation>,
+}
 
 /// The enrollment an [`ISSUER_SITE_CLAIM`] value carries: an `x5c` array of
 /// standard base64 DER (RFC 7517 §4.7), the site's certificate first, within
@@ -258,6 +269,8 @@ impl<H: ?Sized> std::fmt::Debug for SignedEntry<'_, H> {
 pub struct SignedRequest {
     /// The signed statement: a General JWS JSON object.
     pub statement: Vec<u8>,
+    /// The digest a statement made for this one sign-in names it by.
+    pub digest: [u8; 32],
     pub condition: Option<Vec<u8>>,
 }
 
@@ -319,6 +332,8 @@ struct Pending {
     deadline: Timestamp,
     /// The condition the signed request offered, kept for the return.
     condition: Option<Vec<u8>>,
+    /// The digest of the signed request; none when nothing was signed.
+    signed: Option<[u8; 32]>,
 }
 
 /// How far a returned entry has come, kept under the browser's binding so a
@@ -342,10 +357,7 @@ enum Progress {
         pending: Pending,
         subject: String,
         evidence: AcceptedEvidence,
-        /// The Binding presentation the ID Token carried, when it carried one.
-        presentation: Option<Vec<u8>>,
-        /// The issuing site's enrollment beside it.
-        issuer_site: Option<SiteEnrollment>,
+        carried: Carried,
     },
     /// An exchange may have spent the code without a retained answer: the
     /// entry can only be started again, continuing where it would have and
@@ -408,6 +420,14 @@ pub struct Returned {
     /// The condition the entry's signed request offered, as its signer
     /// encoded it; none when it offered no held answer.
     pub condition: Option<Vec<u8>>,
+    /// The digest of the entry's signed request; none when the entry carried
+    /// none.
+    pub signed: Option<[u8; 32]>,
+    /// The confirmation the ID Token carried that the invitation the entry
+    /// named was delivered to this holder. NOT verified here: the caller
+    /// holds it to the authority it told of the invitation and, when that
+    /// authority signed it, to [`Self::signed`].
+    pub invitation_confirmation: Option<InvitationConfirmation>,
 }
 
 /// Why an entry did not complete. Every case completes nothing.
@@ -566,6 +586,7 @@ impl FederatedEntry {
         let deadline = Timestamp::now()
             + SignedDuration::try_from(PENDING_TTL).expect("the pending lifetime fits");
         let mut condition = None;
+        let mut digest = None;
         let claims = match signer {
             Some(signer) => {
                 let signed = signer
@@ -584,6 +605,7 @@ impl FederatedEntry {
                     .await
                     .map_err(EntryError::Signer)?;
                 condition = signed.condition;
+                digest = Some(signed.digest);
                 let statement: serde_json::Value = serde_json::from_slice(&signed.statement)
                     .map_err(|e| EntryError::Signer(format!("the signed request: {e}")))?;
                 Some(
@@ -635,6 +657,7 @@ impl FederatedEntry {
                     request: request.clone(),
                     deadline,
                     condition,
+                    signed: digest,
                 }),
                 deadline,
             )
@@ -832,29 +855,28 @@ impl FederatedEntry {
                 Progress::Ended => return Err(EntryError::Unknown),
                 Progress::Received { pending, id_token } => {
                     let pending = pending.clone();
-                    let (subject, evidence, (presentation, issuer_site)) =
-                        match self.validate(id_token, &pending).await {
-                            Ok(validated) => validated,
-                            Err(e @ EntryError::Token(_)) => {
-                                if self
-                                    .pending
-                                    .replace(&key, &read, &Progress::Ended, pending.deadline)
-                                    .await?
-                                    .is_none()
-                                {
-                                    // Another return moved the entry on.
-                                    continue;
-                                }
-                                return Err(e);
+                    let (subject, evidence, carried) = match self.validate(id_token, &pending).await
+                    {
+                        Ok(validated) => validated,
+                        Err(e @ EntryError::Token(_)) => {
+                            if self
+                                .pending
+                                .replace(&key, &read, &Progress::Ended, pending.deadline)
+                                .await?
+                                .is_none()
+                            {
+                                // Another return moved the entry on.
+                                continue;
                             }
-                            Err(e) => return Err(e),
-                        };
+                            return Err(e);
+                        }
+                        Err(e) => return Err(e),
+                    };
                     let next = Progress::Exchanged {
                         pending: pending.clone(),
                         subject,
                         evidence,
-                        presentation,
-                        issuer_site,
+                        carried,
                     };
                     self.pending
                         .replace(&key, &read, &next, pending.deadline)
@@ -864,8 +886,7 @@ impl FederatedEntry {
                     pending,
                     subject,
                     evidence,
-                    presentation,
-                    issuer_site,
+                    carried,
                 } => {
                     return Ok(Returned {
                         subject: subject.clone(),
@@ -874,11 +895,13 @@ impl FederatedEntry {
                         requested: pending.request.clone(),
                         operation,
                         deadline: pending.deadline,
-                        presentation: presentation.clone(),
-                        issuer_site: issuer_site.clone(),
+                        presentation: carried.presentation.clone(),
+                        issuer_site: carried.issuer_site.clone(),
                         challenge: pending.nonce.clone(),
                         verifier_context: pending.redirect_uri.clone(),
                         condition: pending.condition.clone(),
+                        signed: pending.signed,
+                        invitation_confirmation: carried.invitation_confirmation.clone(),
                     });
                 }
             }
@@ -932,9 +955,8 @@ impl FederatedEntry {
 
     /// The subject and evidence of `token`, the ID Token answered for
     /// `pending`, validated against the trusted issuer (OpenID Connect Core
-    /// 1.0 §3.1.3.7), with the Binding presentation it carries, if any, and
-    /// the issuing installation's participant certificate beside it. Both
-    /// are only taken out of the token here.
+    /// 1.0 §3.1.3.7), with what it carries for the caller, which is only
+    /// taken out of the token here.
     async fn validate(
         &self,
         token: &str,
@@ -999,8 +1021,22 @@ impl FederatedEntry {
                 ));
             }
         };
-        let issuer_site = issuer_site(claims.get(ISSUER_SITE_CLAIM))?;
-        Ok((subject, evidence, (presentation, issuer_site)))
+        let invitation_confirmation = claims
+            .get(INVITATION_CONFIRMATION_CLAIM)
+            .map(|claim| {
+                InvitationConfirmation::from_claim(claim)
+                    .ok_or_else(|| EntryError::Token("a malformed invitation confirmation".into()))
+            })
+            .transpose()?;
+        Ok((
+            subject,
+            evidence,
+            Carried {
+                presentation,
+                issuer_site: issuer_site(claims.get(ISSUER_SITE_CLAIM))?,
+                invitation_confirmation,
+            },
+        ))
     }
 
     /// The store key of `state` started in the browser holding `browser`:

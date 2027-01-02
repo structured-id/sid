@@ -29,10 +29,12 @@ use sid_core::models::admitted_disclosure::{
 use sid_core::models::consent::ClaimRequest;
 use sid_core::models::{
     ActorFence, AuditEntry, ClientRegistration, ConnectionOwner, EnrollmentGate, EntryConnection,
-    OidcIssuer, OrgId, Origin, PrincipalAssignmentFence, PrincipalType, Profile, ProfileId,
+    InvitationConfirmation, InviteId, InviteReceiver, OidcIssuer, OrgId, Origin, PresentedInvite,
+    PrincipalAssignmentFence, PrincipalType, Profile, ProfileId, StatusPolicy,
     federated_subject_value,
 };
 use sid_fed::binding_passport::{AssuranceLevel, Passport};
+use sid_fed::invitation_notice::{ExpectedConfirmation, ReceivingSite};
 use sid_fed::presentation::Expected;
 use sid_fed::recipient::{PresentedIdentities, RecipientError};
 use sid_plugin::storage::StorageBackend;
@@ -167,6 +169,19 @@ pub struct Pending<'a> {
     /// Whether the installation takes registrations now: with the switch
     /// off an identity without an account here gets none.
     pub registration_enabled: bool,
+    /// The invitation the entry named, with the confirmation returned for
+    /// it; none when the entry named none or nothing was confirmed.
+    pub invitation: Option<ReturnedInvitation<'a>>,
+}
+
+/// An invitation of this installation an entry named and the confirmation,
+/// as received, that it was delivered to the holder signed in.
+#[derive(Debug, Clone, Copy)]
+pub struct ReturnedInvitation<'a> {
+    pub id: InviteId,
+    pub confirmation: &'a InvitationConfirmation,
+    /// The digest of the request signed for this entry.
+    pub request: [u8; 32],
 }
 
 impl<'a> From<&'a Returned> for Pending<'a> {
@@ -180,8 +195,85 @@ impl<'a> From<&'a Returned> for Pending<'a> {
             condition: returned.condition.as_deref(),
             use_scope: None,
             registration_enabled: false,
+            invitation: match (
+                returned.requested.invitation,
+                &returned.invitation_confirmation,
+                returned.signed,
+            ) {
+                (Some(id), Some(confirmation), Some(request)) => Some(ReturnedInvitation {
+                    id,
+                    confirmation,
+                    request,
+                }),
+                _ => None,
+            },
         }
     }
+}
+
+/// `invitation`, as the invitation the registration of the Binding `subject`
+/// presents: only when the authority this installation told of it confirmed
+/// that this very holder is the one it was delivered to. The platform
+/// confirms its own users' Personal Profiles, by the token it signed them in
+/// with; an organization's site confirms only that organization's, by its own
+/// signature over this sign-in, whoever carried it here. Anything else
+/// confirms nothing and the entry goes on without an invitation; whether the
+/// invitation still stands is decided where it is used.
+async fn confirmed_invite(
+    storage: &dyn StorageBackend,
+    identities: &dyn PresentedIdentities,
+    connection: &EntryConnection,
+    (subject, source): (Uuid, Option<SourceAuthority>),
+    invitation: ReturnedInvitation<'_>,
+    policy: &StatusPolicy,
+    at: SystemTime,
+) -> Result<Option<PresentedInvite>, Refused> {
+    let Some(receiver) = storage
+        .get_invite(invitation.id)
+        .await
+        .map_err(unavailable)?
+        .and_then(|invite| invite.receiver)
+    else {
+        return Ok(None);
+    };
+    let confirmed = match (receiver, invitation.confirmation, source) {
+        (InviteReceiver::Platform, InvitationConfirmation::Issuer(named), None) => {
+            // The issuer that signs in identities of more than one origin.
+            connection.client_registration == ClientRegistration::FederationSite
+                && connection.source.is_none()
+                && *named == invitation.id
+        }
+        (
+            InviteReceiver::Site { organization, site },
+            InvitationConfirmation::Site(jws),
+            Some(source),
+        ) if source.organization == organization => {
+            let expected = ExpectedConfirmation {
+                receiver: ReceivingSite { organization, site },
+                invitation: invitation.id.into_uuid(),
+                binding: subject,
+                request: invitation.request,
+            };
+            match identities
+                .accept_invitation_confirmation(jws, &expected, policy, at)
+                .await
+            {
+                Ok(()) => true,
+                // The evidence to decide on is missing now, not refused.
+                Err(e) if e.undecided() => return Err(unavailable(e)),
+                Err(e) => {
+                    tracing::warn!(
+                        invitation = %invitation.id,
+                        error = %e,
+                        "federated entry: the invitation's confirmation is refused"
+                    );
+                    false
+                }
+            }
+        }
+        _ => false,
+    };
+    Ok(confirmed.then_some(PresentedInvite::ConfirmedHolder(invitation.id)))
 }
 
 /// The use scope of an entry continuing the authorization of the local
@@ -777,9 +869,24 @@ pub async fn admit(
             .map_err(record_refusal)?
     } else {
         let creation = if returned.registration_enabled {
+            let invite = match returned.invitation {
+                Some(invitation) => {
+                    confirmed_invite(
+                        storage,
+                        identities,
+                        connection,
+                        (subject, accepted.source),
+                        invitation,
+                        &settings.status_policy,
+                        at,
+                    )
+                    .await?
+                }
+                None => None,
+            };
             Creation::SelfRegistration(EnrollmentGate {
                 email: verified_email(&disclosed, &attested).map(str::to_owned),
-                invite: None,
+                invite,
             })
         } else {
             Creation::Closed

@@ -127,6 +127,32 @@ fn a_site_request_for_its_entry_verifies() {
     assert!(verified.claims.is_empty());
 }
 
+// The digest a statement made for one sign-in names the request by is the
+// same for the site that signed it and for an issuer that read it out of an
+// authorization request, which writes the envelope out anew; another request
+// has another one. Bug prevented: a confirmation of the issuer refused
+// because the envelope's members came back in another order.
+#[test]
+fn a_request_keeps_its_digest_through_an_authorization_request() {
+    let request = requested(vec![claim("given_name", ClaimLevel::Required)]);
+    let mut envelope: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_slice(&signed_by(&request.payload(), SITE_KEY)).unwrap();
+    // Spelled otherwise than it was signed: the members in reverse.
+    let members: Vec<String> = std::mem::take(&mut envelope)
+        .into_iter()
+        .rev()
+        .map(|(name, value)| format!("{}:{value}", serde_json::json!(name)))
+        .collect();
+    let parameter = format!(
+        r#"{{"id_token":{{"presentation":{{"{REQUEST_MEMBER}":{{ {} }}}}}}}}"#,
+        members.join(" , ")
+    );
+    let received = carried(&parameter, "presentation").unwrap().unwrap();
+    let read = verify(&received, &ENTRY).unwrap();
+    assert_eq!(read.digest(), request.digest());
+    assert_ne!(requested(Vec::new()).digest(), request.digest());
+}
+
 // The statement belongs to one entry: any of its parameters replaced in the
 // request it arrives with, another site's key, an end passed or too far, or
 // a claim's level changed after signing is refused. Bug prevented: a

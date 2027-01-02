@@ -184,6 +184,31 @@ fn a_receiver_is_read_from_its_columns_only() {
     }
 }
 
+// A confirmation survives the token that carries it in both forms, and a
+// value of neither form is none. Bug prevented: the issuer's own word taken
+// for a site's signed one, or the reverse.
+#[test]
+fn a_confirmation_keeps_its_form_in_a_token() {
+    let own = InvitationConfirmation::Issuer(InviteId::generate());
+    let signed = InvitationConfirmation::Site(br#"{"payload":"e30","signatures":[]}"#.to_vec());
+    for confirmation in [own, signed] {
+        let claim = confirmation.claim().unwrap();
+        assert_eq!(
+            InvitationConfirmation::from_claim(&claim),
+            Some(confirmation)
+        );
+    }
+    for other in [
+        serde_json::json!("no identifier"),
+        serde_json::json!(1),
+        serde_json::json!([]),
+        serde_json::Value::Null,
+    ] {
+        assert_eq!(InvitationConfirmation::from_claim(&other), None, "{other}");
+    }
+    assert_eq!(InvitationConfirmation::Site(b"text".to_vec()).claim(), None);
+}
+
 #[test]
 fn test_invite_serde_roundtrip() {
     let invite = make_test_invite();

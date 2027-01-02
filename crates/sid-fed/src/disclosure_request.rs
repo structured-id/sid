@@ -357,6 +357,15 @@ impl DisclosureRequest {
         serde_json::to_vec(&Value::Object(statement)).unwrap_or_default()
     }
 
+    /// The SHA-256 digest of [`Self::payload`], what a statement made for
+    /// this one sign-in names it by. Over the payload and not the envelope,
+    /// which an authorization request carries as JSON and may write out
+    /// again on the way.
+    pub fn digest(&self) -> [u8; 32] {
+        use sha2::Digest;
+        sha2::Sha256::digest(self.payload()).into()
+    }
+
     /// Parse the payload: exactly the members of a version 1 disclosure
     /// request, each in its exact form, in the one spelling
     /// [`Self::payload`] writes. An unknown member is refused.

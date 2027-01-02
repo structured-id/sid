@@ -294,8 +294,9 @@ pub struct Confirmation {
     pub invitation: Uuid,
     /// The Binding the holder presents to the inviting organization.
     pub binding: Uuid,
-    /// The [`statement_digest`] of the request the inviting site signed for
-    /// this sign-in: confirmed for no other.
+    /// The digest of the request the inviting site signed for this sign-in
+    /// ([`DisclosureRequest::digest`](crate::disclosure_request::DisclosureRequest::digest)):
+    /// confirmed for no other.
     pub request: [u8; 32],
 }
 
@@ -303,14 +304,14 @@ pub struct Confirmation {
 /// each part comes from its own records or from what it verified, none from
 /// the confirmation.
 #[derive(Debug, Clone, Copy)]
-pub struct ExpectedConfirmation<'a> {
+pub struct ExpectedConfirmation {
     /// Who took the invitation's notice.
     pub receiver: ReceivingSite,
     pub invitation: Uuid,
     /// The Binding of the verified presentation.
     pub binding: Uuid,
-    /// The request signed for this sign-in, exactly as sent.
-    pub request: &'a [u8],
+    /// The digest of the request signed for this sign-in.
+    pub request: [u8; 32],
 }
 
 impl Confirmation {
@@ -347,7 +348,7 @@ impl Confirmation {
 
     /// The confirmation is about exactly the sign-in `expected`: by the site
     /// that took the notice, for that invitation, Binding and request.
-    pub fn about(&self, expected: &ExpectedConfirmation<'_>) -> Result<(), SiteStatementError> {
+    pub fn about(&self, expected: &ExpectedConfirmation) -> Result<(), SiteStatementError> {
         let other = SiteStatementError::About;
         let receiver = ReceivingSite {
             organization: self.by.organization,
@@ -362,7 +363,7 @@ impl Confirmation {
         if self.binding != expected.binding {
             return Err(other("Binding"));
         }
-        if self.request != statement_digest(expected.request) {
+        if self.request != expected.request {
             return Err(other("request"));
         }
         Ok(())

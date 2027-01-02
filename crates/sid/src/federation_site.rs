@@ -891,6 +891,7 @@ impl FederationSite {
         })?;
         Ok(sid_authn::federated_entry::SignedRequest {
             statement: signed,
+            digest: statement.digest(),
             condition: statement.held_disclosure.map(|_| payload),
         })
     }

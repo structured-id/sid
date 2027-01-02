@@ -22,6 +22,8 @@ use sid_plugin::entry_connection::EntryConnectionStore;
 use super::*;
 use crate::test_support::storage;
 
+mod invitation;
+
 const ISSUER: &str = "https://source.sid.example.com/i/0123456789abcdef0123456789abcdef";
 const CHALLENGE: &str = "n-0S6_WzA2Mj";
 
@@ -183,6 +185,7 @@ impl Installed {
                 condition: None,
                 use_scope: None,
                 registration_enabled: true,
+                invitation: None,
             },
             SystemTime::now(),
         )
@@ -207,6 +210,7 @@ impl Installed {
                 condition: None,
                 use_scope: None,
                 registration_enabled: true,
+                invitation: None,
             },
             SystemTime::now(),
         )
@@ -511,6 +515,7 @@ impl Installed {
                 condition: None,
                 use_scope: None,
                 registration_enabled: true,
+                invitation: None,
             },
             SystemTime::now(),
         )
@@ -579,6 +584,7 @@ async fn a_sources_confirmation_is_kept_with_what_it_confirms() {
                     condition: None,
                     use_scope: None,
                     registration_enabled: true,
+                    invitation: None,
                 },
                 SystemTime::now(),
             )
@@ -706,6 +712,7 @@ async fn a_first_entry_shows_its_domain_by_a_verified_address_only() {
                     condition: None,
                     use_scope: None,
                     registration_enabled,
+                    invitation: None,
                 },
                 SystemTime::now(),
             )
@@ -863,6 +870,7 @@ async fn an_own_application_reads_the_signed_answer_of_its_entry() {
                     condition: None,
                     use_scope: Some(application),
                     registration_enabled: true,
+                    invitation: None,
                 },
                 SystemTime::now(),
             )
@@ -1090,6 +1098,7 @@ async fn a_lost_held_answer_is_recovered_and_a_wrong_reference_refused() {
                     condition: condition.as_deref(),
                     use_scope: Some(scope),
                     registration_enabled: true,
+                    invitation: None,
                 },
                 SystemTime::now(),
             )
@@ -1272,6 +1281,7 @@ async fn a_lost_held_answer_is_recovered_and_a_wrong_reference_refused() {
             condition: Some(&offered),
             use_scope: Some(scope),
             registration_enabled: true,
+            invitation: None,
         },
         SystemTime::now(),
     )
@@ -1637,6 +1647,7 @@ async fn one_corporate_profile_is_one_record_over_both_routes() {
                 condition: None,
                 use_scope: None,
                 registration_enabled: true,
+                invitation: None,
             },
             SystemTime::now(),
         )
@@ -1711,6 +1722,8 @@ fn returned(i: &Installed, subject: &str, presentation: Option<Vec<u8>>) -> Retu
         challenge: CHALLENGE.into(),
         verifier_context: i.connection.callback.clone(),
         condition: None,
+        signed: None,
+        invitation_confirmation: None,
     }
 }
 

@@ -255,6 +255,43 @@ impl PresentedInvite {
     }
 }
 
+/// The word of the authority an invite's notice went to that the holder
+/// signing in is the one it was delivered to. Received is not verified: the
+/// inviting installation holds it to the authority it told
+/// ([`Invite::receiver`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum InvitationConfirmation {
+    /// The issuer that signed the holder in confirms it itself, its token's
+    /// signature and nonce binding it to this sign-in: the platform, for its
+    /// own users.
+    Issuer(InviteId),
+    /// The installation that took the notice signed it, whoever carried it
+    /// here: a JWS in General JSON Serialization.
+    Site(Vec<u8>),
+}
+
+impl InvitationConfirmation {
+    /// The confirmation as an ID Token carries it: an identifier or the
+    /// signed object. `None` for a statement that is no JSON object.
+    pub fn claim(&self) -> Option<serde_json::Value> {
+        match self {
+            Self::Issuer(invite) => Some(invite.to_string().into()),
+            Self::Site(jws) => serde_json::from_slice(jws)
+                .ok()
+                .filter(serde_json::Value::is_object),
+        }
+    }
+
+    /// The confirmation `claim` carries; `None` for a value of neither form.
+    pub fn from_claim(claim: &serde_json::Value) -> Option<Self> {
+        match claim {
+            serde_json::Value::String(id) => id.parse().ok().map(Self::Issuer),
+            serde_json::Value::Object(_) => serde_json::to_vec(claim).ok().map(Self::Site),
+            _ => None,
+        }
+    }
+}
+
 /// The longest label an invited user is shown, in bytes of UTF-8.
 pub const MAX_INVITE_LABEL: usize = 256;
 
@@ -352,8 +389,7 @@ pub struct Invite {
     pub display: Option<InviteDisplay>,
 
     /// Who is told of the invite in another installation's place; `None`
-    /// before the first attempt, for a username only the platform keeps, and
-    /// for an invite delivered here or by hand.
+    /// before the first attempt and for an invite delivered here or by hand.
     #[serde(default)]
     pub receiver: Option<InviteReceiver>,
 

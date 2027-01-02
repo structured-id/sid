@@ -144,7 +144,9 @@ impl Noticing {
 
 // The platform is handed a notice only this site could sign: the invitation
 // by its reference, the name in its canonical spelling, and where it is
-// opened. The code is in neither it nor the answer, which names no receiver;
+// opened; the platform is kept as who was told, the only one whose word of
+// the holder counts later. The code is in neither the notice nor the answer,
+// which names no receiver;
 // a local account spelled alike is told nothing. Bug prevented: the code
 // travelling through another installation, or a global name taken for a local
 // one.
@@ -174,6 +176,10 @@ async fn the_platform_is_told_of_an_invitation_for_a_global_name() {
     assert_eq!(notice.inviter, "b.sid.example.com");
     assert_eq!(notice.application.as_deref(), Some("Shop & Co"));
     let stored = n.site.storage.get_invite(invite).await.unwrap().unwrap();
+    assert_eq!(
+        stored.receiver,
+        Some(sid_core::models::InviteReceiver::Platform)
+    );
     assert_eq!(notice.ends_at, stored.expires_at.map(Timestamp::as_second));
     let payload = String::from_utf8(notice.payload()).unwrap();
     assert!(!payload.contains(&stored.code));

@@ -172,13 +172,19 @@ fn a_standard_claim_takes_no_transform() {
 /// The issuer's own named claim is one of its fields, although only the ID
 /// Token carries it.
 #[test]
-fn the_binding_presentation_is_an_issuer_field() {
-    assert_eq!(
-        validate(&[mapping("literal(forged)", PRESENTATION_CLAIM)]),
-        Err(ClaimContractError::SystemField {
-            target: PRESENTATION_CLAIM.to_string()
-        }),
-    );
+fn the_federated_entry_claims_are_issuer_fields() {
+    for claim in [
+        PRESENTATION_CLAIM,
+        ISSUER_SITE_CLAIM,
+        INVITATION_CONFIRMATION_CLAIM,
+    ] {
+        assert_eq!(
+            validate(&[mapping("literal(forged)", claim)]),
+            Err(ClaimContractError::SystemField {
+                target: claim.to_string()
+            }),
+        );
+    }
 }
 
 /// A destination has one producer: a second mapping to it is a conflict,

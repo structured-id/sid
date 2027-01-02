@@ -113,10 +113,10 @@ impl InvitationNotices {
     /// leads to `application`. Signed anew each time; an authority takes a
     /// notice once by its site and invitation.
     ///
-    /// An authority a lookup names is kept with the invite in `storage`
-    /// before it is told anything: an attempt whose outcome is unknown may
-    /// have been taken, so no later one goes to another authority, whatever
-    /// the domain publishes by then.
+    /// The authority is kept with the invite in `storage` before it is told
+    /// anything: an attempt whose outcome is unknown may have been taken, so
+    /// no later one goes to another authority, whatever the domain publishes
+    /// by then, and no other one's word of the holder counts.
     pub async fn notify(
         &self,
         storage: &dyn StorageBackend,
@@ -125,8 +125,8 @@ impl InvitationNotices {
         application: Option<&str>,
     ) -> Result<(), NotifyError> {
         let looked_up = match &to {
-            // Only the platform keeps these names, so there is nothing to
-            // look up or to keep.
+            // A name without a domain is only the platform's: nothing to look
+            // up.
             Invited::Username(name) => name
                 .split_once('#')
                 .map(|(_, domain)| (domain, Unpublished::AskDomain)),
@@ -138,12 +138,9 @@ impl InvitationNotices {
         let route = match looked_up {
             None => Route::Platform,
             Some(_) if invite.receiver == Some(InviteReceiver::Platform) => Route::Platform,
-            Some((domain, unpublished)) => {
-                let route = self.route(domain, unpublished).await?;
-                self.keep(storage, invite, route.receiver()).await?;
-                route
-            }
+            Some((domain, unpublished)) => self.route(domain, unpublished).await?,
         };
+        self.keep(storage, invite, route.receiver()).await?;
         let notice = self.site.invitation_notice(invite, to, application).await?;
         match route {
             // The platform answers no receipt: it is known by its address,

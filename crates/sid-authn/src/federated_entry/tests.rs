@@ -265,6 +265,9 @@ async fn begin(entry: &FederatedEntry, request: &EntryRequest) -> Browser {
 #[derive(Default)]
 struct Recorder(std::sync::Mutex<Vec<String>>);
 
+/// The digest the recorder names every request by.
+const SIGNED: [u8; 32] = [6; 32];
+
 #[async_trait::async_trait]
 impl EntrySigner for Recorder {
     // This recorder's held answer is the condition it keeps, as given.
@@ -293,6 +296,7 @@ impl EntrySigner for Recorder {
         // A held answer offered is kept as the entry's condition, as given.
         Ok(SignedRequest {
             statement: serde_json::to_vec(&signed).unwrap(),
+            digest: SIGNED,
             condition: entry.held_answer.map(<[u8]>::to_vec),
         })
     }
@@ -479,6 +483,52 @@ async fn a_presentation_claim_that_is_not_an_object_fails_the_entry() {
             "{claim}: {refused:?}"
         );
     }
+}
+
+// The return hands over the confirmation of the invitation its entry named,
+// in the form it came, with the digest of the request the site signed for
+// this entry; a retry gets the same, and a value of neither form fails the
+// entry. Bug prevented: a confirmation the caller cannot hold to this very
+// sign-in, or one lost when the return is repeated.
+#[tokio::test]
+async fn a_return_hands_over_the_invitations_confirmation() {
+    use sid_core::models::{InvitationConfirmation, InviteId};
+    let issuer = TestIssuer::start().await;
+    let entry = entry(&issuer);
+    let recorder = Recorder::default();
+    let invitation = InviteId::generate();
+    let request = EntryRequest {
+        invitation: Some(invitation),
+        ..EntryRequest::default()
+    };
+    let begin = || async {
+        Browser::of(
+            entry
+                .start(REDIRECT, CONTINUATION, &request, Some(&recorder), None)
+                .await
+                .unwrap(),
+        )
+    };
+    for confirmation in [
+        InvitationConfirmation::Issuer(invitation),
+        InvitationConfirmation::Site(br#"{"payload":"e30","signatures":[]}"#.to_vec()),
+    ] {
+        let browser = begin().await;
+        issuer.issue_for(
+            &browser.url,
+            json!({ INVITATION_CONFIRMATION_CLAIM: confirmation.claim().unwrap() }),
+        );
+        let returned = browser.complete(&entry, "c", REDIRECT).await.unwrap();
+        assert_eq!(returned.invitation_confirmation, Some(confirmation));
+        assert_eq!(returned.signed, Some(SIGNED));
+        let again = browser.complete(&entry, "c", REDIRECT).await.unwrap();
+        assert_eq!(again, returned);
+    }
+
+    let browser = begin().await;
+    issuer.issue_for(&browser.url, json!({ INVITATION_CONFIRMATION_CLAIM: 1 }));
+    let refused = browser.complete(&entry, "c", REDIRECT).await;
+    assert!(matches!(refused, Err(EntryError::Token(_))), "{refused:?}");
 }
 
 // A return names what its entry asked the issuer for, so the caller can tell
