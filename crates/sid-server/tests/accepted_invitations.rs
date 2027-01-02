@@ -69,6 +69,9 @@ macro_rules! on_stores {
     };
 }
 
+#[path = "accepted_invitations/confirmed_return.rs"]
+mod confirmed_return;
+
 struct Installation {
     served: ServedIssuer,
     enrollment: Arc<EnrollmentServiceImpl>,
@@ -288,7 +291,11 @@ impl Installation {
     async fn sign_in(&self, named: &[(&str, &str)]) -> SignIn {
         let mut extra = vec![("resource", self.resource.indicator.as_str())];
         extra.extend_from_slice(named);
-        let sent = self.served.browse(SCOPE, &extra).await;
+        self.answered(self.served.browse(SCOPE, &extra).await).await
+    }
+
+    /// What the sign-in that `sent` the browser on came to.
+    async fn answered(&self, sent: url::Url) -> SignIn {
         let query: HashMap<String, String> = sent.query_pairs().into_owned().collect();
         if let Some(code) = query.get("code") {
             return SignIn::Code(code.clone());
@@ -385,8 +392,13 @@ impl Installation {
     async fn assert_accepted(&self, access: &str, invite: &Invite, data: Option<&[u8]>) {
         let (status, body) = self.read(access).await;
         assert_eq!(status, 200, "{body}");
-        let field = |snake: &str, camel: &str| body.get(snake).or(body.get(camel)).cloned();
         assert_eq!(body["subject"], self.served.profile.id.to_string());
+        self.assert_result(&body, invite, data);
+    }
+
+    /// `body` is the result of `invite` with exactly `data`.
+    fn assert_result(&self, body: &Value, invite: &Invite, data: Option<&[u8]>) {
+        let field = |snake: &str, camel: &str| body.get(snake).or(body.get(camel)).cloned();
         let id = field("invite_id", "inviteId").expect("the invite");
         // ProtoJSON writes `bytes` as standard base64.
         let bytes = |value: &Value| {

@@ -106,10 +106,13 @@ pub(crate) async fn serve(
         Duration::from_secs(900),
         cache.clone(),
     ));
-    let issuers = Arc::new(IssuerRegistry::new(
-        storage.clone(),
-        common::test_key_manager(),
-    ));
+    // An installation whose base issuer `storage` already holds is served at
+    // its root, any other at the path of its issuer.
+    let issuers = Arc::new(
+        IssuerRegistry::new(storage.clone(), common::test_key_manager()).with_base_issuer(&issuer),
+    );
+    let path = url::Url::parse(&issuer.canonical_url).unwrap();
+    let path = path.path().trim_end_matches('/');
     let auth = common::auth_service(
         storage.clone(),
         cache,
@@ -171,7 +174,7 @@ pub(crate) async fn serve(
     ServedIssuer {
         storage,
         auth,
-        base: format!("{base}/i/{}", issuer.handle),
+        base: format!("{base}{path}"),
         issuers,
         jwt,
         revocation,
@@ -238,7 +241,8 @@ impl ServedIssuer {
     /// authorization request for `scope` with the `extra` parameters.
     pub(crate) async fn browse(&self, scope: &str, extra: &[(&str, &str)]) -> url::Url {
         let mut asked = url::Url::parse(&self.issuer.canonical_url).unwrap();
-        asked.set_path(&format!("{}/oauth2/authorize", asked.path()));
+        let authorize = format!("{}/oauth2/authorize", asked.path().trim_end_matches('/'));
+        asked.set_path(&authorize);
         asked
             .query_pairs_mut()
             .extend_pairs([
@@ -260,14 +264,16 @@ impl ServedIssuer {
         let served = url
             .strip_prefix(&self.issuer.canonical_url)
             .expect("a URL of the issuer");
-        let answered = http()
-            .get(format!("{}{served}", self.base))
-            .header("cookie", &self.cookie)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(answered.status(), 303, "{:?}", answered.headers());
-        url::Url::parse(answered.headers()["location"].to_str().unwrap()).unwrap()
+        let mut request = http().get(format!("{}{served}", self.base));
+        // A browser without a cookie sends no header.
+        if !self.cookie.is_empty() {
+            request = request.header("cookie", &self.cookie);
+        }
+        let answered = request.send().await.unwrap();
+        let status = answered.status();
+        let location = answered.headers().get("location").cloned();
+        assert_eq!(status, 303, "{url}: {}", answered.text().await.unwrap());
+        url::Url::parse(location.unwrap().to_str().unwrap()).unwrap()
     }
 
     /// The answer to the relying party asking for `scope` with the holder's
