@@ -172,6 +172,10 @@ SID can also deliver a single invitation itself. Name its receiver in
 - `local_username`: the invitation appears in the account of the user who holds
   that username here. No email address is needed; when the user has a confirmed
   primary one and a mail provider is set up, SID mails the link there too.
+- `federated_username`: a user of another StructuredID installation, found
+  through that installation, such as `alice#acme.example`. Only an installation
+  that is a member of the federation can deliver to one; any other is refused
+  with `FAILED_PRECONDITION`.
 
 When the receiver already has an account here (the one that confirmed exactly
 that email address, or that holds the username) and notifications are on in
@@ -182,6 +186,10 @@ browser could take it. Users choose the channels in their account.
 The answer is the same whether or not anyone holds the username, and neither
 the answer nor the list of invitations shows the receiver. An invitation that
 is revoked, used up or expired before SID delivers it is not delivered.
+
+A forwarded invitation proves nothing about a mailbox. A user who registers
+with an invitation mailed to an address confirms that address first, with the
+code from a separate message.
 
 An invitation leads to the installation's own registration page or to an
 application's. For the second, register the application's pages in the console
@@ -205,6 +213,31 @@ lost with the same pair, and it creates no second invitation.
 A refused call creates nothing. An unknown or inactive application is
 `NOT_FOUND`; an active one without an invitation page is
 `FAILED_PRECONDITION`, reason `FEATURE_NOT_CONFIGURED`.
+
+#### What the user was invited to
+
+An application can learn, once the user has signed in, which of its own
+invitations they accepted:
+
+1. Create the invitation with `application_payload`: up to 4096 bytes of your
+   own, such as the identifier of an event. Nobody is shown them. A service
+   that attaches them also needs the role that permits
+   `enrollment.invite.create` on the application itself: assign it in the
+   scope `application:<application_id>`.
+2. Your invitation page receives `invite`, the code, or `invitation`, a
+   reference without one, in its address. Send the user to sign in with the
+   same parameter in the authorization request, the installation's enrollment
+   API (`<issuer>/enrollment`) as `resource`, and the scope
+   `enrollment.acceptance.read` among the requested ones. Allow the
+   application that scope in the console first.
+3. Redeem the code and call `EnrollmentService.GetAcceptedInvitation` with the
+   access token of that sign-in. It answers the invitation and your bytes,
+   unchanged.
+
+After a lost answer, read again, or have the user sign in again with the same
+invitation: the result is the same, for the same subject. `NOT_FOUND` means
+that this sign-in accepted no invitation, or that the result is no longer
+kept: store what you need when you first read it.
 
 ### Notifications in the browser
 
@@ -243,6 +276,23 @@ Put the installation on a host of its own at the proxy and pass the whole host
 through: besides `/account/` and `/admin/`, sign-in uses paths at its root.
 The issuer can stay another address, as long as your users' browsers can open
 it too: signing in to the account pages and to applications goes through it.
+
+A member of the federation can also answer for domains other than its own
+host, so that `alice#acme.example` is found at `https://login.acme.example`:
+
+1. Bind the domain to one of the installation's registered sign-in addresses:
+   Console: Settings, General, Domains, or
+   `UpdateInstallationAddressesRequest.served_domains`.
+2. Publish where the domain is served, and sign the zone with DNSSEC when the
+   certificate at the target is not one for the domain itself:
+
+   ```
+   _structuredid._tcp.acme.example. 3600 IN SRV 0 0 443 login.acme.example.
+   ```
+
+Without the record the domain itself is asked, on port 443. A record whose
+only target is `.` says that the domain takes no part. The binding is a route
+and proves no ownership of the domain.
 
 [The address in the links](examples/mail/README.md#the-address-in-the-links)
 covers links that open an application's own pages, and account pages served
