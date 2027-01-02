@@ -388,6 +388,43 @@ async fn an_unknown_mailbox_stays_a_mailbox() {
     assert_eq!(p.d.sent().len(), 1);
 }
 
+// Without a mail provider an address is refused whether or not an account with
+// a browser confirmed it, and nothing is created or sent. Bug prevented: the
+// invitation taken only where a push can replace the mail, so that the refusal
+// tells which addresses have an account.
+#[tokio::test]
+async fn without_a_provider_every_address_is_refused_alike() {
+    let p = pushing().await;
+    let admin = stored_profile(p.d.storage.as_ref(), "inviter").await;
+    let kim = p.addressed(Address::Primary).await;
+    p.subscribe(kim, "taken").await;
+    let enrollment = Enrollment::new(p.d.storage.clone())
+        .with_pages(action_pages(p.d.storage.clone()))
+        .with_mail(keys(), provider(&p.d.storage, false));
+    for (address, key) in [
+        ("kim@example.com", "0192f3a4-7c1e-4b2a-9d4e-3f5a6b7c8d33"),
+        ("nobody@example.com", "0192f3a4-7c1e-4b2a-9d4e-3f5a6b7c8d34"),
+    ] {
+        let operation = crate::test_support::operation(p.d.storage.as_ref(), key).await;
+        let refused = enrollment
+            .create_invite(
+                Inviter::Administrator(admin),
+                operation,
+                to_email(&p.d.application, address),
+            )
+            .await;
+        assert!(
+            matches!(
+                refused,
+                Err(EnrollmentError::NotConfigured("email_provider"))
+            ),
+            "{address}: {refused:?}"
+        );
+    }
+    assert!(p.d.owed_deliveries().await.is_empty());
+    assert!(p.pushed().is_empty() && p.d.listed(kim).await.is_empty());
+}
+
 // Creating an invitation for a confirmed mailbox settles on its account then,
 // and answers as for any other. Bug prevented: the account found anew by each
 // attempt, or told apart by the answer.

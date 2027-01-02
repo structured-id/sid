@@ -165,7 +165,10 @@ SID can also deliver a single invitation itself. Name its receiver in
 `CreateInviteRequest.destination`:
 
 - `email`: SID mails the link through the installation's mail provider. Without
-  a provider the call is refused with `FAILED_PRECONDITION`.
+  a provider the call is refused with `FAILED_PRECONDITION`, for every address
+  alike and also when browser notifications are set up. An installation that is
+  a member of the federation leaves the delivery to the installation that
+  serves the address, and needs no provider for it.
 - `local_username`: the invitation appears in the account of the user who holds
   that username here. No email address is needed; when the user has a confirmed
   primary one and a mail provider is set up, SID mails the link there too.
